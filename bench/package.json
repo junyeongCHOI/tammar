@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "bee-queue": "2.0.0",
+    "bullmq": "6.7.15",
+    "ioredis": "5.11.1"
+  }
+}

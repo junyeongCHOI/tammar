@@ -1,0 +1,539 @@
+//! Binary Valkey queues. Use one long-lived connection per worker.
+pub use bytes::Bytes;
+use redis::{ConnectionLike, Value as Reply};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::{
+    collections::HashSet,
+    io::Write,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
+pub use uuid::Uuid;
+mod codec;
+mod control;
+mod publish;
+mod read;
+pub use control::{ConsumerOptions, Rate};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const INVALID: &str = "Invalid Tammar response";
+const SCRIPT: &str = include_str!("../../internal/protocol/events.lua");
+const MAX_MS: u64 = 49_999_999_999_999;
+const MAX_BATCH: usize = 64 << 20;
+const MAX_FRAME: usize = 16 << 20;
+
+#[derive(Clone, Copy)]
+pub struct Event<'a> {
+    pub id: Uuid,
+    pub kind: &'a str,
+    pub payload: &'a [u8],
+    pub scheduled_at_ms: Option<i64>,
+}
+impl<'a> Event<'a> {
+    pub fn new(id: Uuid, kind: &'a str, payload: &'a [u8]) -> Self {
+        Self {
+            id,
+            kind,
+            payload,
+            scheduled_at_ms: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Message {
+    pub id: Uuid,
+    pub kind: Arc<str>,
+    pub payload: Bytes,
+    pub scheduled_at_ms: Option<i64>,
+    pub expires_at_ms: Option<i64>,
+    pub attempt: u32,
+}
+#[derive(Clone)]
+pub struct Delivery {
+    pub message: Message,
+    pub receipt: Uuid,
+    pub ack_due_at_ms: i64,
+}
+#[derive(Clone)]
+pub struct DeadLetter {
+    pub message: Message,
+    pub failed_at_ms: i64,
+    pub reason: String,
+    pub worker: Option<String>,
+}
+impl std::ops::Deref for Delivery {
+    type Target = Message;
+    fn deref(&self) -> &Message {
+        &self.message
+    }
+}
+impl std::ops::Deref for DeadLetter {
+    type Target = Message;
+    fn deref(&self) -> &Message {
+        &self.message
+    }
+}
+pub struct Options {
+    pub completion_grace_ms: u64,
+    pub timeout: Duration,
+    pub persistent_history: bool,
+    pub cluster: bool,
+    pub compression: bool,
+    pub worker: Option<String>,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            completion_grace_ms: 60_000,
+            timeout: Duration::from_secs(10),
+            persistent_history: false,
+            cluster: false,
+            compression: true,
+            worker: None,
+        }
+    }
+}
+
+pub struct Queue {
+    prefix: String,
+    placement: Option<distributed::Placement>,
+    dispatch: bool,
+    pack: bool,
+    fanout: bool,
+    conn: Option<Box<dyn ConnectionLike + Send>>,
+    options: Options,
+    codec: codec::Codec,
+    partial: Option<read::Partial>,
+    event_keys: Vec<u8>,
+    control_keys: Vec<u8>,
+    request: Vec<u8>,
+    metadata: Vec<u8>,
+}
+
+fn decimal(mut n: u64, scratch: &mut [u8; 20]) -> &[u8] {
+    let mut pos = scratch.len();
+    loop {
+        pos -= 1;
+        scratch[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            return &scratch[pos..];
+        }
+    }
+}
+
+fn bulk(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.push(b'$');
+    buf.extend_from_slice(decimal(bytes.len() as u64, &mut [0; 20]));
+    buf.extend_from_slice(b"\r\n");
+    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(b"\r\n");
+}
+fn keys(namespace: &str, control: bool, dispatch: bool, indexes: &[&str]) -> Vec<u8> {
+    let mut out = Vec::new();
+    bulk(
+        &mut out,
+        ((if control { 16 } else { 10 }) + usize::from(dispatch) + indexes.len())
+            .to_string()
+            .as_bytes(),
+    );
+    for (i, name) in [
+        "state",
+        "bodies",
+        "history",
+        "timers",
+        "groups",
+        "subscriptions",
+        "ready",
+        "dead",
+        "groupTimers",
+        "legacy",
+        "legacyTimers",
+        "legacyBodies",
+        "legacyHistory",
+        "members",
+        "single",
+        "fifo",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i == 14 {
+            for k in indexes
+                .iter()
+                .copied()
+                .chain(dispatch.then_some("dueLanes"))
+            {
+                bulk(&mut out, format!("{{tammar:{namespace}}}:{k}").as_bytes());
+            }
+        }
+        if control || !(8..14).contains(&i) {
+            bulk(
+                &mut out,
+                format!("{{tammar:{namespace}}}:{name}").as_bytes(),
+            );
+        }
+    }
+    out
+}
+impl Queue {
+    pub fn connect(url: &str, namespace: &str) -> Result<Self> {
+        Self::with_options(url, namespace, Options::default())
+    }
+    pub fn with_options(url: &str, namespace: &str, options: Options) -> Result<Self> {
+        let timeout = options.timeout;
+        Self::open_timeout(url, namespace, options, timeout)
+    }
+    fn open_timeout(
+        url: &str,
+        namespace: &str,
+        options: Options,
+        connect_timeout: Duration,
+    ) -> Result<Self> {
+        if !(1..=96).contains(&namespace.len())
+            || !namespace
+                .bytes()
+                .all(|x| x.is_ascii_alphanumeric() || b"._-".contains(&x))
+            || options.timeout.is_zero()
+            || options.completion_grace_ms > 31_536_000_000
+        {
+            return Err("Invalid queue options".into());
+        }
+        if let Some(s) = &options.worker {
+            check_name(s)?;
+        }
+        if !(url.starts_with("rediss://") || url.starts_with("redis://"))
+            || url.contains(['#', '?', '\\'])
+            || url.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err("Expected redis:// or rediss:// URL without query or fragment".into());
+        }
+        let client = redis::Client::open(url).map_err(|_| "Invalid Valkey URL")?;
+        if client.get_connection_info().redis.db != 0 {
+            return Err("Expected database 0".into());
+        }
+        let host = match &client.get_connection_info().addr {
+            redis::ConnectionAddr::Tcp(host, 1..)
+            | redis::ConnectionAddr::TcpTls {
+                host,
+                port: 1..,
+                insecure: false,
+                ..
+            } => host.trim_end_matches('.').to_ascii_lowercase(),
+            _ => return Err("Expected a verified TCP or TLS endpoint".into()),
+        };
+        let serverless = host.contains(".serverless.")
+            && (host.ends_with(".cache.amazonaws.com")
+                || host.ends_with(".cache.amazonaws.com.cn"));
+        if serverless
+            && !(options.cluster
+                && matches!(
+                    client.get_connection_info().addr,
+                    redis::ConnectionAddr::TcpTls { port: 6379, .. }
+                ))
+        {
+            return Err("ElastiCache Serverless requires cluster mode and TLS on port 6379".into());
+        }
+        let conn: Box<dyn ConnectionLike + Send> = if options.cluster {
+            // Never replay a claim or settlement after an ambiguous transport failure.
+            let conn =
+                redis::cluster::ClusterClient::builder(vec![client.get_connection_info().clone()])
+                    .retries(0)
+                    .connection_timeout(connect_timeout)
+                    .response_timeout(options.timeout)
+                    .build()?
+                    .get_connection()?;
+            conn.set_auto_reconnect(false);
+            conn.set_read_timeout(Some(options.timeout))?;
+            conn.set_write_timeout(Some(options.timeout))?;
+            Box::new(conn)
+        } else {
+            let conn = client.get_connection_with_timeout(connect_timeout)?;
+            conn.set_read_timeout(Some(options.timeout))?;
+            conn.set_write_timeout(Some(options.timeout))?;
+            Box::new(conn)
+        };
+        Ok(Self {
+            prefix: format!("{{tammar:{namespace}}}:"),
+            placement: None,
+            dispatch: false,
+            pack: true,
+            fanout: false,
+            conn: Some(conn),
+            partial: None,
+            codec: codec::Codec::new()?,
+            options,
+            event_keys: keys(namespace, false, false, &[]),
+            control_keys: keys(namespace, true, false, &[]),
+            request: Vec::new(),
+            metadata: Vec::new(),
+        })
+    }
+
+    // Pre-encode namespace keys and append binary arguments directly to the socket buffer.
+    fn call(&mut self, op: &str, args: Value, bodies: &[&[u8]]) -> Result<Reply> {
+        self.execute(op, args, bodies, &[])
+    }
+
+    fn configure(&mut self, name: &str, dispatch: bool, placement: Option<distributed::Placement>) {
+        self.dispatch = dispatch;
+        self.prefix = format!("{{tammar:{name}}}:");
+        self.event_keys = keys(name, false, dispatch, &[]);
+        self.control_keys = keys(name, true, dispatch, &[]);
+        self.placement = placement;
+    }
+
+    fn execute(
+        &mut self,
+        op: &str,
+        mut args: Value,
+        bodies: &[&[u8]],
+        indexes: &[&str],
+    ) -> Result<Reply> {
+        self.execute_with(op, &mut args, bodies, indexes)
+    }
+
+    fn execute_with(
+        &mut self,
+        op: &str,
+        args: &mut Value,
+        bodies: &[&[u8]],
+        indexes: &[&str],
+    ) -> Result<Reply> {
+        if let Some(p) = &self.placement {
+            args["shardIndex"] = json!(p.index);
+            args["layout"] = json!(p.layout);
+            if let Some(seed) = args.get("seed").and_then(Value::as_str) {
+                let digits = b"0123456789abcdef";
+                let prefix = [digits[p.index >> 4], digits[p.index & 15]];
+                if seed.as_bytes().get(..2) != Some(&prefix) {
+                    let mut seeded = String::with_capacity(seed.len());
+                    seeded.push(prefix[0] as char);
+                    seeded.push(prefix[1] as char);
+                    seeded.push_str(seed.get(2..).ok_or(INVALID)?);
+                    args["seed"] = Value::String(seeded);
+                }
+            }
+        }
+        if self.dispatch {
+            args["dispatch"] = json!(true);
+        }
+        if matches!(op, "e:publish" | "e:pack" | "l:put") {
+            args["grace"] = json!(self.options.completion_grace_ms);
+        }
+        if self.options.cluster || self.options.persistent_history {
+            args["persist"] = json!(true);
+        }
+        let mut transferred = false;
+        let previous = args.get("previous").is_some() || args.get("prev").is_some();
+        for _ in 0..32 {
+            let mut result = self.execute_once(op, args, bodies, indexes)?;
+            let Some(placement) = &self.placement else {
+                return Ok(result);
+            };
+            match result {
+                Reply::Int(-8) => {
+                    placement.recover()?;
+                }
+                Reply::Int(-7 | -10) => {
+                    if transferred {
+                        return Ok(match op {
+                            "l:get" => Reply::Array(vec![
+                                Reply::Int(previous as i64),
+                                Reply::Array(vec![]),
+                            ]),
+                            "e:joint" => Reply::Int(-4),
+                            _ => Reply::Array(vec![]),
+                        });
+                    }
+                    for key in ["previous", "prev", "pages", "expected", "ids"] {
+                        args.as_object_mut().ok_or(INVALID)?.remove(key);
+                    }
+                    args["rebalanced"] = json!(true);
+                    if matches!(result, Reply::Int(-10)) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    } else {
+                        transferred = placement.borrow(op, args)?;
+                        if !transferred {
+                            args["rechecked"] = json!(true);
+                        }
+                    }
+                }
+                _ => {
+                    if transferred && previous && op == "l:get" {
+                        if let Reply::Array(v) = &mut result {
+                            if let Some(n) = v.first_mut() {
+                                *n = Reply::Int(1);
+                            }
+                        }
+                    }
+                    return Ok(result);
+                }
+            }
+        }
+        Err("Shard coordination did not converge".into())
+    }
+    fn execute_once(
+        &mut self,
+        op: &str,
+        args: &Value,
+        bodies: &[&[u8]],
+        indexes: &[&str],
+    ) -> Result<Reply> {
+        static HASH: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+        let mode = (self.placement.is_some() as usize) * 2 + op.starts_with("l:") as usize;
+        let script = [
+            SCRIPT,
+            include_str!("../../internal/protocol/legacy.lua"),
+            include_str!("../../internal/protocol/sharded.lua"),
+            include_str!("../../internal/protocol/sharded-legacy.lua"),
+        ][mode];
+        let hash = HASH[mode].get_or_init(|| format!("{:x}", Sha1::digest(script.as_bytes())));
+        let more;
+        let (keys, n) = if !indexes.is_empty() {
+            more = keys(
+                &self.prefix[8..self.prefix.len() - 2],
+                true,
+                self.dispatch,
+                indexes,
+            );
+            (&more, 16 + indexes.len())
+        } else if !op.starts_with("e:") || op == "e:stats" {
+            (&self.control_keys, 16)
+        } else {
+            (&self.event_keys, 10)
+        };
+        let n = n + usize::from(self.dispatch);
+        self.metadata.clear();
+        serde_json::to_writer(&mut self.metadata, args)?;
+        let oversized;
+        let metadata = if self.metadata.capacity() > 1 << 20 {
+            oversized = std::mem::take(&mut self.metadata);
+            &oversized
+        } else {
+            &self.metadata
+        };
+        let buf = &mut self.request;
+        let payload_size = bodies.iter().map(|b| b.len() + 24).sum::<usize>();
+        for (cmd, script) in [("EVALSHA", hash.as_str()), ("EVAL", script)] {
+            buf.clear();
+            buf.reserve(
+                keys.len()
+                    + script.len()
+                    + metadata.len()
+                    + payload_size
+                    + 128,
+            );
+            buf.push(b'*');
+            buf.extend_from_slice(decimal((5 + n + bodies.len()) as u64, &mut [0; 20]));
+            buf.extend_from_slice(b"\r\n");
+            for arg in [cmd, script] {
+                bulk(buf, arg.as_bytes());
+            }
+            buf.extend_from_slice(keys);
+            bulk(buf, op.as_bytes());
+            bulk(buf, metadata);
+            for b in bodies {
+                bulk(buf, b);
+            }
+            let reply = self
+                .conn
+                .as_mut()
+                .ok_or("Connection closed after an ambiguous result")?
+                .req_packed_command(buf);
+            if buf.capacity() > 1 << 20 {
+                *buf = Vec::new();
+            }
+            match reply {
+                Ok(Reply::ServerError(error)) => {
+                    let error: redis::RedisError = error.into();
+                    if error.kind() != redis::ErrorKind::NoScriptError {
+                        return Err(error.into());
+                    }
+                }
+                Ok(v) => return Ok(v),
+                Err(e) if e.kind() == redis::ErrorKind::NoScriptError => {}
+                Err(e) => {
+                    if e.is_io_error()
+                        || e.is_cluster_error()
+                        || e.kind() == redis::ErrorKind::ParseError
+                    {
+                        self.conn = None;
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        Err("Valkey failed to load the queue script".into())
+    }
+    pub fn stats(&mut self) -> Result<Value> {
+        Ok(serde_json::from_slice(&bytes(self.call(
+            "e:stats",
+            json!({}),
+            &[],
+        )?)?)?)
+    }
+    pub fn sweep(&mut self, limit: usize) -> Result<usize> {
+        if !(1..=50000).contains(&limit) {
+            return Err("Invalid sweep limit".into());
+        }
+        number(self.call("e:sweep", json!({"limit":limit}), &[])?)
+    }
+}
+fn check_name(name: &str) -> Result<()> {
+    if !(1..=128).contains(&name.len()) || name.trim() != name || name.chars().any(char::is_control)
+    {
+        return Err("Invalid consumer or worker name".into());
+    }
+    Ok(())
+}
+fn check_kind(kind: &str) -> bool {
+    kind.len() <= 128
+        && kind.split('.').all(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+        })
+}
+fn limit(n: usize) -> Result<()> {
+    if !(1..=1000).contains(&n) {
+        return Err("Expected 1..1000 events".into());
+    }
+    Ok(())
+}
+fn rows(v: Reply) -> Result<Vec<Reply>> {
+    if let Reply::Array(a) = v {
+        Ok(a)
+    } else {
+        Err(INVALID.into())
+    }
+}
+fn bytes(v: Reply) -> Result<Vec<u8>> {
+    if let Reply::BulkString(b) = v {
+        Ok(b)
+    } else {
+        Err(INVALID.into())
+    }
+}
+fn number(v: Reply) -> Result<usize> {
+    if let Reply::Int(i) = v {
+        Ok(i.try_into()?)
+    } else {
+        Err(INVALID.into())
+    }
+}
+fn take(r: &mut [Reply], i: usize) -> Reply {
+    r.get_mut(i)
+        .map(|v| std::mem::replace(v, Reply::Nil))
+        .unwrap_or(Reply::Nil)
+}
+
+mod distributed;
+mod runtime;
+pub use distributed::{
+    AdaptiveWorkers, ArchiveSink, DeliveryState, DistributedQueue, IdleErrorHandler, QueueHooks,
+    ReadOptions, WorkerPool,
+};
+pub use runtime::RuntimeReply;

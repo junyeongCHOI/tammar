@@ -1,20 +1,34 @@
 # Tammar
 
-> Tammar is a TypeScript queue for Node.js and Valkey 9. A producer publishes a single event body to independently filtered subscriptions. Each subscription controls its own acknowledgments, retries and dead letters.
+> Tammar is a Valkey job queue for Node.js, Bun, Go, Python and Rust. It supports scheduled jobs, shared rate limits and independent consumer groups. All five SDKs use the same payload format and Valkey scripts.
 
-Use a stable event UUID across retries. A lane is a signed 64-bit queue ID. Workers in the same consumer group share deliveries. Different groups receive independent deliveries. Set scheduledAt to a Date and poll due events separately. Rate limits count deliveries when claimed. Completed IDs remain reserved for 1 minute by default. External effects need their own idempotency keys.
+## How delivery works
 
-## Guides
+Create subscriptions before publishing. Workers in the same group divide the work. Each matching group gets a separate delivery of one stored payload. Groups manage their own acknowledgments, retries and dead letters. Rate limits apply when a worker claims a job. Poll scheduled jobs separately from immediate jobs.
 
-- [Getting started](https://github.com/junyeongCHOI/tammar#quickstart)
-- [SDK and configuration](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md)
-- [Delivery and retries](https://github.com/junyeongCHOI/tammar/blob/main/docs/reliability.md)
-- [Fair rate limits](https://github.com/junyeongCHOI/tammar/blob/main/docs/fairness.md)
+Use the original UUID and identical content for publish retries. By default, Tammar holds the ID until all subscriptions finish and for one more minute. The default acknowledgment deadline is 15 minutes. Use a separate idempotency key for external operations.
+
+## SDKs
+
+- [Node.js and TypeScript](https://github.com/junyeongCHOI/tammar#nodejs-quickstart)
+- [Bun](https://github.com/junyeongCHOI/tammar/blob/main/sdk/bun/README.md)
+- [Go](https://github.com/junyeongCHOI/tammar/blob/main/sdk/go/README.md)
+- [Python](https://github.com/junyeongCHOI/tammar/blob/main/sdk/python/README.md)
+- [Rust](https://github.com/junyeongCHOI/tammar/blob/main/sdk/rust/README.md)
+- [Using different languages on the same queue](https://github.com/junyeongCHOI/tammar/blob/main/sdk/README.md#share-work-across-languages)
+
+## Operations
+
+- [Architecture](https://github.com/junyeongCHOI/tammar#architecture)
+- [Configuration, scheduling and workers](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md)
+- [Delivery guarantees and recovery](https://github.com/junyeongCHOI/tammar/blob/main/docs/reliability.md)
+- [Shared rate limits](https://github.com/junyeongCHOI/tammar/blob/main/docs/fairness.md)
 - [S3 archive policies](https://github.com/junyeongCHOI/tammar/blob/main/docs/archive.md)
-- [ElastiCache Serverless](https://github.com/junyeongCHOI/tammar/blob/main/docs/elasticache.md)
+- [Amazon ElastiCache Serverless for Valkey](https://github.com/junyeongCHOI/tammar/blob/main/docs/elasticache.md)
 - [Security](https://github.com/junyeongCHOI/tammar/blob/main/SECURITY.md)
+- [Benchmarks](https://github.com/junyeongCHOI/tammar#benchmarks) — Local burst tests through the final acknowledgment. The SDK comparison used one Valkey server, one publisher and one consumer. The four-shard Rust run used four of each. Every container was limited to 1 vCPU and 1 GiB.
 
-## Languages
+## Other languages
 
 - [한국어](https://github.com/junyeongCHOI/tammar/blob/main/README.ko.md)
 - [简体中文](https://github.com/junyeongCHOI/tammar/blob/main/README.zh-CN.md)

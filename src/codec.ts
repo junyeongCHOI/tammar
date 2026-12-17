@@ -1,5 +1,6 @@
 import { createHash, hash } from 'node:crypto';
 import { native, NATIVE_LIMIT } from './native.js';
+import type { FramePool } from './frame-pool.js';
 import { isUtf8 } from 'node:buffer';
 import * as zlib from 'node:zlib';
 
@@ -53,8 +54,14 @@ function marked(body: Buffer): boolean {
   return body.length >= 8 && body.readUInt32BE(0) === MAGIC_HIGH && body.readUInt32BE(4) === MAGIC_LOW;
 }
 
-function frame(kind: number, size: number, body: Buffer): Buffer {
-  const wire = Buffer.allocUnsafe(OVERHEAD + body.length);
+export function pooledRawFrame(data: Buffer, pool: FramePool, blocks: Buffer[]): Buffer {
+  const size = OVERHEAD + data.length;
+  const storage = pool.allocate(size);
+  blocks.push(storage);
+  return frame(RAW_FRAME, data.length, data, storage.subarray(0, size));
+}
+
+function frame(kind: number, size: number, body: Buffer, wire: Buffer = Buffer.allocUnsafe(OVERHEAD + body.length)): Buffer {
   wire.writeUInt32BE(MAGIC_HIGH, 0);
   wire.writeUInt32BE(MAGIC_LOW, 4);
   wire[8] = VERSION;

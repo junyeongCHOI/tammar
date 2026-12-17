@@ -13,7 +13,6 @@ reports/
 results/
 benchmarks/
 tests/
-test/
 *.test.*
 *.spec.*
 __tests__/
@@ -22,10 +21,29 @@ fixtures/
 test-data/
 test-results/
 test-report.*
-bench/
 benchmark/
 *.bench.*
 *.benchmark.*
+
+# Only source and build manifests belong in the test suite.
+/test/*
+!/test/*.mjs
+/bench/*
+!/bench/*.mjs
+!/bench/*.py
+!/bench/Dockerfile
+!/bench/Dockerfile.dockerignore
+!/bench/package*.json
+!/bench/go/
+!/bench/rust/
+/bench/go/*
+!/bench/go/*.go
+/bench/rust/*
+!/bench/rust/Cargo.toml
+!/bench/rust/src/
+/bench/rust/src/*
+!/bench/rust/src/*.rs
+
 decisions/
 adr/
 ADR-*.md
@@ -41,3 +59,11 @@ decision-*.md
 *.rdb
 *.aof
 .npmrc
+
+# Language SDK build outputs
+/sdk/target/
+/sdk/Cargo.lock
+/sdk/dist/
+/sdk/.venv/
+__pycache__/
+*.egg-info/

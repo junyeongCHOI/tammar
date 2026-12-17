@@ -238,13 +238,19 @@ function script(suffix: string, sharded = false) {
     cleanup,
     "if p.leaseClock and type(reply)=='table' and #reply>0 then reply[#reply+1]=now end",
     'return reply',
-  ].join('\n');
+  ].join('\n').replace(/^[ \t]+$/gm, '');
   return { text, sha: createHash('sha1').update(text).digest('hex') };
 }
 const oneScripts = [offerOne, turnOne, turnFanout].map(text => ({ text, sha: createHash('sha1').update(text).digest('hex') }));
 const events = script(eventLua);
 const legacy = script(legacyLua);
 const partitioned = [script(eventLua, true), script(legacyLua, true)] as const;
+
+export const sdkScripts = {
+  events: events.text, legacy: legacy.text, sharded: partitioned[0].text,
+  offer: offerOne, turn: turnOne, fanout: turnFanout,
+  'sharded-legacy': partitioned[1].text, membership: membership.text,
+};
 
 export interface Placement {
   owns?: () => boolean;

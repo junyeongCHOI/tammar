@@ -1,0 +1,74 @@
+# Tammar for Rust
+
+Both clients run directly in Rust using the bundled Valkey scripts. Build from a local checkout with stable Rust and a C compiler. Linux also needs OpenSSL headers and pkg-config.
+
+```toml
+[dependencies]
+tammar = { path = "../tammar/sdk" }
+serde_json = "1"
+```
+
+## Direct connection
+
+`Queue` uses a single Valkey hash slot.
+
+```rust
+use tammar::{ConsumerOptions, Event, Queue, Uuid};
+
+fn main() -> tammar::Result<()> {
+    let mut q = Queue::connect(&std::env::var("VALKEY_URL")?, "jobs")?;
+    q.create_consumer_group(1, "workers", &ConsumerOptions::default())?;
+
+    let id = Uuid::new_v4();
+    let e = Event::new(id, "task.created", b"hello");
+    q.publish_events(1, &[e], None)?;
+
+    let page = q.consume_events(1, "workers", 512, false)?;
+    for item in &page {
+        println!("{} ({} bytes)", item.id, item.payload.len());
+    }
+    if !page.is_empty() {
+        assert_eq!(q.ack_events(1, "workers", &page)?, page.len());
+    }
+    Ok(())
+}
+```
+
+- Reuse one blocking connection per worker. Use `redis://` locally or `rediss://` with verified TLS. For a single cluster slot, use `Queue::with_options` with `Options { cluster: true, ..Default::default() }`. Cluster mode keeps history keys persistent. ElastiCache Serverless requires this mode and the TLS writer endpoint on port 6379.
+- Publish up to 1,000 borrowed payloads per call, 16 MiB each and 64 MiB total. Same-type batches of immediate or scheduled events pack up to 64 per frame. Zstandard runs when enabled and the frame is large enough. Full reads share decoded memory through `Bytes`. Copy a small body before retaining it long term.
+- Set `scheduled_at_ms` to Unix milliseconds. Read due work with `scheduled = true` and immediate work with `false`. TTL starts at the scheduled instant. Use `sweep` periodically for idle namespaces.
+- Use `turn_events` to acknowledge a successful page and fetch the next. Check ACK counts. Use `fail_events` for failures and `dead_letters`, `redrive_events` or `discard_events` to resolve them.
+- Connections close on transport failures. Reconnect after a timeout or cluster topology change. Commands may already have run. Reuse publication IDs and keep side effects idempotent. Default completion history lasts 60 seconds.
+
+## Distributed queues
+
+`DistributedQueue` routes UUIDs to logical shards. Clones share native connections, codecs and the worker lease. Shards on the same endpoint share a connection.
+
+```rust
+use serde_json::json;
+use tammar::{ConsumerOptions, DistributedQueue, ReadOptions};
+
+fn main() -> tammar::Result<()> {
+    let q = DistributedQueue::open(json!({
+        "shards": [std::env::var("VALKEY_A")?, std::env::var("VALKEY_B")?],
+        "namespace": "sharded-jobs",
+        "workerGroup": "processors"
+    }))?;
+    q.create_consumer_group(1, "workers", &ConsumerOptions::default())?;
+    q.process_events(1, "workers", 64, ReadOptions::default(), |job| {
+        println!("{} ({} bytes)", job.id, job.payload.len());
+        Ok(())
+    })?;
+    q.close()
+}
+```
+
+- Keep endpoint order, namespace and `namespaceSlots` identical on all clients. A sharded layout has different keys even with one shard.
+- Reuse `q.clone()` across threads. Calls block. Configure `connectTimeoutMs` and `commandTimeoutMs` for the native Valkey driver. It controls transport buffering, with no JavaScript pipeline options. Standalone `requireAof: true` checks persistent writes, sync and eviction settings when connecting. Reopen after transport loss and reconcile ambiguous outcomes before retrying.
+- `publish_events` partitions existing IDs. `new_event_ids(n)` generates a batch on one shard and rotates across calls. Concurrent `publish_event` calls can share a batch. Set `autoBatch.maxItems` and `autoBatch.maxWaitMs` to tune the default 64-item, 2 ms window. The adaptive default bypasses waiting for a lone synchronous caller. Use `autoBatch: false` for immediate requests.
+- `assigned_shards` returns current ownership. `refresh_assignment` renews the lease. Give separate subscriptions distinct worker groups. `run_event_workers` adapts concurrency until stopped or a handler fails. Use `close` after workers finish.
+- `consume_events` returns shared `Bytes`. Configure `fanoutGroups` for shared reads and `readyFanout` for cross-lane discovery. Settle or release block and page handles on the claiming queue. Handle a fanout fallback with independent group reads.
+- For [S3 archives](../../docs/archive.md), pass `"s3": {"bucket": "my-bucket", "region": "us-east-1"}`. Use AWS environment credentials including a session token when needed. Enable the Cargo feature `aws-config` for profiles and IAM roles. Keep the destination stable until all pending uploads finish.
+- `set_retention` configures archive or discard policies. Automatic archive sweeps run separately from lease renewal and queue maintenance. Set `maintenanceIntervalMs: 0` to run maintenance explicitly. Use `maintain_retention` for a manual sweep and `read_archive_page` to decode a downloaded gzip page.
+- `invoke(method, args, tail)` accepts [queue method](../../docs/guide.md) names and positional JSON arguments. Use `{"$i":"123"}` for large integers, `{"$d":1700000000000}` for dates and `{"$o":0,"$b":3}` for byte ranges. Read metadata from `reply.value` and bytes with `reply.bytes(marker)`.
+- For custom storage, pass `QueueHooks` to `DistributedQueue::with_hooks`. Implement `ArchiveSink` with create-only writes, checksum-verified recovery and conditional deletion. Return the verified bucket, key, length and SHA-256 receipt from `head`. Use `on_idle_error` to report background failures.

@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tammar"
+version = "1.2.0"
+description = "Async Valkey job queue with scheduling, shared rate limits and independent consumer groups."
+keywords = ["valkey", "job-queue", "asyncio", "scheduling", "zstd"]
+readme = "python/README.md"
+requires-python = ">=3.10"
+dependencies = ["redis[hiredis]>=7.4.1,<8", "orjson>=3.10", "zstandard>=0.23"]
+
+[project.urls]
+Repository = "https://github.com/junyeongCHOI/tammar"
+Documentation = "https://github.com/junyeongCHOI/tammar/blob/main/sdk/python/README.md"
+Issues = "https://github.com/junyeongCHOI/tammar/issues"
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.39,<2"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/tammar"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"internal/protocol/events.lua" = "tammar/protocol/events.lua"
+"internal/protocol/fanout.lua" = "tammar/protocol/fanout.lua"
+"internal/protocol/legacy.lua" = "tammar/protocol/legacy.lua"
+"internal/protocol/membership.lua" = "tammar/protocol/membership.lua"
+"internal/protocol/offer.lua" = "tammar/protocol/offer.lua"
+"internal/protocol/planner.lua" = "tammar/protocol/planner.lua"
+"internal/protocol/sharded-legacy.lua" = "tammar/protocol/sharded-legacy.lua"
+"internal/protocol/sharded.lua" = "tammar/protocol/sharded.lua"
+"internal/protocol/turn.lua" = "tammar/protocol/turn.lua"
+
+[tool.hatch.build.targets.sdist]
+include = ["/python/tammar", "/internal/protocol/*.lua", "/pyproject.toml", "/python/README.md"]

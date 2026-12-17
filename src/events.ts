@@ -36,9 +36,16 @@ export interface EventToPublish {
   /** Stable UUID for this event across all retries and consumer groups. */
   readonly eventId: string;
   readonly type: string;
-  readonly payload: Buffer;
+  readonly payload: Buffer | Uint8Array | ArrayBuffer;
   /** Null or omitted for immediate delivery. TTL starts at the scheduled instant. */
   readonly scheduledAt?: Date | null;
+}
+
+export function eventBuffer(bytes: EventToPublish['payload']): Buffer {
+  if (Buffer.isBuffer(bytes)) return bytes;
+  if (bytes instanceof Uint8Array) return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes instanceof ArrayBuffer) return Buffer.from(bytes);
+  throw new TypeError('Expected a binary payload');
 }
 
 export interface ConsumeEventOptions {
@@ -204,8 +211,7 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
       types ??= new Array<string>(length).fill(firstType);
       types[i] = eventType(type);
     }
-    const body = event.payload;
-    if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
+    const body = eventBuffer(event.payload);
     const size = body.length;
     if (!size) body.subarray(0, 0);
     codec?.checkLength(size);

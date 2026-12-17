@@ -1,0 +1,104 @@
+# Tammar for Go
+
+Go 1.24+ · Valkey 9+
+
+From a Go application next to a local Tammar checkout, run the following commands. Adjust the path to the checkout as needed.
+
+```sh
+go mod edit -replace github.com/junyeongCHOI/tammar/sdk=../tammar/sdk
+go get github.com/junyeongCHOI/tammar/sdk/go
+```
+
+## Direct client
+
+`Open` uses a pure Go connection to one hash slot.
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+    "time"
+
+    "github.com/google/uuid"
+    "github.com/junyeongCHOI/tammar/sdk/go"
+)
+
+func main() {
+    q, err := tammar.Open(tammar.Options{
+        URL: "redis://127.0.0.1:6379", Namespace: "jobs",
+    })
+    if err != nil { log.Fatal(err) }
+    defer q.Close()
+
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+    _, err = q.CreateConsumerGroup(ctx, 1, "work", tammar.ConsumerOptions{})
+    if err != nil { log.Print(err); return }
+
+    job := tammar.Event{ID: uuid.NewString(), Type: "task", Payload: []byte("hello")}
+    if _, err = q.PublishEvents(ctx, 1, []tammar.Event{job}, 0); err != nil {
+        log.Print(err)
+        return
+    }
+    rows, err := q.ConsumeEvents(ctx, 1, "work", 64, tammar.ReadOptions{})
+    if err != nil { log.Print(err); return }
+    receipts := make([]string, len(rows))
+    for i, row := range rows {
+        fmt.Println(row.ID, string(row.Payload))
+        receipts[i] = row.Receipt
+    }
+    if len(rows) > 0 {
+        n, err := q.AckEvents(ctx, 1, "work", receipts)
+        if err != nil || n != len(rows) { log.Printf("ack %d/%d, %v", n, len(rows), err) }
+    }
+}
+```
+
+- Share a client across goroutines. Use `rediss://` for verified TLS. Set `Cluster: true` for a cluster or ElastiCache Serverless on port 6379. Each namespace uses one hash slot and the shared Tammar Lua script.
+- Publish 1–1,000 events per call. Matching types pack up to 64 bodies together. Zstd runs from 512 bytes when it saves at least 32 bytes. Payload limits are 16 MiB per event and 64 MiB per publish.
+- `PublishStream` drains a channel in batches of up to 512 events by default, waiting up to 1 ms from the first item. Transfer ownership of payloads to the channel. Close it to flush. Keep a replayable source for failures.
+- Set `ScheduledAt` and read with `ReadOptions{Scheduled: true}` for due jobs. TTL is in milliseconds from eligibility. Zero disables TTL.
+- Configure each subscription with `ConsumerOptions`. Use `TurnEventBlocks` with a completed page to combine ACK and claim. `FailEvents` takes receipts. `RedriveEvents` and `DiscardEvents` take event IDs from `DeadLetters`.
+- Preserve IDs across retries. Completed IDs remain protected for 60 seconds by default. On `ErrUnknownOutcome`, reconcile before repeating writes. Make external effects idempotent.
+- Run `MaintainConsumerEvents` periodically for idle queues and persistent history. Inspect counts with `StorageStats`.
+
+## Distributed client
+
+`OpenDistributed` runs entirely in Go. It reuses one Valkey client per unique endpoint. Shard layout, leases, rate limits, packed messages and archive pages are shared across SDKs. The module embeds all Lua scripts and builds with `CGO_ENABLED=0`.
+
+```go
+q, err := tammar.OpenDistributed(ctx, tammar.DistributedOptions{
+    Shards: []string{urlA, urlB},
+    Namespace: "jobs-v2",
+    WorkerGroup: "workers",
+})
+if err != nil { return err }
+defer q.Close()
+
+_, err = q.CreateConsumerGroup(ctx, 1, "work", tammar.ConsumerOptions{})
+if err != nil { return err }
+return q.RunEventWorkers(ctx, 1, "work", handler, tammar.WorkerOptions{
+    ProcessOptions: tammar.ProcessOptions{Limit: 512, Concurrency: 4},
+    Adaptive: tammar.Object{"min": 1, "max": 4},
+})
+```
+
+- Keep the same ordered endpoints and `NamespaceSlots` on every client. For cluster mode repeat the TLS writer URL and set `Cluster: true`. Use a new namespace when changing layouts.
+- Check `AssignedShards` or await `RefreshAssignment`. A handler receives `(context.Context, tammar.Delivery)` and returns an error on failure. Cancel the worker context before closing the queue.
+- Use `PublishEvents`, `ConsumeEvents` and `AckEvents` for binary batches. Copy a payload with `bytes.Clone` if keeping it beyond the batch. Settle returned blocks or call `Release` on unused handles.
+- Pass additional queue settings in `Extra`. For [S3 archival](../../docs/archive.md), use the AWS SDK for Go default credential chain and set `S3: &tammar.S3Options{Bucket: bucket, Region: region}`. Configure `SetRetention(ctx, tammar.Object{"kind":"dlq", "lane":1, "group":"work"}, tammar.RetentionPolicy{Action:"archive"})`. The default delay is one hour.
+- For protected external calls, use `DeliveryHandler` and pass a `deliveryFence` configuration via `Extra` when fenced. Reconcile `ErrDeliveryPending` before resending.
+- For text jobs, pair `Enqueue` with `Consume`. For scheduled binary jobs, pair `SendAt` with `WaitScheduled` and `AckBlock`. Pass a cancelable context to stop waiting. Zero timeout selects the 15-minute ACK deadline.
+- `Invoke(ctx, method, args...)` accepts [queue operations](../../docs/guide.md) by name. Use typed methods for workers and buffered handlers. Use `tammar.Object`, `[]any`, `int64`, `time.Time` and `[]byte`. An interrupted request can return `ErrUnknownOutcome`. Commands are never replayed by the Go transport.
+
+## Tuning
+
+- `NewEventIDs(ctx, count)` creates UUIDs for one rotating shard per batch. Persist them before publishing. Existing UUIDs retain their original routing.
+- Concurrent `PublishEvent` calls share an adaptive timer. Set `Extra: tammar.Object{"autoBatch": false, "fastSingle": true}` for immediate requests. The compact single-event optimization requires zero completion grace. The default keeps completed IDs for 60 seconds.
+- `maxPending` and `maxPendingBytes` bound queued and active publishes. The defaults are 16,384 messages and 64 MiB. `ErrCapacity` means the request was rejected locally.
+- `connectTimeoutMs`, `commandTimeoutMs`, `ca` (PEM), and `requireAof` are supported in `Extra`. Standalone AOF verification checks every connection. Cluster mode requires `requireAof` to be off.
+- The Go driver multiplexes commands on persistent connections. Use `MaxInflight` to limit concurrent commands. JavaScript transport knobs `pipelineDepth` and `pipelineConnections` do not configure this driver. Zstd levels map to native Go presets. `favorSpeed` uses the fastest preset.
+- Use `OnIdleError` for maintenance errors. For custom storage, provide `ArchiveSink` instead of `S3`. Store the gzip stream under the supplied key with create-only semantics. Verify the stored data against the checkpoint before reporting success.

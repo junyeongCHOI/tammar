@@ -1,0 +1,9 @@
+sdk/internal/protocol/events.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/sharded.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/legacy.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/sharded-legacy.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/membership.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/planner.lua text eol=lf
+sdk/internal/protocol/offer.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/turn.lua text eol=lf linguist-generated=true
+sdk/internal/protocol/fanout.lua text eol=lf linguist-generated=true

@@ -1,0 +1,37 @@
+[package]
+name = "tammar"
+version = "1.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Native Valkey job queues with scheduled delivery, per-subscriber ACKs and packed Zstandard batches"
+keywords = ["valkey", "job-queue", "scheduling", "workers", "zstd"]
+categories = ["database", "concurrency"]
+repository = "https://github.com/junyeongCHOI/tammar"
+readme = "rust/README.md"
+include = ["rust/**", "internal/protocol/*.lua", "Cargo.toml"]
+
+[lib]
+path = "rust/src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+crc32fast = "1"
+redis = { version = "0.32", default-features = false, features = ["tls-native-tls", "cluster"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+zstd = { version = "0.13", default-features = false }
+url = "2"
+hmac = "0.12"
+time = { version = "0.3", features = ["formatting","macros"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+flate2 = "1"
+httpdate = "1"
+aws-config = { version = "1.8.13", optional = true, default-features = false, features = ["default-https-client", "rt-tokio", "sso", "credentials-process"] }
+aws-credential-types = { version = "1", optional = true }
+tokio = { version = "1", optional = true, features = ["rt", "time"] }
+
+[features]
+aws-config = ["dep:aws-config", "dep:aws-credential-types", "dep:tokio"]

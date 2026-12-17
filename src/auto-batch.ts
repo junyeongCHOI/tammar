@@ -185,6 +185,8 @@ export class AutoBatcher {
   private readonly recent = new Map<number, Bucket | Map<string, Bucket>>();
   private timer?: NodeJS.Timeout;
   private pendingBytes = 0;
+  private queued = 0;
+  private checking = false;
   private closed = false;
   private readonly buckets = new Set<Bucket>();
   private readonly indexes: Uint16Array[] = [];
@@ -361,6 +363,7 @@ export class AutoBatcher {
       );
     }
     b.ids.push(id);
+    this.queued++;
     this.pendingBytes += charge;
     const promise = b.result.promise.then(selectResult[b.ids.length - 1]);
     if (b.ids.length === b.limit || next - HEADER >= this.bytes) {
@@ -371,8 +374,26 @@ export class AutoBatcher {
       b.deadline = Math.floor(performance.now()) + this.wait;
       this.timer ??= setTimeout(this.expire, this.wait);
     }
+    if (grouped && this.shards > 1 && !this.checking && this.queued >= this.items &&
+        this.buckets.size > 1 && this.buckets.size <= this.shards) {
+      this.checking = true;
+      queueMicrotask(this.flushBurst);
+    }
     return promise;
   }
+
+  // Let synchronous callers fill shard frames before releasing a complete logical batch.
+  private readonly flushBurst = () => {
+    this.checking = false;
+    if (this.queued < this.items || this.buckets.size > this.shards) return;
+    let first: Bucket | undefined;
+    for (const b of this.buckets) {
+      first ??= b;
+      if (b.kind !== 'event' || b.lane != first.lane || b.commonType !== first.commonType ||
+          b.ttl !== first.ttl || b.timeBucket !== first.timeBucket) return;
+    }
+    for (const b of this.buckets) this.dispatch(b);
+  };
 
   // Cache validated bigint IDs for interleaved campaigns. Buckets still compare every route field.
   private slotFor(lane: LaneId): number {
@@ -464,6 +485,7 @@ export class AutoBatcher {
       if (!active.size) this.recent.delete(b.cacheIndex);
     } else this.recent.delete(b.cacheIndex);
     this.buckets.delete(b);
+    this.queued -= b.ids.length;
     const storage = b.bodies;
     if (b.ids.length >= 16 || (storage.length >= 4096 && !this.preferred[b.tuning])) this.preferred[b.tuning] = b.size;
     if (b.cuts) finishFrames(b);

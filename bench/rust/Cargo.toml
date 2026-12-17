@@ -1,0 +1,9 @@
+[package]
+name = "tammar-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tammar = { path = "../../sdk" }
+serde_json = "1"

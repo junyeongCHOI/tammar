@@ -1,0 +1,598 @@
+package tammar
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func owner(id string, width int) int {
+	if width == 1 {
+		return 0
+	}
+	if width&(width-1) == 0 {
+		b := id[len(id)-1]
+		n := int(b&15) + 9*int(b>>6)
+		if width > 16 {
+			b = id[len(id)-2]
+			n |= (int(b&15) + 9*int(b>>6)) << 4
+		}
+		return n & (width - 1)
+	}
+	s := id[len(id)-8:]
+	n := uint32(0)
+	for i := 0; i < 8; i++ {
+		c := s[i]
+		n = n<<4 | (uint32(c&15) + 9*uint32(c>>6))
+	}
+	return int(n % uint32(width))
+}
+
+func routedIDs(count, width, index int) ([]string, error) {
+	if !validCount(count) || width < 1 || width > 256 || index < 0 || index >= width {
+		return nil, errInvalid
+	}
+	raw := make([]byte, count*16)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, err
+	}
+	ids := make([]string, count)
+	for i := range ids {
+		d := raw[16*i:]
+		d[6] = d[6]&15 | 64
+		d[8] = d[8]&63 | 128
+		n := int64(be.Uint32(d[12:]))
+		n += int64(index) - n%int64(width)
+		if n > 0xffffffff {
+			n -= int64(width)
+		}
+		be.PutUint32(d[12:], uint32(n))
+		ids[i] = uuid.UUID(d[:16]).String()
+	}
+	return ids, nil
+}
+
+func (q *DistributedClient) PublishEvent(ctx context.Context, lane int64, e Event, ttl int64) (bool, error) {
+	if q.batch.maxItems > 1 {
+		return q.batch.add(ctx, lane, e, ttl)
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	select {
+	case <-q.done:
+		return false, errClosed
+	default:
+	}
+	if err := q.acquire(1, len(e.Payload)); err != nil {
+		return false, err
+	}
+	defer q.release(1, len(e.Payload))
+	if len(e.ID) != 36 {
+		return false, errInvalid
+	}
+	ix := owner(e.ID, len(q.nodes))
+	n, err := q.offer(ctx, lane, e, ttl)
+	if n < 0 && err == nil {
+		n, err = q.nodes[ix].PublishEvents(ctx, lane, []Event{e}, ttl)
+	}
+	if n > 0 && err == nil && len(q.nodes) > 1 {
+		q.single.remember(lane, ix, !e.ScheduledAt.IsZero())
+	}
+	return n > 0, err
+}
+
+type singleReadHint struct {
+	mu               sync.Mutex
+	lane             int64
+	shard            int
+	fair             uint
+	preferred        uint8
+	ready, scheduled bool
+}
+
+func (h *singleReadHint) remember(lane int64, shard int, scheduled bool) {
+	h.mu.Lock()
+	h.lane, h.shard, h.scheduled, h.ready = lane, shard, scheduled, true
+	h.mu.Unlock()
+}
+
+func (h *singleReadHint) start(lane int64, scheduled bool, active []int, fallback int) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.ready || h.lane != lane || h.scheduled != scheduled {
+		return fallback
+	}
+	h.ready = false
+	// Periodically rotate without the local hint so remote writes receive service.
+	h.preferred++
+	if h.preferred%8 == 0 {
+		i := h.fair % uint(len(active))
+		h.fair++
+		return int(i)
+	}
+	if i := slices.Index(active, h.shard); i >= 0 {
+		return i
+	}
+	return fallback
+}
+
+func (q *DistributedClient) PublishEvents(ctx context.Context, lane int64, events []Event, ttl int64) (int, error) {
+	if !validCount(len(events)) || ttl < 0 || ttl > maxMS {
+		return 0, errInvalid
+	}
+	select {
+	case <-q.done:
+		return 0, errClosed
+	default:
+	}
+	size := 0
+	for i := range events {
+		size += len(events[i].Payload)
+	}
+	if err := q.acquire(len(events), size); err != nil {
+		return 0, err
+	}
+	defer q.release(len(events), size)
+	width := len(q.nodes)
+	if width == 1 {
+		return q.nodes[0].PublishEvents(ctx, lane, events, ttl)
+	}
+	var ids [1000]int
+	shards := make([]int, 0, min(width, len(events)))
+	counts := [256]int{}
+	for i, e := range events {
+		if len(e.ID) != 36 {
+			return 0, errInvalid
+		}
+		ix := owner(e.ID, width)
+		ids[i] = ix
+
+		if counts[ix] == 0 {
+			shards = append(shards, ix)
+		}
+		counts[ix]++
+	}
+	if size > pageBytes {
+		return 0, errInvalid
+	}
+	if len(shards) == 1 {
+		return q.nodes[ids[0]].PublishEvents(ctx, lane, events, ttl)
+	}
+	pages := make([][]Event, width)
+	ordered := make([]Event, len(events))
+	offset := 0
+	for _, ix := range shards {
+		end := offset + counts[ix]
+		pages[ix] = ordered[offset:offset:end]
+		offset = end
+	}
+	for i, ix := range ids[:len(events)] {
+		pages[ix] = append(pages[ix], events[i])
+	}
+	prepared := make([]publication, len(shards))
+	_, err := scatter(len(shards), func(i int) (int, error) {
+		ix := shards[i]
+		node := q.nodes[ix]
+		batch, e := node.preparePublication(pages[ix], ttl)
+		if e != nil {
+			return 0, e
+		}
+		n, e := node.publishPrepared(ctx, lane, batch, ttl, true, nil)
+		if n > 0 && e == nil {
+			prepared[i] = batch
+		}
+		return n, e
+	})
+	if err != nil {
+		return 0, err
+	}
+	return scatter(len(shards), func(i int) (int, error) {
+		ix := shards[i]
+		if prepared[i].events == nil {
+			return 0, nil
+		}
+		return q.nodes[ix].publishPrepared(ctx, lane, prepared[i], ttl, false, nil)
+	})
+}
+
+func readFields(o ReadOptions) Object { return Object{"scheduled": o.Scheduled, "worker": o.Worker} }
+func (q *DistributedClient) ConsumeEvent(ctx context.Context, lane int64, g string, o ReadOptions) (*Delivery, error) {
+	rows, err := q.ConsumeEvents(ctx, lane, g, 1, o)
+	if len(rows) == 0 || err != nil {
+		return nil, err
+	}
+	return &rows[0], nil
+}
+func (q *DistributedClient) ConsumeEvents(ctx context.Context, lane int64, g string, n int, o ReadOptions) ([]Delivery, error) {
+	return q.consume(ctx, lane, g, n, readFields(o), nil)
+}
+func (q *DistributedClient) ConsumeOnShard(ctx context.Context, lane int64, g string, shard, n int, o ReadOptions) ([]Delivery, error) {
+	p := readFields(o)
+	p["readShard"] = shard
+	return q.consume(ctx, lane, g, n, p, nil)
+}
+func (q *DistributedClient) poll(p Object) ([]int, int, error) {
+	select {
+	case <-q.done:
+		return nil, 0, errClosed
+	default:
+	}
+	active := q.assigned()
+	if p["readShard"] != nil {
+		ix := int(num(p["readShard"], -1))
+		if ix < 0 || ix >= len(q.nodes) {
+			return nil, 0, errInvalid
+		}
+		if !slices.Contains(active, ix) {
+			return nil, 0, nil
+		}
+		return []int{ix}, 0, nil
+	}
+	if len(active) < 2 {
+		return active, 0, nil
+	}
+	return active, int(q.cursor.Add(1)-1) % len(active), nil
+}
+func (q *DistributedClient) seed(ix int) string {
+	id := uuid.New()
+	if q.layout != "" {
+		id[0] = byte(ix)
+	}
+	return id.String()
+}
+func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n int, p Object, clock *int64) ([]Delivery, error) {
+	w := str(p["worker"])
+	if !validCount(n) || !validName(g) || w != "" && !validName(w) {
+		return nil, errInvalid
+	}
+	ids, start, err := q.poll(p)
+	if err != nil {
+		return nil, err
+	}
+	scheduled := p["scheduled"] == true
+	if n == 1 && len(ids) > 1 && q.batch.maxItems <= 1 && p["readShard"] == nil {
+		start = q.single.start(lane, scheduled, ids, start)
+	}
+	route := decimal(lane)
+	for j := range ids {
+		ix := ids[(start+j)%len(ids)]
+		c := q.nodes[ix]
+		a := params{"lane": route, "name": g, "limit": n, "scheduled": scheduled, "decode": true, "seed": q.seed(ix)}
+		if w != "" {
+			a["worker"] = w
+		}
+		if clock != nil {
+			a["leaseClock"] = true
+		}
+		var cache *partialFrame
+		if n <= 64 {
+			cache = c.partial.Load()
+			if cache != nil {
+				a["cache"] = [1]string{cache.key}
+			}
+		}
+		m, e := c.call(ctx, "e:claim", a)
+		if e != nil {
+			return nil, e
+		}
+		rows, e := m.ToArray()
+		if e != nil {
+			return nil, e
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		if clock != nil {
+			*clock, e = rows[len(rows)-1].AsInt64()
+			if e != nil {
+				return nil, e
+			}
+			rows = rows[:len(rows)-1]
+		}
+		return c.decodeRows(rows, n, false, cache)
+	}
+	return nil, nil
+}
+func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string, ids []string, reason string) (int, error) {
+	if !validCount(len(ids)) || !validName(g) {
+		return 0, errInvalid
+	}
+	width := len(q.nodes)
+	if width == 1 {
+		return q.nodes[0].settle(ctx, lane, g, op, ids, reason)
+	}
+	byID := op == "e:redrive" || op == "e:discard"
+	target := func(id string) int {
+		if byID {
+			return owner(id, width)
+		}
+		return int((id[0]&15+9*(id[0]>>6))*16+(id[1]&15)+9*(id[1]>>6)) % width
+	}
+	first := -1
+	var parts map[int][]string
+	for i, id := range ids {
+		if len(id) != 36 {
+			return 0, errInvalid
+		}
+		ix := target(id)
+		if first == -1 {
+			first = ix
+		}
+		if parts == nil && ix != first {
+			parts = map[int][]string{first: ids[:i:i]}
+		}
+		if parts != nil {
+			parts[ix] = append(parts[ix], id)
+		}
+	}
+	if parts == nil {
+		return q.nodes[first].settle(ctx, lane, g, op, ids, reason)
+	}
+	for _, id := range ids {
+		if uuid.Validate(id) != nil {
+			return 0, errInvalid
+		}
+	}
+	keys := make([]int, 0, len(parts))
+	for k := range parts {
+		keys = append(keys, k)
+	}
+	return scatter(len(keys), func(j int) (int, error) {
+		ix := keys[j]
+		return q.nodes[ix].settle(ctx, lane, g, op, parts[ix], reason)
+	})
+}
+func (q *DistributedClient) AckEvents(ctx context.Context, lane int64, g string, ids []string) (int, error) {
+	return q.settle(ctx, lane, g, "e:ack", ids, "")
+}
+func (q *DistributedClient) FailEvents(ctx context.Context, lane int64, g string, ids []string, reason string) (int, error) {
+	return q.settle(ctx, lane, g, "e:fail", ids, reason)
+}
+func (q *DistributedClient) AckEvent(ctx context.Context, lane int64, g, id string) (bool, error) {
+	n, e := q.AckEvents(ctx, lane, g, []string{id})
+	return n == 1, e
+}
+func (q *DistributedClient) FailEvent(ctx context.Context, lane int64, g, id, r string) (bool, error) {
+	n, e := q.FailEvents(ctx, lane, g, []string{id}, r)
+	return n == 1, e
+}
+
+type publishRoute struct {
+	lane, ttl int64
+	kind      string
+	scheduled bool
+}
+type channelKey struct {
+	publishRoute
+	shard int
+}
+type packet struct {
+	events   []Event
+	done     chan struct{}
+	inserted []bool
+	err      error
+	deadline time.Time
+	target   int
+	bytes    int
+	keys     map[string]bool
+}
+type publisher struct {
+	timer                                               *time.Timer
+	adaptive                                            bool
+	target                                              [256]uint16
+	legacy, closed                                      bool
+	q                                                   *DistributedClient
+	mu                                                  sync.Mutex
+	maxItems, maxBytes, limit, byteLimit, pending, used int
+	queued                                              map[publishRoute]int
+	wait                                                time.Duration
+	windows                                             map[channelKey]*packet
+	drained                                             chan struct{}
+}
+
+func (p *publisher) init(q *DistributedClient, opt any) error {
+	if opt == false {
+		return nil
+	}
+	cfg := obj(opt)
+	p.q = q
+	p.windows = make(map[channelKey]*packet)
+	p.maxItems = int(num(cfg["maxItems"], 64))
+	p.adaptive = cfg["adaptive"] == true || (cfg["adaptive"] == nil && cfg["maxItems"] == nil)
+	if p.adaptive && len(q.opts.FanoutGroups) > 0 && len(q.opts.Shards) > 1 && cfg["maxItems"] == nil {
+		p.maxItems = 512
+	}
+
+	p.maxBytes = int(num(cfg["maxBytes"], 1048576))
+	p.wait = time.Duration(num(cfg["maxWaitMs"], 2)) * time.Millisecond
+	p.limit = int(num(cfg["maxPending"], int64(q.maxPending)))
+	p.byteLimit = int(num(cfg["maxPendingBytes"], int64(q.maxPendingBytes)))
+	if !validCount(p.maxItems) || p.maxBytes <= 0 || p.wait < time.Millisecond || p.wait > 2147483647*time.Millisecond || p.limit < 1 || p.byteLimit < 1 {
+		return errInvalid
+	}
+	return nil
+}
+func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if len(e.ID) != 36 || uuid.Validate(e.ID) != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || len(e.Type) > 128 || !eventType.MatchString(e.Type) {
+		return false, errInvalid
+	}
+	if err := p.q.acquire(1, len(e.Payload)); err != nil {
+		return false, err
+	}
+	defer p.q.release(1, len(e.Payload))
+	k := channelKey{publishRoute{lane, ttl, e.Type, !e.ScheduledAt.IsZero()}, owner(e.ID, len(p.q.nodes))}
+	p.mu.Lock()
+	select {
+	case <-p.q.done:
+		p.mu.Unlock()
+		return false, errClosed
+	default:
+	}
+	if p.closed {
+		p.mu.Unlock()
+		return false, errClosed
+	}
+	if p.pending >= p.limit || p.used+len(e.Payload) > p.byteLimit {
+		p.mu.Unlock()
+		return false, errors.New("tammar: publication backlog full")
+	}
+	if p.pending == 0 {
+		p.drained = make(chan struct{})
+		if p.legacy {
+			p.q.buffers.Store(p, true)
+		}
+	}
+	p.pending++
+	p.used += len(e.Payload)
+	id := strings.ToLower(e.ID)
+	b := p.windows[k]
+	if b != nil && (b.bytes+len(e.Payload) > p.maxBytes || b.keys[id]) {
+		p.drain(k, b)
+		b = nil
+	}
+	if b == nil {
+		target := p.maxItems
+		if p.adaptive {
+			target = min(64, target)
+			if p.target[k.shard] != 0 {
+				target = min(p.maxItems, int(p.target[k.shard]))
+			}
+		}
+		b = &packet{
+			events: make([]Event, 0, min(target, 16)), done: make(chan struct{}),
+			keys: make(map[string]bool), deadline: time.Now().Add(p.wait), target: target,
+		}
+		p.windows[k] = b
+		if p.timer == nil {
+			p.timer = time.AfterFunc(p.wait, p.expire)
+		}
+	}
+	b.keys[id] = true
+	index := len(b.events)
+	b.events = append(b.events, e)
+	b.bytes += len(e.Payload)
+	if p.queued == nil && !p.legacy && !p.adaptive && len(p.q.nodes) > 1 {
+		p.queued = make(map[publishRoute]int)
+	}
+	if p.queued != nil {
+		p.queued[k.publishRoute]++
+	}
+	if len(b.events) == b.target || b.bytes >= p.maxBytes {
+		p.drain(k, b)
+	}
+	// A full window can dispatch even when its events span several shards.
+	if p.queued[k.publishRoute] >= p.maxItems {
+		for shard := range p.q.nodes {
+			key := channelKey{k.publishRoute, shard}
+			if batch := p.windows[key]; batch != nil {
+				p.drain(key, batch)
+			}
+		}
+	}
+	p.mu.Unlock()
+	// Payload ownership returns to the caller only after the writer has stopped reading it.
+	<-b.done
+	return b.inserted[index], b.err
+}
+func (p *publisher) drain(k channelKey, b *packet) {
+	delete(p.windows, k)
+	if p.queued != nil {
+		route := k.publishRoute
+		left := p.queued[route] - len(b.events)
+		if left == 0 {
+			delete(p.queued, route)
+		} else {
+			p.queued[route] = left
+		}
+	}
+	b.keys = nil
+	if p.adaptive && len(b.events) >= b.target {
+		p.target[k.shard] = uint16(min(p.maxItems, 2*b.target))
+	}
+	go func() {
+		count := len(b.events)
+		mask := make([]bool, count)
+		var err error
+		if p.legacy {
+			ids := make([]string, len(mask))
+			payloads := make([][]byte, len(mask))
+			for i, e := range b.events {
+				ids[i], payloads[i] = e.ID, e.Payload
+			}
+			var at any
+			if k.scheduled {
+				at = b.events[0].ScheduledAt
+			}
+			_, err = p.q.legacyWrite(context.Background(), k.lane, "u", ids, payloads, at, k.ttl, mask)
+		} else {
+			_, err = p.q.nodes[k.shard].publish(context.Background(), k.lane, b.events, k.ttl, mask)
+		}
+		b.events, b.inserted, b.err = nil, mask, err
+		p.mu.Lock()
+		p.pending -= count
+		p.used -= b.bytes
+		close(b.done)
+		if p.pending == 0 {
+			if p.legacy {
+				p.q.buffers.Delete(p)
+			}
+			close(p.drained)
+		}
+		p.mu.Unlock()
+	}()
+}
+func (p *publisher) flush(ctx context.Context) error {
+	p.mu.Lock()
+	for k, b := range p.windows {
+		p.drain(k, b)
+	}
+	d := p.drained
+	p.mu.Unlock()
+	if d != nil {
+		select {
+		case <-d:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// A single timer services all open windows of this publisher.
+func (p *publisher) expire() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	var first time.Time
+	for k, b := range p.windows {
+		if b.deadline.After(now) {
+			if first.IsZero() || b.deadline.Before(first) {
+				first = b.deadline
+			}
+			continue
+		}
+		if p.adaptive {
+			target := 16 * ((len(b.events) + 15) / 16)
+			if len(p.q.opts.FanoutGroups) > 0 {
+				target = 64 * ((len(b.events) + 47) / 48)
+			}
+			p.target[k.shard] = uint16(min(p.maxItems, target))
+		}
+		p.drain(k, b)
+	}
+	if first.IsZero() {
+		p.timer = nil
+	} else {
+		p.timer.Reset(time.Until(first))
+	}
+}

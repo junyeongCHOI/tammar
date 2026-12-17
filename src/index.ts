@@ -17,7 +17,7 @@ import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type
 import { BulkBatcher } from './bulk.js';
 import type { Batch } from './auto-batch.js';
 import { pollWorkers, type WorkerPoolOptions } from './workers.js';
-import { eventSignature, PayloadCodec } from './codec.js';
+import { eventSignature, PayloadCodec, pooledRawFrame } from './codec.js';
 import { LegacyQueue } from './legacy.js';
 import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, copyRange, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
 import { finishMaintenance } from './shard-router.js';
@@ -29,6 +29,7 @@ import {
   consumerArgs,
   consumerName,
   eventBatch,
+  eventBuffer,
   prepareEvents,
   PAGE_FRAMES,
   MAX_READY_PAGES,
@@ -288,8 +289,7 @@ export class Queue extends LegacyQueue {
 
   publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number): Promise<boolean> {
     try {
-      const body = event.payload;
-      if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
+      const body = eventBuffer(event.payload);
       if (!this.auto) return this.submit(1, body.length, () => this.publishSingle(lane, event, body, ttlMs));
       const id = event.eventId;
       const scheduled = event.scheduledAt ?? null;
@@ -512,8 +512,13 @@ export class Queue extends LegacyQueue {
       if (frames.length === source.length &&
           (plain < count || b.immediateFrames || this.fanoutGroups || frames.every(frame => frame.length <= 64 * 1024))) {
         // A raw frame shares the same offsets, ID list and ACK path as its compressed peers.
+        const pool = this.auto?.pool;
+        let storage: Buffer[] | undefined;
         if (plain) for (let i = 0; i < frames.length; i++) {
-          if (frames[i] === source[i]) frames[i] = this.frame.rawFrame(source[i]);
+          if (frames[i] !== source[i]) continue;
+          frames[i] = pool && source[i].length >= 4096 && source[i].length <= 65536
+            ? pooledRawFrame(source[i], pool, storage ??= [])
+            : this.frame.rawFrame(source[i]);
         }
         const clock = !uniform
           ? compactSchedule(b.timestamps ?? b.dates!, groups, b.immediateFrames) : undefined;
@@ -537,6 +542,8 @@ export class Queue extends LegacyQueue {
           },
           frames
         );
+        // A fallback may still need the envelopes. Only recycle confirmed writes.
+        if (storage && (accepted === 1 || accepted === 2)) for (const buf of storage) pool!.put(buf);
         if (accepted === 1 && validateOnly) return [];
         if (accepted === 1 || accepted === 2) return new Array<boolean>(count).fill(accepted === 1);
         if (Array.isArray(accepted)) return b.splitOnRetry ?? verifyReplay(accepted, this.frame);

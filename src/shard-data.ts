@@ -122,6 +122,8 @@ export abstract class ShardData {
   private readonly initial: number[];
   private cursor = 0;
   private probe = 0;
+  private recentWrite?: { lane: string; scheduled: boolean; shard: number };
+  private hinted = 0;
   private readonly jointTurns = new Map<string, number>();
   private readonly idleDispatch: number[] = [];
   private spread = 0;
@@ -191,13 +193,24 @@ export abstract class ShardData {
     return this.assignment ? this.spread++ % (count - 1) : 0;
   }
 
+  // Try a confirmed local write once. Reserve regular turns for other producers.
+  private readOffset(active: readonly number[], p: any) {
+    const hint = this.recentWrite;
+    if (hint && p.limit === 1 && p.lane === hint.lane && p.scheduled === hint.scheduled) {
+      this.recentWrite = undefined;
+      const offset = active.indexOf(hint.shard);
+      if (offset >= 0 && (++this.hinted & 7)) return offset;
+    }
+    return this.nextOffset(active.length);
+  }
+
   private async read(op: string, p: any, indexes: string[]): Promise<any> {
     const events = op === 'e:claim';
     const previous = events ? p.previous : p.prev?.r;
     const active = this.active;
     const count = active.length;
     const first = previous ? this.receiptOwner(previous) : -1;
-    const offset = previous ? active.indexOf(first) : this.nextOffset(count);
+    const offset = previous ? active.indexOf(first) : events ? this.readOffset(active, p) : this.nextOffset(count);
     // A handed-off receipt can still be acknowledged, but cannot admit more work.
     const settleOnly = offset < 0;
     if (!count && !previous) return events ? [] : [0, []];
@@ -287,7 +300,12 @@ export abstract class ShardData {
           if (op === 'e:pack') return this.writes.run(shard, p, bodies);
           this.writes.beforeDirect(shard, !!p.validateOnly);
         }
-        return this.local(shard, op, p, bodies, indexes);
+        const result = await this.local(shard, op, p, bodies, indexes);
+        if (!this.writes && op === 'e:publish' && !p.validateOnly && p.items.length === 1 &&
+            result[0] === 1 && this.active.length > 1) {
+          this.recentWrite = { lane: p.lane, scheduled: p.items[0][3] !== false, shard };
+        }
+        return result;
       }
       case 'e:ready': {
         const active = this.active;

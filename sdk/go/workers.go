@@ -1,0 +1,253 @@
+package tammar
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// ProcessOptions bounds both deliveries per claim and parallel application callbacks.
+type ProcessOptions struct {
+	ReadOptions
+	Limit, Concurrency int // Defaults 64 and 1.
+}
+
+type Handler func(context.Context, Delivery) error
+
+func failureText(cause error) string {
+	text := strings.TrimSpace(strings.ReplaceAll(cause.Error(), "\x00", ""))
+	if len(text) > 512 {
+		chars := []rune(text)
+		text = string(chars[:min(512, len(chars))])
+	}
+	if text == "" {
+		return "event handler failed"
+	}
+	return text
+}
+
+func runHandler(ctx context.Context, handle Handler, d Delivery) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("handler panicked")
+		}
+	}()
+	return handle(ctx, d)
+}
+
+func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group string, handle Handler, o ProcessOptions) (int, error) {
+	if o.Limit == 0 {
+		o.Limit = 64
+	}
+	if o.Concurrency == 0 {
+		o.Concurrency = 1
+	}
+	if handle == nil || !validCount(o.Concurrency) {
+		return 0, errInvalid
+	}
+	var clock int64
+	start := time.Now()
+	rows, err := q.consume(ctx, lane, group, o.Limit, readFields(o.ReadOptions), &clock)
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	if clock <= 0 {
+		return 0, errReply
+	}
+	deadline := func(d Delivery) time.Time {
+		return start.Add(time.Duration(d.AckDueAt.UnixMilli()-clock) * time.Millisecond)
+	}
+	first := deadline(rows[0])
+	for _, d := range rows {
+		if t := deadline(d); t.Before(first) {
+			first = t
+		}
+	}
+	var next atomic.Int32
+	var mu sync.Mutex
+	var faults []error
+	ok := make([]string, 0, len(rows))
+	failed := make(map[string][]string)
+	worker := func() {
+		for {
+			i := int(next.Add(1) - 1)
+			if i >= len(rows) {
+				return
+			}
+			d := rows[i]
+			expired := !time.Now().Before(deadline(d))
+			var cause error
+			if !expired {
+				cause = runHandler(ctx, handle, d)
+			}
+			mu.Lock()
+			switch {
+			case expired:
+				faults = append(faults, fmt.Errorf("deadline passed for %s", d.ID))
+			case cause != nil:
+				reason := failureText(cause)
+				failed[reason] = append(failed[reason], d.Receipt)
+				faults = append(faults, fmt.Errorf("handler failed for %s: %w", d.ID, cause))
+			default:
+				ok = append(ok, d.Receipt)
+			}
+			mu.Unlock()
+		}
+	}
+	// Reserve enough time to settle completed work even when another handler stalls.
+	settle := context.WithoutCancel(ctx)
+	ack := func(ids []string) error {
+		if len(ids) == 0 {
+			return nil
+		}
+		n, err := q.AckEvents(settle, lane, group, ids)
+		if err == nil && n != len(ids) {
+			return errors.New("event acknowledgement rejected")
+		}
+		return err
+	}
+	var earlyErr error
+	fired := make(chan struct{})
+	remaining := time.Until(first)
+	timer := time.AfterFunc(remaining-min(time.Second, remaining/4), func() {
+		mu.Lock()
+		ids := ok
+		ok = nil
+		mu.Unlock()
+		earlyErr = ack(ids)
+		close(fired)
+	})
+	var wg sync.WaitGroup
+	for i := 1; i < min(o.Concurrency, len(rows)); i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); worker() }()
+	}
+	worker()
+	wg.Wait()
+	if !timer.Stop() {
+		<-fired
+	}
+	faults = append(faults, earlyErr, ack(ok))
+	for reason, receipts := range failed {
+		n, err := q.FailEvents(settle, lane, group, receipts, reason)
+		if err == nil && n != len(receipts) {
+			err = errors.New("event failure rejected")
+		}
+		faults = append(faults, err)
+	}
+	if err = errors.Join(faults...); err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+type WorkerOptions struct {
+	ProcessOptions
+	Adaptive       Object // min, max, initial, targetLatencyMs, workersPerUnit
+	Interval, Idle time.Duration
+	ReadLoad       func() (Object, error)
+	OnSample       func(Object, int) error
+}
+
+// RunEventWorkers stops admitting new polls on cancellation and drains in-flight handlers.
+func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, group string, handle Handler, o WorkerOptions) error {
+	if o.Interval == 0 {
+		o.Interval = time.Second
+	}
+	if o.Idle == 0 {
+		o.Idle = 25 * time.Millisecond
+	}
+	if handle == nil || o.Interval < time.Millisecond || o.Idle < time.Millisecond {
+		return errInvalid
+	}
+	pool, err := q.object(ctx, "adaptiveWorkers", o.Adaptive)
+	if err != nil {
+		return err
+	}
+	steady := context.WithoutCancel(ctx)
+	defer q.Release(steady, pool)
+	initial, ok := pool["concurrency"].(float64)
+	if !ok || initial < 1 || initial > 16 {
+		return errReply
+	}
+	width := int(initial)
+	type poll struct {
+		n       int
+		elapsed time.Duration
+		err     error
+	}
+	done := make(chan poll, 16)
+	ticker := time.NewTicker(o.Interval)
+	defer ticker.Stop()
+	start := time.Now()
+	var total, hits, polls, running int
+	var busy time.Duration
+	var faults []error
+	for ctx.Err() == nil && len(faults) == 0 {
+		for running < width {
+			running++
+			go func() {
+				t := time.Now()
+				n, e := q.ProcessEvents(steady, lane, group, handle, o.ProcessOptions)
+				elapsed := time.Since(t)
+				if n == 0 && e == nil {
+					select {
+					case <-ctx.Done():
+					case <-time.After(o.Idle):
+					}
+				}
+				done <- poll{n, elapsed, e}
+			}()
+		}
+		select {
+		case <-ctx.Done():
+		case p := <-done:
+			running--
+			polls++
+			if p.n > 0 {
+				total += p.n
+				hits++
+				busy += p.elapsed
+			}
+			if p.err != nil {
+				faults = append(faults, p.err)
+			}
+		case <-ticker.C:
+			sample := Object{}
+			if o.ReadLoad != nil {
+				load, e := o.ReadLoad()
+				if e != nil {
+					faults = append(faults, e)
+					continue
+				}
+				for k, v := range load {
+					sample[k] = v
+				}
+			}
+			sample["elapsedMs"] = float64(time.Since(start)) / 1e6
+			sample["completed"] = total
+			sample["hitRatio"] = float64(hits) / float64(max(1, polls))
+			sample["meanLatencyMs"] = float64(busy) / float64(max(1, hits)) / 1e6
+			start = time.Now()
+			total, hits, polls, busy = 0, 0, 0, 0
+			width, err = q.number(steady, "sampleWorkers", pool, sample)
+			if err == nil && (width < 1 || width > 16) {
+				err = errReply
+			}
+			if err == nil && o.OnSample != nil {
+				err = o.OnSample(sample, width)
+			}
+			if err != nil {
+				faults = append(faults, err)
+			}
+		}
+	}
+	for ; running > 0; running-- {
+		faults = append(faults, (<-done).err)
+	}
+	return errors.Join(faults...)
+}

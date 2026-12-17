@@ -1,0 +1,279 @@
+// Package tammar provides direct and distributed Tammar queue clients.
+package tammar
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/junyeongCHOI/tammar/sdk/internal/protocol"
+	"github.com/valkey-io/valkey-go"
+)
+
+var (
+	script           = valkey.NewLuaScript(protocol.Events())
+	namespacePattern = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,96}$`)
+	serverless       = regexp.MustCompile(`(?i)\.serverless\.[^.]+\.cache\.amazonaws\.com(\.cn)?\.?$`)
+	errReply         = errors.New("tammar: invalid Valkey reply")
+	// ErrUnknownOutcome means the operation may have run. Reconcile before retrying.
+	ErrUnknownOutcome = errors.New("tammar: unknown operation outcome")
+)
+
+type Options struct {
+	RequireAOF                         bool
+	ConnectTimeoutMS, CommandTimeoutMS int
+	CA                                 []byte
+	URL                                string
+	Namespace                          string
+	CompletionGraceMS                  *int64 // nil keeps completed IDs for one minute.
+	Cluster                            bool
+	PersistentHistory                  bool
+	DisableCompression                 bool
+}
+
+// Client reuses connections and is safe for concurrent calls.
+type Client struct {
+	db                valkey.Client
+	events, control   []string
+	grace             int64
+	persist, compress bool
+	partial           atomic.Pointer[partialFrame]
+	distributed       *DistributedClient
+	index             int
+	prefix            string
+	dispatch          bool
+}
+
+func Open(o Options) (*Client, error) {
+	if o.Namespace == "" {
+		o.Namespace = "default"
+	}
+	if !namespacePattern.MatchString(o.Namespace) {
+		return nil, errors.New("tammar: invalid namespace")
+	}
+	grace := int64(60000)
+	if o.CompletionGraceMS != nil {
+		grace = *o.CompletionGraceMS
+	}
+	if grace < 0 || grace > 31536000000 {
+		return nil, errors.New("tammar: invalid completion grace")
+	}
+	if o.URL == "" {
+		o.URL = "redis://127.0.0.1:6379"
+	}
+	u, err := url.Parse(o.URL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "redis" && u.Scheme != "rediss") ||
+		(u.Path != "" && u.Path != "/" && u.Path != "/0") || strings.ContainsAny(o.URL, "\\ \t\n\r?#") {
+		return nil, errors.New("tammar: expected redis:// or rediss:// on database 0")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "6379"
+	}
+	if p, e := strconv.ParseUint(port, 10, 16); e != nil || p == 0 {
+		return nil, errors.New("tammar: invalid port")
+	}
+	if serverless.MatchString(u.Hostname()) && (u.Scheme != "rediss" || port != "6379" || !o.Cluster) {
+		return nil, errors.New("tammar: Serverless requires cluster mode and TLS on port 6379")
+	}
+	opts := valkey.ClientOption{
+		InitAddress:  []string{net.JoinHostPort(u.Hostname(), port)},
+		DisableCache: true, DisableRetry: true, AlwaysRESP2: true,
+		ForceSingleClient: !o.Cluster, PipelineMultiplex: -1, RingScaleEachConn: 8,
+		ReadBufferEachConn: 65536, WriteBufferEachConn: 65536,
+		ConnWriteTimeout: 10 * time.Second,
+	}
+	if u.User != nil {
+		opts.Username = u.User.Username()
+		opts.Password, _ = u.User.Password()
+	}
+	if u.Scheme == "rediss" {
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.Hostname()}
+	}
+	if err := connectionOptions(o, &opts); err != nil {
+		return nil, err
+	}
+	db, err := valkey.NewClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	q := &Client{db: db, grace: grace, persist: o.Cluster || o.PersistentHistory, compress: !o.DisableCompression}
+	q.setKeys("{tammar:"+o.Namespace+"}:", false)
+	return q, nil
+}
+func (q *Client) setKeys(prefix string, dispatch bool) {
+	q.prefix, q.dispatch = prefix, dispatch
+	q.control = nil
+	for _, key := range []string{
+		"state", "bodies", "history", "timers", "groups", "subscriptions", "ready", "dead",
+		"groupTimers", "legacy", "legacyTimers", "legacyBodies", "legacyHistory", "members",
+	} {
+		q.control = append(q.control, prefix+key)
+	}
+	if dispatch {
+		q.control = append(q.control, prefix+"dueLanes")
+	}
+	q.control = append(q.control, prefix+"single", prefix+"fifo")
+	q.events = append(q.control[:8:8], q.control[14:]...)
+}
+
+func (q *Client) Close() { q.db.Close(); q.partial.Store(nil) }
+
+type params map[string]any
+type message = valkey.ValkeyMessage
+
+func (q *Client) call(ctx context.Context, op string, p params, bodies ...string) (message, error) {
+	if err := ctx.Err(); err != nil {
+		return message{}, err
+	}
+	if q.distributed != nil && q.distributed.layout != "" {
+		switch op {
+		case "g:retention", "g:delete", "g:deleteQuota", "g:deleteConsumer", "g:lane", "g:quota", "g:quotas", "g:create", "g:rate", "g:state", "g:scale", "g:delay", "g:fair", "g:groups", "g:attach", "g:detach", "e:create", "e:pause", "e:rate", "e:filters":
+			return q.distributed.change(ctx, op, p)
+		}
+	}
+	return q.run(ctx, op, p, nil, bodies...)
+}
+func (q *Client) run(ctx context.Context, op string, p params, indexes []string, bodies ...string) (message, error) {
+	keys := q.events
+	if op == "e:stats" || !strings.HasPrefix(op, "e:") {
+		keys = q.control
+	}
+	if len(indexes) > 0 {
+		keys = append([]string(nil), q.control[:14]...)
+		for _, k := range indexes {
+			keys = append(keys, q.prefix+k)
+		}
+		keys = append(keys, q.control[14:]...)
+	}
+	sharded := q.distributed != nil && q.distributed.layout != ""
+	program := script
+	if strings.HasPrefix(op, "l:") {
+		program = legacyScript
+	}
+	if sharded {
+		p["layout"] = q.distributed.layout
+		p["shardIndex"] = q.index
+		program = shardScript
+		if strings.HasPrefix(op, "l:") {
+			program = shardLegacyScript
+		}
+	}
+	if q.dispatch {
+		p["dispatch"] = true
+	}
+	if q.persist {
+		p["persist"] = true
+	}
+	switch op {
+	case "e:publish", "e:pack", "l:put":
+		p["grace"] = q.grace
+	case "e:pause", "e:rate", "g:state", "g:rate", "g:detach", "g:groups", "g:quotas", "g:fair":
+		p["change"] = uuid.NewString()
+	}
+
+	args := make([]string, 2+len(bodies))
+	args[0] = op
+	copy(args[2:], bodies)
+	for attempt := 0; attempt < 32; attempt++ {
+		b, err := json.Marshal(p)
+		if err != nil {
+			return message{}, err
+		}
+		args[1] = valkey.BinaryString(b)
+		if q.distributed != nil {
+			select {
+			case q.distributed.slots <- struct{}{}:
+			case <-ctx.Done():
+				return message{}, ctx.Err()
+			}
+		}
+		result := program.Exec(ctx, q.db, keys, args)
+		if q.distributed != nil {
+			<-q.distributed.slots
+		}
+		if err = result.NonValkeyError(); err != nil {
+			return message{}, fmt.Errorf("%w: %w", ErrUnknownOutcome, err)
+		}
+		m, err := result.ToMessage()
+		if !sharded || err != nil || !m.IsInt64() {
+			return m, err
+		}
+		code, _ := m.AsInt64()
+		switch code {
+		case -8:
+			if _, err = q.distributed.change(ctx, "", nil); err != nil {
+				return message{}, err
+			}
+			continue
+		case -10:
+			select {
+			case <-ctx.Done():
+				return message{}, ctx.Err()
+			case <-time.After(2 * time.Millisecond):
+			}
+		case -7:
+			credit := params{"lane": p["lane"], "target": q.index, "chunk": q.distributed.opts.QuotaBatchSize, "required": p["limit"]}
+			if p["name"] != nil {
+				credit["name"] = p["name"]
+			}
+			groups, _ := p["groups"].([]string)
+			if op == "e:joint" {
+				credit["groups"] = groups
+			}
+			if op == "e:claim" {
+				credit["scheduled"] = p["scheduled"]
+			}
+			for pass := 0; pass < max(1, len(groups)); pass++ {
+				v, e := q.distributed.change(ctx, "m:credit", credit)
+				if e != nil {
+					return message{}, e
+				}
+				value, _ := v.ToString()
+				if value == "recheck" {
+					credit["rechecked"] = true
+					pass--
+					if attempt > 1 {
+						return message{}, errReply
+					}
+					attempt++
+					continue
+				}
+				if value != "more" {
+					break
+				}
+			}
+		default:
+			return m, nil
+		}
+		p["rebalanced"] = true
+		for _, k := range []string{"previous", "prev", "pages", "expected"} {
+			delete(p, k)
+		}
+	}
+	return message{}, errors.New("tammar: shard change did not converge")
+}
+func (q *Client) count(ctx context.Context, op string, p params) (int, error) {
+	m, err := q.call(ctx, op, p)
+	if err != nil {
+		return 0, err
+	}
+	n, err := m.AsInt64()
+	if err != nil || n < 0 || n > 50000 {
+		return 0, errReply
+	}
+	return int(n), nil
+}
+
+func decimal(x int64) string { return strconv.FormatInt(x, 10) }
+func validCount(n int) bool  { return n >= 1 && n <= 1000 }

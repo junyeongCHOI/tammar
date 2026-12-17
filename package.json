@@ -1,7 +1,7 @@
 {
   "name": "tammar",
-  "version": "1.1.0",
-  "description": "TypeScript job queue for Valkey with scheduled delivery, shared rate limits, consumer groups and Zstandard batching",
+  "version": "1.2.0",
+  "description": "Valkey job queue for Node.js and Bun with scheduled jobs, consumer groups, shared rate limits and Zstandard compression.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./bun": {
+      "types": "./dist/bun.d.ts",
+      "import": "./dist/bun.js"
     }
   },
   "files": [
@@ -17,9 +21,12 @@
     "native",
     "README.md",
     "README.*.md",
+    "llms.txt",
     "SECURITY.md",
     "assets/tammar.png",
-    "docs"
+    "docs",
+    "sdk/README.md",
+    "sdk/*/README.md"
   ],
   "engines": {
     "node": "^22.15.0 || >=23.8.0"
@@ -28,7 +35,12 @@
     "prepare": "npm run build",
     "build": "tsc -p tsconfig.json",
     "build:native": "node native/build.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "sdk:sync": "npm run build && node scripts/export-protocol.mjs",
+    "sdk:check": "npm run build && node scripts/export-protocol.mjs --check",
+    "test": "npm run sdk:check && node --test test/*.test.mjs",
+    "test:integration": "python3 bench/run.py check",
+    "bench": "python3 bench/run.py"
   },
   "devDependencies": {
     "@types/node": "22.20.5",
@@ -48,12 +60,16 @@
   },
   "keywords": [
     "valkey",
-    "typescript",
     "job-queue",
+    "nodejs",
+    "bun",
+    "typescript",
     "message-queue",
     "scheduled-jobs",
     "consumer-groups",
     "rate-limiting",
+    "dead-letter-queue",
+    "idempotency",
     "elasticache",
     "zstd"
   ],

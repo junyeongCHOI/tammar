@@ -161,9 +161,9 @@ export class BulkBatcher {
     if (!w) {
       const created: Window = { key, parts: new Map(), calls: [], count: 0, bytes: 0, borrowed: 0, forecast: 0 };
       this.windows.set(key, created);
-      // Full calls dispatch synchronously. Mixed bursts share one microtask.
+      // A full caller batch can share this turn, but never waits for the timer.
       if (ids.length < this.target) {
-        if (mixed) queueMicrotask(() => { if (this.windows.get(key) === created) this.dispatch(created); });
+        if (mixed || ids.length >= this.maxItems) queueMicrotask(() => { if (this.windows.get(key) === created) this.dispatch(created); });
         else {
           created.deadline = Math.floor(performance.now()) + this.wait;
           this.timer ??= setTimeout(this.expire, this.wait);

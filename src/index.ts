@@ -133,7 +133,7 @@ export interface EventPage extends ReadyEventLane {
   readonly fallback: boolean;
 }
 
-type EventRows = [Buffer, Buffer | Buffer[] | null, (Buffer | null)?, Buffer?, Buffer?, SharedClaim?][];
+type EventRows = [Buffer, Buffer | Buffer[] | null, (Buffer | null)?, Buffer?, Buffer?, SharedClaim?][] & { cache?: ReturnType<PartialFrames['frames']> };
 
 // The low six bits of a packed DLQ entry select the frame rank. The rest select the page row.
 type DeadPage = ([Buffer, Buffer | null] | [Buffer, Buffer, Buffer, Buffer | null, number[]])[];
@@ -351,7 +351,8 @@ export class Queue extends LegacyQueue {
 
   async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<number> {
     if (this.closing) throw new Error('Queue closed');
-    const input = prepareEvents(events, this.encoder, this.shardCount);
+    const direct = !this.auto && this.pack && this.engine instanceof Engine;
+    const input = prepareEvents(events, this.encoder, this.shardCount, direct);
     return this.submit(input.ids.length, input.bytes, () => {
       const batch = eventBatch(lane, input, ttl(ttlMs), this.shardCount, this.pack, this.bulk);
       if (batch instanceof Promise) return batch;
@@ -400,7 +401,7 @@ export class Queue extends LegacyQueue {
     let uniform = true;
     let packable = true;
     // Immediate and scheduled streams each start at a frame boundary.
-    if (b.commonType && this.fanoutGroups) {
+    if (b.commonType && ((!b.timestamps && !b.dates) || this.fanoutGroups)) {
       if (b.immediateFrames) uniform = false;
       else if (b.timestamps) {
         for (let i = 1; i < count; i++) {
@@ -449,7 +450,7 @@ export class Queue extends LegacyQueue {
       throw new Error('Event IDs changed during duplicate verification');
     };
     const item = (i: number, ix: number, pos: number | false, enc: boolean) => [
-      b.ids[i],
+      normalizedUuid(b.ids[i]),
       signatures().toString('base64url', SHA256_SIZE * i, SHA256_SIZE * (i + 1)),
       typeAt(i),
       timestamp(i),
@@ -598,9 +599,10 @@ export class Queue extends LegacyQueue {
       : (this.#partial ??= new PartialFrames()).decode(this.frame!, wire, last);
   }
 
-  private readBodies(wire: Buffer, n = 0, slots?: number[], last = false, shared?: SharedClaim['source']) {
+  private readBodies(wire: Buffer, n = 0, slots?: number[], last = false, shared?: SharedClaim['source'], plain?: Buffer) {
     let decoded: Buffer;
-    if (shared) {
+    if (plain) decoded = plain;
+    else if (shared) {
       // Decode once. Each subscriber gets a writable frame of its own.
       const plain = shared.plain ??= this.frame!.decodeFrame(wire);
       decoded = --shared.remaining ? copyRange(plain, 0, plain.length) : plain;
@@ -641,10 +643,12 @@ export class Queue extends LegacyQueue {
         });
         continue;
       }
-      if (row[3] && m.bin && !Buffer.isBuffer(row[3])) throw new Error('Invalid packet ID count');
-      const ids = row[3] ? (m.bin ? row[3] : row[3].toString()) : m.ids;
+      const cached = !data && m.frame ? rows.cache?.get(m.frame) : undefined;
+      const vector = cached?.wire ?? row[3];
+      if (vector && m.bin && !Buffer.isBuffer(vector)) throw new Error('Invalid packet ID count');
+      const ids = vector ? (m.bin ? vector : vector.toString()) : m.ids;
       if (ids) {
-        if (!data || dead || typeof m.root !== 'string' || m.root.length !== 34)
+        if ((!data && !cached) || dead || typeof m.root !== 'string' || m.root.length !== 34)
           throw new Error('Invalid packed event');
         const n = ids.length / (typeof ids === 'string' ? 36 : 16);
         const count = m.count ?? n, start = (m.first ?? 1) - 1;
@@ -653,7 +657,7 @@ export class Queue extends LegacyQueue {
             (m.map && (!Array.isArray(m.map) || m.map.length !== n)) ||
             (m.times && (!Array.isArray(m.times) || m.times.length !== n)))
           throw new Error('Invalid packet range');
-        const schedule = row[4] ?? null;
+        const schedule = cached?.schedule ?? row[4] ?? null;
         if (schedule && (!Buffer.isBuffer(schedule) || schedule.length !== 3 * n ||
             !Number.isSafeInteger(m.at) || m.times || m.map || m.separate))
           throw new Error('Invalid packed schedule');
@@ -670,11 +674,23 @@ export class Queue extends LegacyQueue {
           bodies = m.enc ? data.map((v) => this.decoder!.decode(v)) : data;
           if (!m.enc && this.decoder) for (const body of bodies) this.decoder.checkLength(body.length);
         } else {
-          if (!this.frame || !Buffer.isBuffer(data)) throw new Error('Invalid frame');
+          if (!this.frame || (!Buffer.isBuffer(data) && !(cached && count < n))) throw new Error('Invalid frame');
+          const wire = data as Buffer;
           if (count < n) {
-            bodies = this.readBodies(data, n, slots!, start + count === n);
+            const last = start + count === n;
+            let plain = cached?.plain;
+            if (typeof m.frame === 'string' && vector && !this.closing) {
+              const cache = this.#partial ??= new PartialFrames();
+              plain ??= cache.peek(m.frame)?.plain;
+              if (last) cache.take(m.frame);
+              else if (!plain) {
+                plain = this.frame.decodeFrame(wire);
+                plain = cache.keep(m.frame, vector, plain, schedule) ?? plain;
+              }
+            }
+            bodies = this.readBodies(wire, n, slots!, last, undefined, plain);
           } else {
-            const raw = this.readBodies(data, 0, undefined, false, shared);
+            const raw = this.readBodies(wire, 0, undefined, false, shared);
             if (raw.length !== n) throw new Error('Invalid packet ID count');
             bodies = slots && !mixed ? slots.map(pos => raw[pos]) : raw;
           }
@@ -848,6 +864,37 @@ export class Queue extends LegacyQueue {
 
   async ackEventBlocks(lane: LaneId, group: string, blocks: readonly EventBlock[]): Promise<number> {
     return this.engine.run('e:ack', { ...subscriber(lane, group), ids: ClaimedBlock.receipts(blocks) });
+  }
+
+  /** Settle a completed block batch before claiming the next one. A short ACK stops the turn. */
+  async turnEventBlocks(
+    lane: LaneId, group: string, previous: readonly EventBlock[], limit: number,
+    { scheduled = false, worker, readShard }: EventReadOptions = {}
+  ): Promise<{ acknowledged: number; blocks: EventBlock[] }> {
+    if (this.closing) throw new Error('Queue closed');
+    if (!Array.isArray(previous)) throw new TypeError('Expected previous blocks');
+    if (typeof scheduled !== 'boolean') throw new TypeError('Expected boolean scheduled');
+    eventLimit(limit);
+    this.checkReadShard(readShard);
+    const route = subscriber(lane, group);
+    const label = worker === undefined ? undefined : consumerName(worker);
+    const ids = previous.length ? ClaimedBlock.receipts(previous, new Map()) : [];
+    let expected = 0;
+    for (const id of ids) expected += id[34] === '#' ? Number(id.slice(35)) : 1;
+    // Smaller reads can be coalesced with independent claims. Keep their ACK separate.
+    if (expected && limit > 64 && this.engine instanceof Engine && this.frame &&
+        ids.length <= PAGE_FRAMES && ids.every(id => id[34] === '#')) {
+      const rows = await this.engine.run('e:claim', {
+        ...route, ids, expected, limit, scheduled, worker: label, seed: randomUUID(), decode: true
+      });
+      if (Array.isArray(rows)) return { acknowledged: expected, blocks: this.eventBlocks(rows) };
+      if (Number.isInteger(rows) && rows >= 0 && rows < expected) return { acknowledged: rows, blocks: [] };
+      if (rows !== -4) throw new Error('Unexpected block turn reply');
+    }
+    const acknowledged = expected ? await this.engine.run('e:ack', { ...route, ids, turn: true }) : 0;
+    if (acknowledged !== expected) return { acknowledged, blocks: [] };
+    const blocks = await this.consumeEventBlocks(lane, group, limit, { scheduled, worker: label, readShard });
+    return { acknowledged, blocks };
   }
 
   private readonly scanOffsets = new Map<string, number>();
@@ -1287,10 +1334,7 @@ export class Queue extends LegacyQueue {
       }
       options = route;
       if (this.regularReads) {
-        const rows = await this.engine.run('e:claim', {
-          lane: route.key, name: group, limit: 1, scheduled, decode: true, worker,
-          seed: randomUUID(), previous: token, cold: token ? 'turn' : 'probe',
-        });
+        const rows = await this.claimRows(lane, group, 1, route, token, token ? 'turn' : 'probe');
         if (rows === null) return { acknowledged: false, event: null };
         if (rows !== -1) {
           const event = this.unpack(rows, false)[0] as DeliveredEvent | undefined;
@@ -1323,14 +1367,15 @@ export class Queue extends LegacyQueue {
   private async claim(
     lane: LaneId, group: string, limit: number, options: ConsumeEventOptions, previous?: string, cold?: boolean
   ): Promise<DeliveredEvent[] | null> {
-    const rows = await this.claimRows(lane, group, limit, options, previous, cold);
+    const rows = await this.claimRows(lane, group, limit, options, previous, cold, undefined, true);
+    if (rows?.single) return [rows.single as DeliveredEvent];
     return rows === null ? null : (this.unpack(rows, false) as DeliveredEvent[]);
   }
 
   private claimRows(
     lane: LaneId, group: string, limit: number,
     { scheduled = false, worker, readShard }: EventReadOptions, previous?: string, cold?: boolean | 'probe' | 'turn',
-    leaseClock?: true,
+    leaseClock?: true, single?: true,
   ) {
     if (readShard !== undefined) {
       this.checkReadShard(readShard);
@@ -1338,14 +1383,35 @@ export class Queue extends LegacyQueue {
     }
     if (typeof scheduled !== 'boolean') throw new TypeError('Expected boolean scheduled');
     eventLimit(limit);
-    return this.engine.run('e:claim', {
-      ...subscriber(lane, group),
+    const route = subscriber(lane, group);
+    const window = scheduled && limit === 1 && this.decoder
+      ? (this.#partial ??= new PartialFrames()).scheduledWindow() : undefined;
+    const reference = window ? (rows: EventRows, key: string) => {
+      const hit = this.#partial?.peek(key);
+      if (!hit) return false;
+      rows.cache = new Map([[key, hit]]);
+      return true;
+    } : undefined;
+    const frames = !window && limit < 64 && this.#partial?.frames(route.lane, scheduled, true);
+    const cache = frames && frames.size ? frames : undefined;
+    const split = single && limit === 1 && this.auto && !cold && this.decoder && this.decoder.max >= FRAME_LIMIT ? (rows: EventRows) => {
+      if (cache) rows.cache = cache;
+      const events = this.unpack(rows, false) as DeliveredEvent[];
+      return events.map(event => ({ ...event, payload: copyRange(event.payload, 0, event.payload.length) }));
+    } : undefined;
+    const reply = this.engine.run('e:claim', {
+      ...route, split, window, reference, cache: cache && Array.from(cache.keys()),
       limit,
       scheduled,
       decode: !!this.decoder,
       worker: worker === undefined ? undefined : consumerName(worker),
       seed: randomUUID(),
       previous, cold, readShard, leaseClock,
+    });
+    if (!cache) return reply;
+    return reply.then(rows => {
+      if (Array.isArray(rows) && rows.length) Object.assign(rows, { cache });
+      return rows;
     });
   }
 

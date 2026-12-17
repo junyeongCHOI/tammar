@@ -216,7 +216,10 @@ napi_value packMany(napi_env env, napi_callback_info info) {
     return fail(env, "Expected 1..1000 UUIDs");
   auto* dst = static_cast<unsigned char*>(output);
   for (size_t i = 0; i < count; ++i, dst += 16) {
-    if (readId(env, values[i], dst) > 31) return fail(env, "Expected a canonical UUID");
+    if (readId(env, values[i], dst) > 31) {
+      napi_throw_type_error(env, nullptr, "Expected a canonical UUID");
+      return nullptr;
+    }
   }
   return result;
 }

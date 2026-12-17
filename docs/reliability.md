@@ -2,7 +2,7 @@
 
 ## Publishing
 
-Persist each event UUID with its source record before publishing. Retry with the same UUID, lane, event type, schedule and payload. Valkey rejects a conflicting event and suppresses an identical replay while the original is active and for `completionGraceMs` after final settlement. That window defaults to `900_000` ms for new publications. Stored events keep the grace period from their original publication. Replays preserve the original TTL. Set the grace period to cover your longest producer retry. An explicit `0` allows immediate UUID reuse and enables the zero-grace direct single path when `fastSingle` is configured.
+Persist each event UUID with its source record before publishing. Retry with the same UUID, lane, event type, schedule and payload. Valkey rejects a conflicting event and suppresses an identical replay while the original is active and for `completionGraceMs` after final settlement. That window defaults to `60_000` ms for new publications. Stored events keep the grace period from their original publication. Replays preserve the original TTL. Set the grace period to cover your longest producer retry. An explicit `0` allows immediate UUID reuse and enables the zero-grace direct single path when `fastSingle` is configured.
 
 Packed writes with completion history send one binary SHA-256 fingerprint per event in a shared frame. The fingerprint covers the lane, event type, schedule and original bytes. The SDK verifies individual IDs even for reordered or partial retries. The optional native build uses CommonCrypto on macOS or libcrypto discovered through pkg-config on Linux. The portable path uses Node's crypto module. Both paths keep all 256 bits.
 

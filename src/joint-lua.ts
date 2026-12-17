@@ -74,24 +74,6 @@ local function jointRoot(seed,j)
     return tag..sub(h,3,8)..'-'..sub(h,9,12)..'-8'..
         sub(h,14,16)..'-a'..sub(h,18,20)..'-'..sub(h,21,30)
 end
--- Only metadata may be read ahead. Fetch bodies after validating the page budget.
-local function headers(rows,ready,first,seen)
-    first=first or 1
-    local joint=not ready and not seen
-    local last=math.min(first+(seen and 32 or ${PAGE_FRAMES})-1,#rows)
-    if (last<=first and not seen) or not redis.acl_check_cmd('HMGET',S,'x') then return end
-    local fields={}
-    if joint then seen={} end
-    for i=first,last do
-        local key=ready and sub(rows[i],-37) or rows[i]
-        if key and byte(key)==64 and not (seen and seen[key]) then
-            fields[#fields+1]='P:'..key
-            if seen then seen[key]=#fields end
-        elseif not joint then return end
-    end
-    if #fields==0 then return end
-    return call('HMGET',S,unpack(fields)),seen
-end
 local function ordered(ids)
     ids.order=ids.order or table.concat(ids,',')
     return ids.order
@@ -213,9 +195,6 @@ local function lease(f,ids,policies,limit,index,remaining,batch,softLimit,entry)
 end
 -- Consecutive lanes in one dispatch share the byte budget and receipt sequence.
 local leased,frames=0,0
-local function leases()
-    return {ready={},timers={},fields={},roots={},subscriptions={},r=0,t=0}
-end
 -- Identical policies can share a snapshot. Pending charges belong to each lane.
 local snapshots=(independent and (p.scan or #p.routes>2) or members and p.maxPages>1) and {}
 local function subscription(ids,raw,i)
@@ -263,14 +242,7 @@ local function saveLeases(batch)
         unclaimed=nil
         if #batch.remove>0 then flushArgs('ZREM',T,batch.remove) end
     end
-    if #batch.ready>0 then flushArgs('ZREM',R,batch.ready) end
-    if batch.next then flushArgs('ZADD',R,batch.next) end
-    if #batch.fields>0 then
-        flushArgs('ZADD',T,batch.timers)
-        flushArgs('HSET',S,batch.fields)
-        countExtra('ready',batch.r)
-        countExtra('timers',batch.t)
-    end
+    flushLeases(batch)
     if #batch.subscriptions>0 then
         local updates={}
         for _,ids in ipairs(batch.subscriptions) do

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { PayloadCodec } from './codec.js';
 import { cacheFrame, checkIndex, leaseIds, SCATTERED_ID_LIMIT, indexFrame, selectBodies, copyRange } from './arrays.js';
 import { ordinals } from './event-block.js';
@@ -52,14 +53,26 @@ export class PartialFrames {
   // Checksums index compressed bytes. A frame reference indexes its original ID vector.
   private readonly entries = new Map<number | string, CachedFrame>();
   private held = 0;
+  private window?: string;
+  private active = false;
+  private saturated = false;
+  private ticks = 0;
   private timer?: NodeJS.Timeout;
 
+  // Interleaved due times can rotate through many frames before any one finishes.
+  scheduledWindow() {
+    if (!this.saturated && this.entries.size < 160) return this.window ??= randomUUID();
+  }
+
   // In-flight reads pin only the advertised frames until their replies arrive.
-  frames(lane: string, scheduled: boolean) {
+  frames(lane: string, scheduled: boolean, ordinary = false) {
     const scope = lane + (scheduled ? '|1|' : '|0|');
     const snapshot = new Map<string, CachedFrame>();
     for (const [key, entry] of this.entries)
-      if (typeof key === 'string' && key.startsWith(scope)) snapshot.set(key, entry);
+      if (typeof key === 'string' && key.startsWith(scope) && (key[scope.length] === 'r') === ordinary) {
+        snapshot.set(key, entry);
+        if (snapshot.size === 16) break;
+      }
     return snapshot;
   }
 
@@ -67,7 +80,21 @@ export class PartialFrames {
     clearTimeout(this.timer);
     this.timer = undefined;
     this.entries.clear();
-    this.held = 0;
+    this.window = undefined;
+    this.active = this.saturated = false;
+    this.ticks = this.held = 0;
+  }
+
+  peek(key: string) {
+    const entry = this.entries.get(key);
+    if (entry && this.entries.size > 16) this.active = true;
+    return entry;
+  }
+
+  private expire() {
+    if (!this.active || this.saturated || ++this.ticks >= 8) return this.clear();
+    this.active = false;
+    this.timer?.refresh();
   }
 
   take(key: number | string) {
@@ -80,12 +107,17 @@ export class PartialFrames {
   }
 
   keep(key: number | string, wire: Buffer, data: Buffer, schedule?: Buffer | null) {
-    if (this.entries.size >= (typeof key === 'string' ? 16 : 8) || this.entries.has(key)) return;
-    const entry = cacheFrame(wire, data, PARTIAL_LIMIT - this.held, schedule);
+    const scheduled = typeof key === 'string' && key.includes('|1|r');
+    const mixed = scheduled && schedule;
+    const bytes = mixed ? 3 * PARTIAL_LIMIT : PARTIAL_LIMIT;
+    if (this.entries.has(key)) return;
+    const max = mixed ? 160 : typeof key === 'string' ? 16 : 8;
+    const entry = this.entries.size < max && cacheFrame(wire, data, bytes - this.held, schedule);
+    if (scheduled && (!entry || data.length > 65536)) this.saturated = true;
     if (!entry) return;
     this.entries.set(key, entry);
     this.held += entry.wire.buffer.byteLength + entry.plain.length;
-    this.timer ??= setTimeout(() => this.clear(), 250).unref();
+    this.timer ??= setTimeout(() => this.expire(), 250).unref();
     return entry.plain;
   }
 

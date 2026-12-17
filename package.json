@@ -1,6 +1,6 @@
 {
   "name": "tammar",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "TypeScript job queue for Valkey with scheduled delivery, shared rate limits, consumer groups and Zstandard batching",
   "type": "module",
   "main": "./dist/index.js",

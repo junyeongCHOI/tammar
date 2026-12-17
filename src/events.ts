@@ -170,9 +170,10 @@ export function failureReason(error: string): string {
 }
 
 /** Read each event once so admission and encoding use the same payloads. */
-export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1) {
+export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1, vector = false) {
   if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
   const length = eventLimit(events.length);
+  vector = vector && width === 1 && length > 64;
   let bytes = 0;
   const ids = new Array<string>(length);
   let firstType = '';
@@ -185,7 +186,8 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
   for (let i = 0; i < length; i++) {
     const event = events[i];
     const uuid = event.eventId;
-    const route = routeId(uuid, width);
+    // A direct packet validates its UUID vector in one native call before dispatch.
+    const route = vector ? 0 : routeId(uuid, width);
     ids[i] = route & 256 ? uuid.toLowerCase() : uuid;
     if (slots) {
       const shard = route & 255;

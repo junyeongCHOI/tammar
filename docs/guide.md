@@ -57,7 +57,7 @@ Run `node example.mjs`. On an empty queue, expect `true`, `false`, `indexer file
 
 `readyEventLanes` reports due work. The claim checks the current pause state and the shared limits. Changing filters affects future publications. Existing deliveries keep their original subscribers.
 
-An independent reader can claim a whole packed frame and confirm its own receipt range without unpacking other subscriptions. A partial claim, retry or expired deadline uses the per-position state. Two 32-bit masks track completed positions during partial delivery. With `completionGraceMs: 0`, the queue drops each receipt range when all subscribers have finished every position it covers. Outstanding retries and dead letters keep their positions open. A positive grace period retains receipts for replay. The last subscriber to finish releases the shared body.
+An independent reader can claim a whole packed frame and confirm its own receipt range without unpacking other subscriptions. A partial claim, retry or expired deadline uses the per-position state. Two 32-bit masks track completed positions during partial delivery. The queue releases each receipt range when all subscribers have finished every position it covers. Outstanding retries and dead letters keep their positions open. A positive grace period retains receipts for replay. The last subscriber to finish releases the shared body.
 
 ## Group edits under load
 
@@ -90,9 +90,35 @@ A **lane** is a signed 64-bit queue ID. Use `bigint` outside JavaScript's safe i
 | Consumer group | `ackTimeoutMs` | 15 minutes | 1 ms to 7 days |
 | Consumer group | `maxRetries` | 0 | 0–100 additional attempts |
 | Consumer group | `retryDelayMs` / `retryMaxMs` | 1 second / 5 minutes | 0 to 7 days, initial delay ≤ cap |
-| Queue | `completionGraceMs` | 15 minutes | 0 to 365 days |
+| Queue | `completionGraceMs` | 1 minute | 0 to 365 days |
 
 With zero retries, failure or ACK timeout sends the delivery to the DLQ. Otherwise, retry delays double up to the cap while TTL permits. Unresolved dead letters retain their payloads.
+
+### Packed batch turns
+
+`turnEventBlocks(lane, group, previous, limit, options?)` confirms completed blocks and fetches the next batch. On an unsharded queue, eligible packed reads above 64 events combine both operations in one Valkey request. Other reads can use separate requests. With `completionGraceMs: 0`, the last subscriber releases the IDs immediately.
+
+For a busy lane, two loops on one client can overlap requests while keeping at most 512 deliveries in flight. Keep each loop's completed blocks separate. Concurrent handlers can finish out of order and issue more empty reads. Use one loop when ordering matters within the worker.
+
+```js
+async function drain() {
+  let previous = []
+  let expected = 0
+  for (;;) {
+    const { acknowledged, blocks } = await q.turnEventBlocks(lane, group, previous, 256)
+    if (acknowledged !== expected) throw new Error('Incomplete ACK')
+    if (!blocks.length) return
+    await handleBlocks(blocks)
+    previous = blocks
+    expected = blocks.reduce((sum, block) => sum + block.count, 0)
+  }
+}
+
+const results = await Promise.allSettled([drain(), drain()])
+for (const result of results) if (result.status === 'rejected') throw result.reason
+```
+
+The example stops on an empty read. Pass `{ scheduled: true }` as the fifth argument for scheduled events. For partial success, settle individual receipts. If you stop after processing a full batch, call `ackEventBlocks` and verify its count. A short ACK returns no new blocks.
 
 ### Find due events
 
@@ -244,11 +270,15 @@ When `publishEvents` mixes immediate and scheduled items of one event type, the 
 
 For packed events, `turnFanout` can confirm the previous receipt and claim one original in one Valkey script. If the prior receipt is stale or belongs to a different lane, schedule mode or subscriber order, the turn claims nothing. A pause or exhausted quota still allows a valid ACK. With several assigned shards, each lane rotates to the next shard after at most seven repeat turns. Immediate and scheduled work rotate independently. The SDK tracks up to 4,096 active rotations and rotates on every turn for additional lanes. A transfer or handoff can require a second request.
 
-For joint reads of fewer than 64 originals, the SDK advertises cached frame references for that lane and delivery mode. A reference includes the shard, a frame UUID and a sequence number. If the reference matches, Valkey can return only the new lease header. It still checks the stored body, due time and quotas. Up to 16 entries can hold raw or compressed frame data, IDs and schedules.
+For individual and joint reads of fewer than 64 originals, the SDK can reuse a frame by shard, lane, delivery mode, frame UUID and sequence number. Valkey checks the body, due time and quota on each claim. Only the leased payloads reach callers. Each call gets its own writable bytes.
 
-Other partial reads can reuse decoded data after a byte-for-byte match of the compressed input. This path skips raw frames and decoded frames below 4 KiB. It admits new entries while the shared cache has fewer than eight entries.
+With automatic batching, up to 64 concurrent single calls on the same client, shard, lane, subscription, worker and delivery mode can share one claim. The SDK requests only as many jobs as callers. A combined `turnEvent` can acknowledge a complete, live receipt range in order. Stale, partial or out-of-order ranges use independent turns. Sequential calls never reserve the rest of a frame.
 
-Both paths validate the full frame and copy only leased payloads into separate buffers. A single **1 MiB** budget covers cached data and indexes per queue. A read through the last slot releases its entry. A shared **250 ms** timer clears the cache, as does `close()`. Outstanding requests can retain references until the reply arrives. The timer uses the Node.js event loop and does not affect message TTL or ACK deadlines.
+With `autoBatch: false`, simultaneous single claims keep separate commands. Up to 64 commands can share one response body for a frame of up to 64 KiB. If that reply goes missing, callers with a valid receipt can fetch the immutable bytes again. The SDK never repeats an uncertain claim. Handle an unknown outcome as described in [Failure and recovery](#failure-and-recovery).
+
+Per queue, the partial-read cache normally holds up to 16 frames in 1 MiB, including IDs, schedules and indexes. Interleaved scheduled reads can use up to 160 entries and 3 MiB total. The final slot releases its entry. A shared 250 ms timer clears idle data. Active sets above 16 entries may persist for up to eight ticks. In-flight requests can pin data until they finish. `close()` clears the cache. Cache eviction never changes TTL or ACK deadlines.
+
+When a reference is unavailable, the SDK can also reuse a decoded frame after comparing the compressed bytes. This fallback skips raw frames and decoded frames below 4 KiB. It admits new entries while the shared cache holds fewer than eight.
 
 On a wide packet, a partial claim can update just the matching subscription. When another subscription has the same completion bits, it still needs the entire newly confirmed range. Otherwise Valkey checks all subscriptions before releasing any IDs. Expiring or retrying an item can require a full read.
 
@@ -351,7 +381,7 @@ The example polls one page. Supply an idempotent `deliver(group, id, payload)` t
 
 ```js
 const groups = ['indexer', 'preview', 'metadata']
-const q = new Queue({ url, namespace, fanoutGroups: groups, completionGraceMs: 900_000 })
+const q = new Queue({ url, namespace, fanoutGroups: groups, completionGraceMs: 60_000 })
 
 async function poll(lane, scheduled = false) {
   const options = { scheduled, worker: 'consumer-1' }
@@ -554,7 +584,7 @@ A sharded client checks the layout and configuration revisions at startup. If th
 
 Publication checks the target index types and relevant counters before inserting a body or duplicate marker. A preflight rejection leaves the new event unpublished. Repair the affected key from trusted state before resubmitting the same event. Existing orphaned data needs separate reconciliation. Independent shards can still commit separately.
 
-**Duplicate protection.** Reuse the original UUID, lane, type, payload and schedule on retry. An identical live or retained event returns `false`. A retry never extends TTL. The ID stays reserved until every group has finished, including DLQ resolution, and for 15 minutes after final settlement by default. Set `completionGraceMs` to cover a longer producer retry window. Explicit zero grace allows UUID reuse immediately after completion. Use the namespace, destination and event ID as an external idempotency key so repeated requests have one effect. See [reliability and recovery](reliability.md).
+**Duplicate protection.** Reuse the original UUID, lane, type, payload and schedule on retry. An identical live or retained event returns `false`. A retry never extends TTL. The ID stays reserved until every group has finished, including DLQ resolution, and for 1 minute after final settlement by default. Set `completionGraceMs` to cover a longer producer retry window. Explicit zero grace allows UUID reuse immediately after completion. Use the namespace, destination and event ID as an external idempotency key so repeated requests have one effect. See [reliability and recovery](reliability.md).
 
 ## Retention policies
 

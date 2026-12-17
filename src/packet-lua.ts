@@ -59,15 +59,30 @@ local function newPacket(dest,seq,frame,ix,first,keys,batch)
     fields[base+1]=parentPrefix..ref
     fields[base+2]=digests and id..string.sub(digests,32*first-31,32*(first+n-1)) or id
     base=base+2
-    for j=1,n do
-        fields[base+2*j-1]=keys[first+j-1]
-        fields[base+2*j]=rawIds and ref or ref..string.format('%02d',j-1)
+    if rawIds then
+        local last=first+n-1
+        for j=first,last-3,4 do
+            fields[base+1]=keys[j];   fields[base+2]=ref
+            fields[base+3]=keys[j+1]; fields[base+4]=ref
+            fields[base+5]=keys[j+2]; fields[base+6]=ref
+            fields[base+7]=keys[j+3]; fields[base+8]=ref
+            base=base+8
+        end
+        for j=last-n%4+1,last do
+            fields[base+1]=keys[j]; fields[base+2]=ref
+            base=base+2
+        end
+    else
+        for j=1,n do
+            fields[base+2*j-1]=keys[first+j-1]
+            fields[base+2*j]=ref..string.format('%02d',j-1)
+        end
     end
     f.ids=frameIds(first,first+n-1)
     -- Keep wide fanout bounded even if the subscriber list is very large.
     if #dest<=${MAX_FANOUT} then
         local ready,timers=batch.ready,batch.timers
-        if batch.initial and (A or p.coalesce) and not f.times then
+        if #dest>=2 and batch.initial and (A or p.coalesce) and not f.times then
             f.clock=dest[1]
             if f.ex then batch.timerExtra=batch.timerExtra+#dest-1 end
         end
@@ -118,7 +133,7 @@ local function addPackets(dest,serial,keys,guard)
         if not repeatRoute then
             batch.groups={}
             for _,gid in ipairs(dest) do batch.groups[gid]='r' end
-            batch.initial=#dest>=2 and rawIds and not p.separate and encode(batch.groups)
+            batch.initial=rawIds and not p.separate and encode(batch.groups)
         end
         for i=ix,finish do
             local frame=p.frames[i]
@@ -161,6 +176,124 @@ end
 export const frameLua = String.raw`
 local function countExtra(key,delta)
     if delta~=0 then call('HINCRBY',S,key,delta) end
+end
+-- Raw UUID fields are exactly 16 bytes. Keep metadata outside that length.
+local parentPrefix=rawIds and 'packet-reference:' or 'p:'
+local function flushArgs(command,key,fields)
+    for i=1,#fields,512 do call(command,key,unpack(fields,i,math.min(#fields,i+511))) end
+end
+local function erasePackets(fields)
+    -- Split UUIDs in native code. The last unpack result is an offset, never a field.
+    if fields.vectors then
+        local data=#fields.vectors==1 and fields.vectors[1] or table.concat(fields.vectors)
+        for start=1,#data,8192 do
+            local count=math.min(512,(#data-start+1)/16)
+            local keys={struct.unpack(string.rep('c16',count),data,start)}
+            -- Keep full UUID chunks contiguous. Append metadata to the final one.
+            if start+8192>#data then
+                while #fields>0 and count<1024 do
+                    count=count+1
+                    keys[count]=fields[#fields]
+                    fields[#fields]=nil
+                end
+            end
+            call('HDEL',S,unpack(keys,1,count))
+        end
+    end
+    flushArgs('HDEL',S,fields)
+end
+-- Only metadata may be read ahead. Fetch bodies after validating the page budget.
+local function headers(rows,ready,first,seen)
+    local sub,byte=string.sub,string.byte
+    first=first or 1
+    local joint=not ready and not seen
+    local last=math.min(first+(seen and 32 or ${PAGE_FRAMES})-1,#rows)
+    if (last<=first and not seen) or not redis.acl_check_cmd('HMGET',S,'x') then return end
+    local fields={}
+    if joint then seen={} end
+    for i=first,last do
+        local key=ready and sub(rows[i],-37) or rows[i]
+        if key and byte(key)==64 and not (seen and seen[key]) then
+            fields[#fields+1]='P:'..key
+            if seen then seen[key]=#fields end
+        elseif not joint then return end
+    end
+    if #fields==0 then return end
+    return call('HMGET',S,unpack(fields)),seen
+end
+local function leases()
+    return {ready={},timers={},fields={},roots={},subscriptions={},r=0,t=0}
+end
+local function flushLeases(batch)
+    if #batch.ready>0 then flushArgs('ZREM',R,batch.ready) end
+    if batch.next then flushArgs('ZADD',R,batch.next) end
+    if #batch.fields>0 then
+        flushArgs('ZADD',T,batch.timers)
+        flushArgs('HSET',S,batch.fields)
+        countExtra('ready',batch.r)
+        countExtra('timers',batch.t)
+    end
+end
+-- Complete sole-owner leases directly from canonical packed headers. Every token
+-- must match before touching a body, timer or UUID. Other shapes use settleMany.
+local function releasePage(gid,keys,roots,records)
+    local sub,find,byte,match=string.sub,string.find,string.byte,string.match
+    local prefix='{\n"lane":"'..p.lane..'","refs":1,\t"n":'
+    local lease=',\n"groups":{"'..gid..'":{"root":"'
+    local vectors,timers,fields,total={},{},{},0
+    for i,key in ipairs(keys) do
+        local v,token=records[i],p.ids[i]
+        if not v then return end
+        local tag,n=byte(v,1,2)
+        if (tag~=126 and tag~=33) or not n or n<1 or n>64 or n~=tonumber(sub(token,36)) then return end
+        local start=3+(tag==33 and 19 or 16)*n
+        if sub(v,start,start+#prefix-1)~=prefix then return end
+        local count,off=match(v,'^(%d+),"bytes":%d+,"body":"()',start+#prefix)
+        if tonumber(count)~=n or sub(v,off,off+36)~=key then return end
+        local pos=find(v,',\t"ref":',off+37,true)
+        local ref=pos and match(v,'^,\t"ref":"(@%d+)","grace":0,',pos)
+        if not ref then return end
+        local _,last=find(v,lease..sub(token,1,34)..'","due":',pos,true)
+        local due=last and match(v,'^(%d+)[,}]',last+1)
+        if not due or tonumber(due)<=now or find(v,'\n',last+1,true)~=#v-2 or sub(v,-2)~='}}' then return end
+        timers[i]=row(gid,key)
+        vectors[i]=sub(v,3,2+16*n)
+        local j=i*3
+        fields[j-2]='P:'..key; fields[j-1]=parentPrefix..ref; fields[j]=roots[i]
+        total=total+n
+    end
+    call('ZREM',T,unpack(timers))
+    countExtra('timers',#keys-total)
+    call('HDEL',B,unpack(keys))
+    freed=true
+    -- idle() drops the state key when the final delivery drains.
+    if call('HLEN',B)>0 or call('ZCARD',H)>0 or redis.pcall('ZCARD',R)~=0
+        or redis.pcall('ZCARD',T)~=0 or redis.pcall('ZCARD',D)~=0 then
+        fields.vectors=vectors
+        erasePackets(fields)
+    end
+    return total
+end
+local function receiptKeys()
+    local roots={}
+    for i,token in ipairs(p.ids) do
+        if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
+        roots[i]='r:'..string.sub(token,1,34)
+    end
+    if not redis.acl_check_cmd('HMGET',S,'x') then return end
+    local keys=call('HMGET',S,unpack(roots))
+    return roots,keys
+end
+-- Intact blocks can settle without constructing the retry and fanout helpers.
+local function settleBlocks(gid)
+    if rawIds and #p.ids<=32 then
+        local roots,keys=receiptKeys()
+        if not roots then return end
+        local records=headers(keys,false,1,{})
+        if not records then return end
+        return releasePage(gid,keys,roots,records) or packets().settleMany(gid,nil,roots,keys,records)
+    end
+    return packets().settleMany(gid)
 end
 local function storeLease(gid,entry,key,n,expiry,root,due,record,batch)
     if batch then
@@ -296,14 +429,9 @@ end
 `;
 
 export const packetLua = String.raw`
--- Raw UUID fields are exactly 16 bytes. Keep metadata outside that length.
-local parentPrefix=rawIds and 'packet-reference:' or 'p:'
 local function packetId(f,i)
     if f.bin then return textId(string.sub(f.ids,16*i-15,16*i)) end
     return string.sub(f.ids,36*i-35,36*i)
-end
-local function flushArgs(command,key,fields)
-    for i=1,#fields,512 do call(command,key,unpack(fields,i,math.min(#fields,i+511))) end
 end
 local function packetReady(f,gid)
     return prefix(gid,f.at)..f.order..':'..f.body
@@ -347,26 +475,6 @@ local function packetFields(fields,key,f)
         if v~='r' then fields[#fields+1]='r:'..(type(v)=='table' and v.root or string.sub(v,2)) end
     end
 end
-local function erasePackets(fields)
-    -- Split UUIDs in native code. The last unpack result is an offset, never a field.
-    if fields.vectors then
-        local data=#fields.vectors==1 and fields.vectors[1] or table.concat(fields.vectors)
-        for start=1,#data,8192 do
-            local count=math.min(512,(#data-start+1)/16)
-            local keys={struct.unpack(string.rep('c16',count),data,start)}
-            -- Keep full UUID chunks contiguous. Append metadata to the final one.
-            if start+8192>#data then
-                while #fields>0 and count<1024 do
-                    count=count+1
-                    keys[count]=fields[#fields]
-                    fields[#fields]=nil
-                end
-            end
-            call('HDEL',S,unpack(keys,1,count))
-        end
-    end
-    flushArgs('HDEL',S,fields)
-end
 local function dropPacket(key,f)
     local fields={}
     packetFields(fields,key,f)
@@ -409,12 +517,12 @@ local function packetSlot(entry,record,field)
     return entry.byId[field]
 end
 -- A split or differently ordered retry needs one digest from the stored vector.
-local function packetDigest(record,field,position)
+local function packetDigest(record,field,position,parent)
     local ref=(position or rawIds) and record or string.sub(record,1,-3)
     local entry=signedOwner(ref)
     if not entry.event then
-        local f=get('P:'..entry.key)
-        if not f or f.ref~=ref or #entry.vector~=37+32*f.n then error('Invalid digest vector') end
+        local f=parent or get('P:'..entry.key)
+        if not f or f.body~=entry.key or f.ref~=ref or #entry.vector~=37+32*f.n then error('Invalid digest vector') end
         entry.event=f
     end
     local slot=position and position-1 or packetSlot(entry,record,field)
@@ -422,7 +530,8 @@ local function packetDigest(record,field,position)
         error('Invalid digest position')
     end
     local first=38+32*slot
-    return digestText(string.sub(entry.vector,first,first+31))
+    local hash=string.sub(entry.vector,first,first+31)
+    return position and '~'..hash or digestText(hash)
 end
 -- A read-only retry may select only part of an earlier packed publication.
 local function replay(old,keys)
@@ -510,6 +619,27 @@ local function atHead(f,gid,key)
 end
 local bulkBodies
 local function packetRow(f,root,due,first,n,data)
+    local source
+    local meta={bin=f.bin,kind=f.kind,at=f.at,ex=f.ex,root=root,due=due,
+        separate=f.separate,enc=f.enc,first=first,count=n,map=f.map,times=f.times,ttl=f.ttl}
+    if op=='e:claim' and n and n<f.n and not f.separate and f.bytes then
+        local frame=prefix(f.lane,f.at)..'r'..(p.shardIndex or 0)..f.body..f.seq
+        meta.frame=frame
+        if (p.cache or f.reader) and redis.acl_check_cmd('HEXISTS',B,f.body) then
+            if call('HEXISTS',B,f.body)==0 then return end
+            if p.cache then
+                for _,key in ipairs(p.cache) do if key==frame then return {encode(meta)} end end
+            end
+            if p.flight and (p.flight==f.reader or (p.window and p.window==f.window)) then
+                return {encode(meta),false,false,false,false,f.body,frame}
+            end
+        end
+        if p.flight and not f.patch and f.bytes<=65536 then
+            f.reader=p.flight
+            f.window=p.window
+            source=f.body
+        end
+    end
     if f.separate then
         if bulkBodies==nil then bulkBodies=redis.acl_check_cmd('HMGET',B,'x') end
         if not bulkBodies then
@@ -527,8 +657,7 @@ local function packetRow(f,root,due,first,n,data)
         data=call('HGET',B,f.body)
         if not data then return end
     end
-    local meta={bin=f.bin,kind=f.kind,at=f.at,ex=f.ex,root=root,due=due,
-        separate=f.separate,enc=f.enc,first=first,count=n,map=f.map,times=f.times,ttl=f.ttl}
+    if source then return {encode(meta),data,false,f.ids,f.schedule or false,source} end
     return {encode(meta),data,false,f.ids,f.schedule}
 end
 local function emitPacket(f,root,due,out,first,n)
@@ -605,26 +734,23 @@ local function groupReceipts(keys)
     return unique,head,link
 end
 -- Plan every ACK before the first write.
-local function settleMany(gid,owners)
-    local roots={}
-    for i,token in ipairs(p.ids) do
-        if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
-        roots[i]='r:'..string.sub(token,1,34)
+local function settleMany(gid,owners,roots,keys,records)
+    if not roots then
+        roots,keys=receiptKeys()
+        if not roots then return end
     end
-    if not redis.acl_check_cmd('HMGET',S,'x') then return end
-    local keys=call('HMGET',S,unpack(roots))
     local head,link
     if p.names then
         keys,head,link=groupReceipts(keys)
         if #keys>${PAGE_FRAMES} then return end
     end
-    local records,seen,first=nil,{},0
+    local seen,first={},1
     local total,extra,delta,ranges=0,0,0,nil
     local timers,states,bodies,history,drops={},{},{},{},{}
     for i,key in ipairs(keys) do
-        if (i-1)%32==0 then
+        if not records or i>=first+32 then
             first=i
-            records=packets().headers(keys,false,first,seen)
+            records=headers(keys,false,first,seen)
             if not records then return end
         end
         local j=head and head[key] or i
@@ -746,6 +872,12 @@ local function settlePages(name)
     return settleMany(nil,owners) or -4
 end
 local function settleLoaded(key,f,gid,root,n,offset,turn,offsets)
+    -- A combined turn is accepted only for one entire unexpired lease.
+    if p.whole then
+        local a=f.groups[gid]
+        if f.lane~=p.lane or f.sparse or offset~=0 or n~=f.n or type(a)~='table'
+            or a.root~=root or a.due<=now then return 0 end
+    end
     if offset>=f.n then return 0 end
     if f.sparse then return settleSparse(f,gid,root,n,offset,turn,offsets) end
     local v=f.groups[gid]
@@ -757,7 +889,7 @@ local function settleLoaded(key,f,gid,root,n,offset,turn,offsets)
         return valid
     end
     if type(v)~='table' or v.root~=root then return 0 end
-    if offsets or n~=f.n or offset~=0 or op~='e:ack' or v.due<=now then
+    if offsets or n~=f.n or offset~=0 or (op~='e:ack' and not p.whole) or v.due<=now then
         return settleSparse(f,gid,root,n,offset,turn,offsets)
     end
     if f.clock then splitClock(f) end

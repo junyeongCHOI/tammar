@@ -11,8 +11,10 @@
 - **Scheduling** — Run jobs now or schedule them. A scheduled job’s time to live (TTL) starts when it becomes due.
 - **Consumer groups** — Filter events by type. Track acknowledgments (ACKs), retries and dead letters per group.
 - **Rate limits** — Enforce per-subscription and shared limits together when workers claim jobs. Pause or resume an entire queue group.
-- **Deduplication** — Reserve each ID from publication until all groups finish, plus 15 minutes by default.
+- **Deduplication** — Reserve each ID from publication until all groups finish, plus 1 minute by default.
 - **Throughput** — Spread work across shards. The SDK automatically groups calls and compresses up to 64 jobs together with Zstd.
+- **Single reads** — The SDK [reuses decoded frames](docs/guide.md#partial-reads). Each job keeps its own acknowledgment and retry state.
+- **Batch reads** — On an unsharded queue, [`turnEventBlocks`](docs/guide.md#packed-batch-turns) can acknowledge completed blocks and claim the next batch in one Valkey request.
 - **S3 archives** — Optionally archive paused workloads and dead letters after a configurable delay.
 
 [SDK guide](docs/guide.md) · [ElastiCache](docs/elasticache.md) · [S3 archives](docs/archive.md) · [Delivery guarantees](docs/reliability.md) · [Security](SECURITY.md)
@@ -55,36 +57,67 @@ try {
 
 ## Benchmarks
 
-**One publisher, one consumer and one Valkey server, each limited to 1 vCPU and 1 GiB.** Local Linux arm64 containers, Node.js 22.23.2, Valkey 9.2.2, one queue and one subscription. Jobs carried 256 bytes of random Base64 text. Rates count completed jobs per second from start until both publication and acknowledgment finish. No persistence, external work, retries or rate limits. Tammar used its native module with periodic maintenance off.
+**One publisher, one consumer and one Valkey server, each limited to 1 vCPU and 1 GiB.** Local Linux arm64 containers ran Node.js 22.23.2 and Valkey 9.2.2 with one queue, one subscription and 256 bytes of random Base64 text per job. Tammar 1.1.0 used its native module. Periodic maintenance, persistence, external work, retries and rate limits were off.
 
-### Single calls and batches of 64
+### Packed batches of 512 including ID cleanup · jobs/s
 
-Median of eight runs of 8,192 immediate jobs after warm-up. Automatic batching was off. Single calls allowed 1 or 64 outstanding requests per process. [Fast single calls](docs/guide.md#direct-single-events) require 0 s retention, so IDs can be reused immediately after completion. Tammar used packed reads and acknowledgments for bulk jobs.
+**Direct** sent 512 jobs per `publishEvents` call with `autoBatch: false`. **Auto** grouped up to 512 concurrent `publishEvent` calls. Both used Zstd and packed up to 64 jobs per frame. One consumer used `turnEventBlocks` with one request for 512 jobs or two concurrent requests for 256 each.
+
+| Publish mode · ID retention | 1 × 512 | 2 × 256 |
+| --- | ---: | ---: |
+| Direct · 0 s | 663,338 | **666,114** |
+| Auto · 0 s | **675,129** | 619,828 |
+| Direct · 15 min | 551,104 | 527,922 |
+| Auto · 15 min | 451,962 | 437,091 |
+
+With two concurrent reads and zero retention, direct batches reached **666,114 jobs/s**, up **42.7%** from the pre-optimization baseline of 466,846 with separate ACKs. At the end of publishing, outstanding jobs fell from 26,496 to 1,536 and time to the last ACK fell from 40.08 ms to 0.97 ms. Auto led with one read at **675,129 jobs/s**.
+
+The SDK validates UUIDs in batches and can pack several frames into one buffer. Valkey limits the initial read to the estimated frame count. With zero retention it can verify intact single-subscriber leases from frame headers and delete IDs together.
+
+Each rate is the median of 16 runs of 65,536 immediate jobs after warm-up with `persistentHistory: true`. Timing includes concurrent publishing and consumption through the last ACK plus ID cleanup. For 15-minute retention, we advanced only the cleanup clock and timed the actual deletions. We did not benchmark the 1-minute default.
+
+The following three tables use separate runs timed through the final ACK. **All use immediate ID reuse after success.** Tammar used `completionGraceMs: 0`, BullMQ used `removeOnComplete: true` and Bee-Queue used `removeOnSuccess: true`.
+
+### Single calls and batches of 64 · jobs/s
+
+Median of eight runs of 8,192 immediate jobs after warm-up, with automatic batching off. Single calls allowed 1 or 64 outstanding requests on each side. Bulk publishers sent 64 jobs per call. Tammar claimed and acknowledged up to 64 at a time. BullMQ and Bee-Queue acknowledged jobs individually. [`fastSingle`](docs/guide.md#direct-single-events) is an optional Tammar mode for single calls.
 
 | Library · completed ID retention | Single · 1 in flight | Single · 64 in flight | Bulk × 64 |
 | --- | ---: | ---: | ---: |
-| Tammar 1.0.0 · 15 min (default) | 10,682 | 13,122 | **187,929** |
-| Tammar 1.0.0 · 0 s | 10,451 | 14,011 | 176,900 |
-| Tammar 1.0.0 · `fastSingle` · 0 s | **19,295** | **82,478** | — |
-| BullMQ 6.7.15 | 11,796 | 31,069 | 29,619 |
-| Bee-Queue 2.0.0 | 9,059 | 61,590 | 65,679 |
+| Tammar · 0 s | 12,938 | 17,430 | **179,456** |
+| Tammar · `fastSingle` · 0 s | **18,268** | **89,490** | — |
+| BullMQ 6.7.15 · 0 s | 10,916 | 32,931 | 32,801 |
+| Bee-Queue 2.0.0 · 0 s | 9,225 | 73,961 | 74,356 |
 
-### Packing and memory
+### Reading packed jobs one at a time
 
-**559,906 jobs/s** with explicit batches of 512, or **461,249 jobs/s** with automatic batching of individual calls. All Tammar rows below retain completed IDs for 15 minutes. BullMQ and Bee-Queue complete jobs individually with concurrency 64 and remove successful jobs.
+Median of three runs of 8,192 jobs. Serial and concurrent reads paired batches of 64 on the publisher with individual `turnEvent` calls on the consumer. In Auto 64, the SDK grouped up to 64 concurrent single calls on each side.
 
-- **Auto** counts concurrent single calls. **Bulk** counts jobs per call. Tammar packs up to 64 jobs per frame and claims and acknowledges up to 64 or 512 jobs together. At Auto 64, Zstd cut total Valkey traffic by 20% versus uncompressed packing.
-- **Read in batches too.** With Auto 64, switching from single reads to batches of 64 raised throughput from 4,581 to 192,553 jobs/s in a separate 8,192-job test. Single reads repeatedly transferred the same frame.
-- **65,536 jobs per run.** Medians of five timed runs after warm-up and three separate memory runs per scenario with fresh processes.
+Scheduled jobs used 64 distinct timestamps within one minute. All were due before timing began. Traffic is the total data Valkey sent per run.
 
-Memory is in MiB. **Queued** and **Drained** show total Valkey allocation with all jobs waiting and just after the final ACK. **RSS** shows each process’s peak resident memory in a separate concurrent run, including startup and 18.25 MiB of test input per Node.js process.
+In the next two tables, **RSS** is each process’s peak resident memory during concurrent publication and consumption. All memory figures are in MiB.
+
+| Queue · read mode | Jobs/s | Sent (MiB) | Publisher RSS | Consumer RSS | Valkey RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Immediate · Serial | 7,701 | 3.56 | 86.2 | 94.3 | 24.9 |
+| Immediate · 64 concurrent | 6,720 | 5.39 | 86.2 | 93.3 | 23.4 |
+| Immediate · Auto 64 | **143,774** | 1.69 | 89.3 | 88.7 | 23.9 |
+| Scheduled · Serial | 7,784 | 4.63 | 86.1 | 93.4 | 25.2 |
+| Scheduled · 64 concurrent | 7,079 | 4.63 | 84.9 | 93.6 | 25.4 |
+| Scheduled · Auto 64 | **117,906** | 1.72 | 89.8 | 90.5 | 24.1 |
+
+### Packing and memory with separate ACKs
+
+**Auto** counts concurrent single publish calls. **Bulk** counts jobs per publish call. Tammar stored up to 64 jobs per frame with packing enabled. Consumers used `processEvents` for up to 64 jobs or `consumeEventBlocks` for up to 512, with grouped acknowledgments. BullMQ and Bee-Queue processed up to 64 jobs concurrently.
+
+Each run covered 65,536 jobs. Rates are medians of five runs after warm-up. Memory figures are medians of three runs per scenario with fresh processes. **Queued** and **Drained** show total Valkey allocation with all jobs waiting and just after the final acknowledgment. Each Node.js process includes 18.25 MiB of test input.
 
 | Mode | Jobs/s | Queued | Drained | Publisher RSS | Consumer RSS | Valkey RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Tammar · Auto 64, unpacked | 140,466 | 36.9 | 12.1 | 105.3 | 103.4 | 43.9 |
-| Tammar · Auto 64, packed | 212,645 | 29.5 | 9.3 | 107.3 | 104.7 | 36.8 |
-| Tammar · Auto 64, packed + Zstd | 195,048 | 23.5 | 9.3 | 108.6 | 109.3 | 34.5 |
-| Tammar · Auto 512, packed + Zstd | 461,249 | 23.5 | 9.3 | 112.1 | 104.1 | 35.7 |
-| Tammar · Bulk 512, packed + Zstd | **559,906** | 23.6 | 9.3 | 107.1 | 104.1 | 32.3 |
-| BullMQ · Bulk 512 | 31,777 | 52.9 | 3.1 | 127.7 | 123.6 | 38.3 |
-| Bee-Queue · Bulk 512 | 64,098 | 32.1 | 1.9 | 107.9 | 105.6 | 41.5 |
+| Tammar · Auto 64, unpacked | 152,867 | 36.9 | 2.2 | 105.2 | 105.1 | 38.4 |
+| Tammar · Auto 64, packed | 230,086 | 27.0 | 2.2 | 106.7 | 106.7 | 30.9 |
+| Tammar · Auto 64, packed + Zstd | 216,451 | 21.0 | 2.2 | 104.6 | 107.0 | 28.4 |
+| Tammar · Auto 512, packed + Zstd | **591,124** | 21.1 | 2.2 | 112.1 | 105.5 | 24.9 |
+| Tammar · Bulk 512, packed + Zstd | 539,696 | 21.1 | 2.2 | 106.9 | 104.1 | 27.6 |
+| BullMQ · Bulk 512 | 32,857 | 52.9 | 3.1 | 125.3 | 120.4 | 36.9 |
+| Bee-Queue · Bulk 512 | 69,522 | 32.1 | 1.9 | 109.7 | 108.3 | 41.4 |

@@ -12,7 +12,7 @@ export function writeArrayHeader(data: Buffer, count: number): void {
   data.writeInt32BE(1, 16);
 }
 
-function encodeRange(values: readonly Buffer[], start: number, end: number): Buffer {
+function encodeRange(values: readonly Buffer[], start: number, end: number, storage?: Buffer, offset = 0): Buffer {
   let size = 0;
   for (let i = start; i < end; i++) {
     const value = values[i];
@@ -22,7 +22,7 @@ function encodeRange(values: readonly Buffer[], start: number, end: number): Buf
   const count = end - start;
   size += HEADER + count * 4;
   if (size > 0x3fffffff) throw new RangeError('Message array is too large');
-  const data = Buffer.allocUnsafe(size);
+  const data = storage ? storage.subarray(offset, offset + size) : Buffer.allocUnsafe(size);
   writeArrayHeader(data, count);
   let pos = HEADER;
   for (let i = start; i < end; i++) {
@@ -203,9 +203,13 @@ export function bodyFrames(values: Buffer[]): Buffer[] {
   let size = HEADER + values.length * 4;
   for (const value of values) size += value.length;
   if (size > 0x3fffffff) throw new RangeError('Message array is too large');
+  const slab = size <= 1048576 ? Buffer.allocUnsafe(size + HEADER * (Math.ceil(values.length / 64) - 1)) : undefined;
+  let offset = 0;
   for (let i = 0; i < values.length; ) {
     const end = values.length - i === 65 ? i + 63 : Math.min(i + 64, values.length);
-    frames.push(encodeRange(values, i, end));
+    const frame = encodeRange(values, i, end, slab, offset);
+    frames.push(frame);
+    offset += frame.length;
     i = end;
   }
   return frames;

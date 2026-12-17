@@ -14,7 +14,7 @@ import { Queue, elasticacheServerless } from './dist/index.js'
 const queue = new Queue({
   ...elasticacheServerless(process.env.VALKEY_URL, 32),
   namespace: 'jobs',
-  completionGraceMs: 900_000,
+  completionGraceMs: 60_000,
   maxPending: 16_384,
   maxPendingBytes: 64 * 1024 * 1024,
   onIdleError(error) {
@@ -29,7 +29,7 @@ try {
 }
 ```
 
-Run from the project root on a dedicated staging namespace. In a service, keep the queue open until shutdown. Choose the shard count and grace period for your workload. The example uses 32 logical shards and keeps completed IDs for 15 minutes.
+Run from the project root on a dedicated staging namespace. In a service, keep the queue open until shutdown. Choose the shard count and grace period for your workload. The example uses 32 logical shards and keeps completed IDs for 1 minute.
 
 For [co-located subscriptions](guide.md#co-located-subscriptions), give one trusted worker all matching groups. Automatic batching and packing are on by default. Test mixed due times, partial ACKs, live limits and fallback to individual claims on every shard. The SDK uses static slot placement. It does not sample ECPU consumption or tune concurrency from CloudWatch. For [per-poll routing](guide.md#confirm-and-poll), use logical shard indexes from `assignedShards()`. Verify ACKs during worker handoffs.
 

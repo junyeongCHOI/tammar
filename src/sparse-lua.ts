@@ -104,24 +104,31 @@ end
 local function sync(f,gid,v,old,batch)
     if f.clock then splitClock(f,batch) end
     if old~=v.last then
-        if v.key then
-            if batch then batch.ready[#batch.ready+1]=v.key
-            else call('ZREM',R,v.key) end
+        local key=v.last<f.n and prefix(gid,f.at)..ts(dueAt(f,v.last+1))..':'..f.seq..':'..f.body or nil
+        if key~=v.key then
+            if v.key then
+                if batch then batch.ready[#batch.ready+1]=v.key
+                else call('ZREM',R,v.key) end
+            end
+            v.key=key
+            if key then
+                if batch then
+                    local next=batch.next or {}
+                    next[#next+1]=0; next[#next+1]=key
+                    batch.next=next
+                else call('ZADD',R,0,key) end
+            end
         end
-        v.key=nil
-        if v.last<f.n then
-            v.key=prefix(gid,f.at)..ts(dueAt(f,v.last+1))..':'..f.seq..':'..f.body
-            if batch then
-                local next=batch.next or {}
-                next[#next+1]=0; next[#next+1]=v.key
-                batch.next=next
-            else call('ZADD',R,0,v.key) end
-        end
-        local delta=old-v.last+(old<f.n and 1 or 0)-(v.key and 1 or 0)
+        local delta=old-v.last+(old<f.n and 1 or 0)-(key and 1 or 0)
         if batch then batch.r=batch.r+delta else countExtra('ready',delta) end
     end
     local nt,deadline=0,nil
     if f.ex and v.last<f.n then nt=f.n-v.last; deadline=expiry(f,v.last+1) end
+    if f.singles then
+        nt=nt+#f.singles/48
+        local first=tonumber(string.sub(f.singles,36,48))
+        if not deadline or first<deadline then deadline=first end
+    end
     for _,a in ipairs(v.parts) do
         if a.due then
             -- An untouched range contributes one timer per member.
@@ -151,7 +158,7 @@ local function sync(f,gid,v,old,batch)
     end
     v.nt=nt
 end
-local function retire(f,i,original)
+local function retire(f,i,original,receipt)
     if marked(f,i) then return end
     for _,v in pairs(f.groups) do if not marked(v,i) then return end end
     mark(f,i)
@@ -164,7 +171,13 @@ local function retire(f,i,original)
         if f.grace==0 and not f.timeout then call('HDEL',S,'e:'..id,field); return end
         call('HDEL',S,'e:'..id)
     end
-    local sig=f.grace>0 and packetDigest(f.ref,field,j)
+    local sig=f.grace>0 and packetDigest(f.ref,field,j,f)
+    if receipt then
+        call('HSET',S,field,sig..receipt,'t:'..receipt,'+'..row(next(f.groups),id))
+        call('ZADD',H,now+f.grace,id)
+        if f.separate then call('HDEL',B,id) end
+        return
+    end
     for gid,v in pairs(f.groups) do
         local token=special(v,i)
         if sig and not token then
@@ -182,7 +195,9 @@ local function retire(f,i,original)
     if sig then
         call('HSET',S,field,sig)
         call('ZADD',H,now+f.grace,id)
-    else call('HDEL',S,field); f.released=true end
+    else call('HDEL',S,field) end
+    -- Individual history already owns the receipts for fully retired ranges.
+    f.released=true
     if f.separate then call('HDEL',B,id) end
 end
 -- Drop a root only when all subscribers have finished its entire range.
@@ -456,7 +471,17 @@ local function claimSparse(f,gid,g,root,out,budget)
     if n==0 then return 0 end
     local a={first=old+1,n=n,due=now+g.ackTimeoutMs,root=root,worker=p.worker}
     if not emitPacket(f,root,a.due,out,a.first,n) then return false end
-    addPart(f,v,a)
+    -- One printable position byte, 34 receipt bytes and a 13-digit deadline.
+    if op=='e:claim' and p.limit==1 and n==1 and not f.patch and f.grace>0 and not v.special
+        and #v.parts==0 and not v.closed and next(f.groups)==gid and not next(f.groups,gid)
+        and a.due>=1000000000000 and a.due<10000000000000
+        and (not f.singles or a.due>=tonumber(string.sub(f.singles,-13))) then
+        f.singles=(f.singles or '')..string.char(47+a.first)..root..a.due
+        f.owner=p.worker
+    else
+        if f.singles then expandSingles(f) end
+        addPart(f,v,a)
+    end
     sync(f,gid,v,old)
     call('HSET',S,'r:'..root,f.body,'P:'..f.body,packetBytes(f))
     return n
@@ -518,6 +543,19 @@ local function settleSparse(f,gid,root,n,offset,turn,offsets)
     promote(f)
     local v=f.groups[gid]
     if not v then return 0 end
+    if f.singles then
+        local j=string.find(f.singles,root,1,true)
+        if not j or j%48~=2 or offset~=0 or n~=1 then return 0 end
+        local i=string.byte(f.singles,j-1)-47
+        if #f.singles==48 then f.singles=nil; f.owner=nil
+        else f.singles=string.sub(f.singles,1,j-2)..string.sub(f.singles,j+47) end
+        mark(v,i)
+        retire(f,i,nil,root..'00')
+        call('HDEL',S,'r:'..root)
+        sync(f,gid,v,v.last)
+        storeSparse(f)
+        return 1
+    end
     for _,a in ipairs(v.parts) do
         if a.root==root then
             if a.due and a.due<=now then

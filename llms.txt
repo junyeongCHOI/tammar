@@ -2,7 +2,7 @@
 
 > Tammar is a TypeScript queue for Node.js and Valkey 9. A producer publishes a single event body to independently filtered subscriptions. Each subscription controls its own acknowledgments, retries and dead letters.
 
-Use a stable event UUID across retries. A lane is a signed 64-bit queue ID. Workers in the same consumer group share deliveries. Different groups receive independent deliveries. Set scheduledAt to a Date and poll due events separately. Rate limits count deliveries when claimed. Completed IDs remain reserved for 15 minutes by default. External effects need their own idempotency keys.
+Use a stable event UUID across retries. A lane is a signed 64-bit queue ID. Workers in the same consumer group share deliveries. Different groups receive independent deliveries. Set scheduledAt to a Date and poll due events separately. Rate limits count deliveries when claimed. Completed IDs remain reserved for 1 minute by default. External effects need their own idempotency keys.
 
 ## Guides
 

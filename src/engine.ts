@@ -159,7 +159,7 @@ export interface ConnectionOptions {
   /** Verify synchronous AOF and no eviction on each standalone connection before queue use. */
   requireAof?: boolean;
   namespace?: string;
-  /** Keep completed IDs for this many milliseconds. Defaults to 900,000 (15 minutes). */
+  /** Keep completed IDs for this many milliseconds. Defaults to 60,000 (1 minute). */
   completionGraceMs?: number;
   /** Sweep retained IDs without volatile keys. Defaults to true for cluster mode. */
   persistentHistory?: boolean;
@@ -324,7 +324,55 @@ type PendingAck = { data: PageAck; count: number; result: PromiseWithResolvers<n
 type Claim = {
   lane: string; name: string; scheduled: boolean; seed: string; limit: number; worker?: string;
   decode?: boolean; previous?: string; cold?: unknown; rebalanced?: boolean; leaseClock?: boolean;
+  split?: (rows: any[]) => unknown[];
+  reference?: (reply: any[], key: string) => boolean;
 };
+type FrameRow = [Buffer, Buffer | null, null, Buffer, Buffer | null, Buffer?];
+
+// Share bytes, never leases. Each call still has its own Valkey command and outcome.
+class FrameFlight {
+  issued = 0;
+  pending = 0;
+  private sources?: Map<string, FrameRow>;
+  private waiting?: Map<string, { meta: Buffer; ready: PromiseWithResolvers<FrameRow> }>;
+
+  constructor(readonly id: string, private readonly recover: (key: string, meta: Buffer) => Promise<FrameRow>) {}
+
+  finish(reply: unknown, reference?: Claim['reference']): Promise<void> | undefined {
+    try {
+      if (!Array.isArray(reply) || !Buffer.isBuffer(reply[0]?.[5])) return;
+      if (reply[0][6] && reference?.(reply, reply[0][6].toString())) {
+        reply[0].length = 1;
+        return;
+      }
+      const row: FrameRow = reply[0];
+      const key = row[5]!.toString();
+      row.length = 5;
+      if (row[1]) {
+        (this.sources ??= new Map()).set(key, row);
+        this.waiting?.get(key)?.ready.resolve(row);
+        this.waiting?.delete(key);
+        return;
+      }
+      const copy = (source: FrameRow) => {
+        row[1] = source[1];
+        row[3] = source[3];
+        row[4] = source[4];
+      };
+      const source = this.sources?.get(key);
+      if (source) { copy(source); return; }
+      const waiting = this.waiting ??= new Map();
+      let entry = waiting.get(key);
+      if (!entry) waiting.set(key, entry = { meta: row[0], ready: Promise.withResolvers<FrameRow>() });
+      return entry.ready.promise.then(copy);
+    } finally {
+      // Redirects and script loads can reorder replies. Recover only missing frames.
+      if (!--this.pending && this.waiting)
+        for (const [key, entry] of this.waiting) entry.ready.resolve(this.recover(key, entry.meta));
+    }
+  }
+}
+
 type PendingClaim = { data: Claim; result: PromiseWithResolvers<unknown> };
 export type SharedClaim = {
   root: string; due: number; source: { remaining: number; plain?: Buffer; ids?: string };
@@ -492,7 +540,7 @@ export class Engine {
     checkNamespace(name);
     if (!placement && options.namespaceSlots !== undefined && options.namespaceSlots !== false)
       throw new TypeError('namespaceSlots requires shards');
-    this.grace = options.completionGraceMs ?? 900000;
+    this.grace = options.completionGraceMs ?? 60_000;
     if (!Number.isSafeInteger(this.grace) || this.grace < 0 || this.grace > 31536000000) {
       throw new RangeError('completionGraceMs must be 0..31536000000');
     }
@@ -796,15 +844,29 @@ export class Engine {
     return hits;
   }
 
+  // Preserve turn order and combine only receipts from one uninterrupted lease.
+  private compatible(items: PendingClaim[], data: Claim) {
+    const first = items[0].data;
+    if (!first.split || !data.split) return !first.split && !data.split;
+    if (first.lane !== data.lane || first.name !== data.name || first.scheduled !== data.scheduled ||
+        first.worker !== data.worker) return false;
+    if (!first.previous || !data.previous) return !first.previous && !data.previous;
+    return first.previous.endsWith('00') && data.previous.slice(0, 34) === first.previous.slice(0, 34) &&
+      parseInt(data.previous.slice(34), 16) === items.length;
+  }
+
   private enqueueClaim(data: Claim) {
+    if (this.claims && !this.compatible(this.claims, data)) this.flushClaims();
     if (this.acks) this.flushAcks();
     this.observations?.flush();
     if (!this.claims) {
-      this.claims = [];
-      queueMicrotask(() => this.flushClaims());
+      const batch = this.claims = [] as PendingClaim[];
+      const flush = () => { if (this.claims === batch) this.flushClaims(); };
+      if (data.split && !data.previous) setImmediate(flush);
+      else queueMicrotask(flush);
     }
     const result = Promise.withResolvers<unknown>();
-    if (this.claims.push({ data, result }) === MAX_CLAIMS) this.flushClaims();
+    if (this.claims.push({ data, result }) === (data.split ? 64 : MAX_CLAIMS)) this.flushClaims();
     return result.promise;
   }
 
@@ -812,15 +874,41 @@ export class Engine {
     const items = this.claims;
     if (!items) return;
     this.claims = undefined;
-    const plan = items.length > 1 && claimPlan(items);
+    const first = items[0].data;
+    const split = items.length > 1 && first.split;
+    const plan = !split && items.length > 1 && claimPlan(items);
     const active = () => this.placement?.owns?.() !== false;
     const separate = () => {
       const owned = active();
-      for (const x of items) x.result.resolve(owned ? this.request('e:claim', x.data) : []);
+      for (const x of items) {
+        const data = owned ? x.data : x.data.previous && { ...x.data, limit: 0 };
+        x.result.resolve(data ? this.request('e:claim', data) : []);
+      }
     };
-    if (!plan && !this.batchGate) return separate();
+    if (!split && !plan && !this.batchGate) return separate();
     this.inOrder(async () => {
       try {
+        if (split && active()) {
+          const reply = await this.request('e:claim', {
+            ...first, limit: items.length, whole: first.previous ? items.length : undefined,
+          });
+          if (this.placement && (reply === -8 || reply === -7 || reply === -10)) {
+            for (let i = 0; i < items.length; i++)
+              items[i].result.resolve(reply === -7 && i > 0 ? -10 : reply);
+            return;
+          }
+          // Only an explicit preflight refusal permits separate execution.
+          if (reply !== -4) {
+            try {
+              if (!Array.isArray(reply)) throw new Error('Invalid claim reply');
+              const events = split(reply);
+              if (events.length > items.length) throw new Error('Too many events');
+              for (let i = 0; i < items.length; i++)
+                items[i].result.resolve(i < events.length ? { single: events[i], length: 1 } : []);
+            } catch (cause) { throw new UnknownOutcomeError('e:claim', cause); }
+            return;
+          }
+        }
         if (plan && active()) {
           const reply = await this.request('e:joint', plan.request);
           if (reply === -8 && this.placement) {
@@ -987,7 +1075,9 @@ export class Engine {
     if (this.jointAcks && op !== 'e:jointAck') this.flushJointAcks();
     if (this.autoBatch && op === 'e:claim') {
       const data = params as Claim;
-      if (data.decode && data.limit > 1 && data.limit <= 64 && !data.previous && !data.cold && !data.rebalanced)
+      if (data.decode && !data.cold && !data.rebalanced &&
+          ((data.limit === 1 && data.split && (!data.previous || data.previous[14] === '8')) ||
+           (data.limit > 1 && data.limit <= 64 && !data.previous)))
         return this.enqueueClaim(data);
     }
     if (this.claims) this.flushClaims();
@@ -1029,8 +1119,31 @@ export class Engine {
     return read && this.placement?.owns?.() === false;
   }
 
+  private flight?: FrameFlight;
+  private readonly recoverFrame = async (body: string, meta: Buffer): Promise<FrameRow> => {
+    const { frame, root, due } = JSON.parse(meta.toString());
+    try {
+      const data = await this.request('e:frame', { body, frame, root, due });
+      if (!Array.isArray(data) || !Buffer.isBuffer(data[0]) || !Buffer.isBuffer(data[1]) ||
+          (data[2] !== null && !Buffer.isBuffer(data[2]))) throw new Error('Missing leased frame');
+      return [meta, data[0], null, data[1], data[2]];
+    } catch (cause) { throw new UnknownOutcomeError('e:claim', cause); }
+  };
+
+  private async receiveFrame(sent: Promise<unknown>, flight: FrameFlight, reference?: Claim['reference']) {
+    let reply;
+    try {
+      reply = await sent;
+      return reply;
+    } finally {
+      if (this.flight === flight) this.flight = undefined;
+      const wait = flight.finish(reply, reference);
+      if (wait) await wait;
+    }
+  }
+
   private async request(op: string, params: object, bodies: Buffer[] = [], indexes: string[] = []): Promise<any> {
-    if (this.closed) throw new Error('Queue closed');
+    if (this.closed && op !== 'e:frame') throw new Error('Queue closed');
     if (op === 'g:info' && 'key' in params && typeof params.key === 'string') {
       this.observations ??= new GroupReads<Buffer | null | -8>(keys => this.readGroups(keys));
       return this.observations.get(params.key);
@@ -1069,7 +1182,14 @@ export class Engine {
       }
       if (schedule) bodies.push(schedule);
     }
-    const json = JSON.stringify(params);
+    const claim = op === 'e:claim' ? params as Claim : undefined;
+    let flight: FrameFlight | undefined;
+    if (claim?.limit === 1 && claim.decode) {
+      flight = this.flight ??= new FrameFlight(randomUUID(), this.recoverFrame);
+      if (++flight.issued === 64) this.flight = undefined;
+      flight.pending++;
+    }
+    const json = JSON.stringify(flight ? { ...params, flight: flight.id } : params);
     const data = !extension ? json : json.length === 2 ? '{' + extension.slice(1) + '}' : json.slice(0, -1) + extension + '}';
     // Logical shards sharing one endpoint also share its connection rotation.
     const cursor = this.writer.cursor;
@@ -1125,9 +1245,10 @@ export class Engine {
         () => {},
         () => {}
       );
-    this.inflight.add(sent);
+    const received = flight ? this.receiveFrame(sent, flight, claim?.reference) : sent;
+    this.inflight.add(received);
     try {
-      const reply = await sent;
+      const reply = await received;
       if (leaseClock && Array.isArray(reply) && reply.length) {
         const server = reply[reply.length - 1];
         if (!Number.isSafeInteger(server)) throw new Error('Invalid claim clock');
@@ -1136,9 +1257,10 @@ export class Engine {
       }
       return reply;
     } catch (error) {
+      if (error instanceof UnknownOutcomeError) throw error;
       failed(client, error, keys[0], op);
     } finally {
-      this.inflight.delete(sent);
+      this.inflight.delete(received);
     }
   }
 

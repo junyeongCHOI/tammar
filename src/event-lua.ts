@@ -10,8 +10,7 @@ import { publicationChecks, publicationDigests } from './publication-lua.js';
 
 const hexDigits = Array.from({ length: 255 }, (_, i) => "'" + (i + 1).toString(16).padStart(2, '0') + "'").join(',');
 
-// Acknowledge a live shared receipt before building the claim and packet helpers.
-// Retained final receipts, expired leases and compact IDs use normal settlement.
+// Settle ordinary live receipts before building the claim and packet helpers.
 export const sharedAck = String.raw`
 -- The last ACK also runs idle(), which deletes state or schedules history expiry.
 local function canRelease(ok)
@@ -20,16 +19,26 @@ local function canRelease(ok)
         and (p.persist or (ok('PEXPIREAT',S,now) and ok('PEXPIREAT',H,now) and ok('ZREVRANGE',H,0,0)))
 end
 -- Expanded signatures hold a 43-byte digest followed by receipt UUIDs.
-local function dropShared(id,key,record,k,token)
+local ackRecords={}
+function ackRecords.drop(id,key,record,k,token)
     local fields={key,'e:'..id}
     if token then fields[3]='d:'..k; fields[4]='t:'..token end
     for i=44,#record,36 do fields[#fields+1]='t:'..string.sub(record,i,i+35) end
     for i=1,#fields,512 do call('HDEL',S,unpack(fields,i,math.min(#fields,i+511))) end
 end
-local function releaseShared(k,id,value,key,history,token)
+function ackRecords.shared(k,id,value,key,history,token)
     call('HSET',S,key,history,'t:'..token,'+'..k,'e:'..id,value)
     call('HDEL',S,'d:'..k)
     call('ZREM',T,k)
+end
+function ackRecords.single(k,id,key,signature,token,grace)
+    if grace>0 then
+        call('ZADD',H,now+grace,id)
+        call('HSET',S,key,signature..token,'t:'..token,'+'..k)
+    else call('HDEL',S,key,'t:'..token) end
+    call('ZREM',T,k)
+    call('HDEL',B,id)
+    freed=true
 end
 -- A turn has already resolved the subscriber and checked settlement permissions.
 local function ackShared(token,gid)
@@ -41,6 +50,17 @@ local function ackShared(token,gid)
         local key='s:'..id
         local a=call('HMGET',S,'d:'..k,'e:'..id,key)
         local d=a[1]
+        if not d and not a[2] and a[3] and string.byte(a[3],44)==33 then
+            local v=decode(string.sub(a[3],45))
+            if v[6] or v[7]~=token or v[8]<=now or v[1]..':'..id~=k then return end
+            local grace=v[10] or 0
+            if not gid and (not canRelease(ok) or (grace>0 and not (ok('HSET',S,'x','x') and ok('ZADD',H,0,'x')))) then
+                return redis.error_reply('NOPERM delivery permissions required')
+            end
+            ackRecords.single(k,id,key,string.sub(a[3],1,43),token,grace)
+            if not gid then idle(B,S,H) end
+            return 1
+        end
         if d and a[2] and a[3] and string.byte(d)==105 and string.sub(d,2,37)==token
             and tonumber(string.sub(d,38,53))>now then
             local refs,e
@@ -57,9 +77,9 @@ local function ackShared(token,gid)
                 if refs>1 then
                     if e then e.refs=refs-1 end
                     local value=e and encode(e) or '#'..string.char(refs-1)..string.sub(a[2],3)
-                    releaseShared(k,id,value,key,a[3]..token,token)
+                    ackRecords.shared(k,id,value,key,a[3]..token,token)
                 else
-                    dropShared(id,key,a[3],k,token)
+                    ackRecords.drop(id,key,a[3],k,token)
                     call('ZREM',T,k)
                     call('HDEL',B,id)
                     freed=true
@@ -227,6 +247,14 @@ local function lease(k,id,gid,e,receipt,deadline,data,compact)
     end
     return {encode({gid,e.kind,e.at,e.ex,e.enc,false,receipt,deadline}),data,id}
 end
+local function leaseSingle(k,id,key,sigKey,sig,a,receipt,deadline,data)
+    a[6]=false; a[7]=receipt; a[8]=deadline; a[9]=p.worker or false
+    local value=encode(a)
+    call('ZREM',R,key)
+    call('HSET',S,sigKey,string.sub(sig,1,44)..value,'t:'..receipt,k)
+    call('ZADD',T,deadline,k)
+    return {value,data,id}
+end
 
 -- One contender starts the transfer. This per-shard hint never grants a permit.
 local function shortage()
@@ -259,21 +287,23 @@ if op=='e:claim' and p.limit==1 and p.decode and (not p.previous or string.byte(
     if key and string.byte(key,-37)~=64 then
         local id=string.sub(key,-36)
         local k=row(gid,id)
-        local d,meta
+        local d,meta,sig
         if redis.acl_check_cmd('HMGET',S,'x') then
-            d,meta,layout=unpack(call('HMGET',S,'d:'..k,'e:'..id,'#bin'))
+            d,meta,layout,sig=unpack(call('HMGET',S,'d:'..k,'e:'..id,'#bin','s:'..id))
         else
             layout=call('HGET',S,'#bin')
             d=call('HGET',S,'d:'..k)
             if d and string.byte(d)==114 then meta=call('HGET',S,'e:'..id) end
         end
         if layout and layout~='2' then return err('unsupported ID layout') end
+        local a=not layout and sig and string.byte(sig,44)==33 and decode(string.sub(sig,45))
         local ready=d and string.byte(d)==114 and meta
         local compact=ready and string.byte(meta)==35 and string.sub(meta,3,38)==id and meta
         local e=ready and not compact and decode(meta)
         -- The final comma-delimited expiry and codec flag fit in 24 bytes.
         local expires=compact and string.match(compact,',([^,]+),%a+%]$',-24)
-        if (compact and (expires=='false' or tonumber(expires)>now))
+        if (a and a[6] and a[1]==gid and (not a[4] or a[4]>now))
+            or (compact and (expires=='false' or tonumber(expires)>now))
             or (e and not e.pos and not e.parent and (not e.ex or e.ex>now)) then
             local raw=call('HGET',C,'g:'..gid)
             local g=decode(raw)
@@ -288,8 +318,12 @@ if op=='e:claim' and p.limit==1 and p.decode and (not p.previous or string.byte(
                 if not data then return err('missing event body') end
                 -- An expired, repeated or foreign receipt cannot advance the queue.
                 if not p.previous or (not layout and canSettle(ok,true) and ackShared(p.previous,gid)==1) then
-                    call('ZREM',R,key)
-                    local result=lease(k,id,gid,e,p.seed,now+g.ackTimeoutMs,data,compact)
+                    local result
+                    if a then result=leaseSingle(k,id,key,'s:'..id,sig,a,p.seed,now+g.ackTimeoutMs,data)
+                    else
+                        call('ZREM',R,key)
+                        result=lease(k,id,gid,e,p.seed,now+g.ackTimeoutMs,data,compact)
+                    end
                     chargeClaim(gid,g,policy,1)
                     return {result}
                 end
@@ -314,6 +348,10 @@ end
 -- Reuse the hexadecimal byte strings within a page of UUIDs.
 local hex
 local function textId(raw)
+    if p.limit==1 then
+        local a,b,c,d,e,f=struct.unpack('>I4I2I2I2I4I2',raw)
+        return string.format('%08x-%04x-%04x-%04x-%08x%04x',a,b,c,d,e,f)
+    end
     hex=hex or {[0]='00',${hexDigits}}
     local a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p=string.byte(raw,1,16)
     return hex[a]..hex[b]..hex[c]..hex[d]..'-'..hex[e]..hex[f]..'-'..hex[g]..hex[h]..
@@ -468,8 +506,28 @@ local function flushSparse()
     end
     edits=nil; editCount=0
 end
+-- Ordinary one-at-a-time leases share a worker and are ordered by deadline.
+-- A retry, sweep or wider read expands them into the standard receipt ranges.
+local function expandSingles(f)
+    local _,v=next(f.groups)
+    local parts=v.parts
+    for j=1,#f.singles,48 do
+        parts[#parts+1]={first=string.byte(f.singles,j)-47,n=1,root=string.sub(f.singles,j+1,j+34),
+            due=tonumber(string.sub(f.singles,j+35,j+47)),worker=f.owner}
+    end
+    f.singles=nil; f.owner=nil
+    return f
+end
+local function readSingles(f,gid,limit)
+    if f.singles and (op~='e:claim' or p.limit~=1 or not p.decode or not gid or not f.groups[gid]
+        or (limit~=1 and limit~=false) or f.owner~=p.worker or (f.ex and f.ex<=now)
+        or tonumber(string.sub(f.singles,36,48))<=now) then return expandSingles(f) end
+    return f
+end
+local savedTurn,savedBytes
 local function get(k,raw,joint,gid,lane,limit,ack)
     if edits and edits[k] then return edits[k] end
+    if raw and raw==savedBytes and limit==1 and gid and savedTurn.groups[gid] then return savedTurn end
     local v=raw or call('HGET',S,k)
     if not v then return end
     local header=string.byte(v)
@@ -512,11 +570,26 @@ local function get(k,raw,joint,gid,lane,limit,ack)
         if header~=126 and (not joint or f.sparse) then
             f.schedule=string.sub(v,last+1,tail)
         end
+        if f.singles then return readSingles(f,gid,limit) end
         return f
     end
-    return decode(v)
+    local f=decode(v)
+    if f.singles then return readSingles(f,gid,limit) end
+    return f
 end
-local function save(k,v) call('HSET',S,k,(v.bin or v.schedule) and packetBytes(v) or encode(v)) end
+-- Recover only immutable bytes after a lost sibling reply. Never repeat a claim.
+if op=='e:frame' then
+    if p.due<=now or call('HGET',S,'r:'..p.root)~=p.body then return false end
+    local f=get('P:'..p.body)
+    if not f or not f.seq or f.separate or not f.bytes or f.bytes>65536
+        or p.frame~=prefix(f.lane,f.at)..'r'..(p.shardIndex or 0)..f.body..f.seq then return false end
+    return {call('HGET',B,p.body),f.ids,f.schedule or false}
+end
+local function save(k,v)
+    local data=(v.bin or v.schedule) and packetBytes(v) or encode(v)
+    call('HSET',S,k,data)
+    if v.sparse and not v.patch and op=='e:claim' and p.limit==1 then savedTurn,savedBytes=v,data end
+end
 local function field(k,d)
     if d.kind then return 'e:'..d.id end
     return 'd:'..k
@@ -688,38 +761,37 @@ if op=='e:publish' and not p.validateOnly and #p.items==1 and not A and not p.pa
         call('HSET',B,id,body(1))
         if #dest>1 then
             share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7]},dest,due,ts(serial)..'0001')
-        elseif p.grace==0 then
+        else
             local order=stampMs(due)..':'..ts(serial)..'0001'
-            call('HSET',S,sigKey,x[2]..'!'..encode({gid,x[3],x[4],ex,x[7],order}))
+            local a={gid,x[3],x[4],ex,x[7],order}
+            if p.grace>0 then a[7]=false; a[8]=false; a[9]=false; a[10]=p.grace end
+            call('HSET',S,sigKey,x[2]..'!'..encode(a))
             call('ZADD',R,0,prefix(gid,x[4])..order..':'..id)
             if ex then call('ZADD',T,ex,row(gid,id)) end
-        else
-            local e={id=id,gid=gid,attempt=0,kind=x[3],at=x[4],ex=ex,
-                refs=1,body=id,pos=false,grace=p.grace,enc=x[7]}
-            ready(row(gid,id),e,e,due,ts(serial)..'0001',x[2])
         end
         return {1}
     end
 end
--- Expanded records store a 43-character prefix followed by receipt UUIDs.
+-- A retired packet keeps its 32-byte digest in binary until a duplicate needs it.
 local function forget(id,record)
     if record then
-        for i=44,#record,36 do call('HDEL',S,'t:'..string.sub(record,i,i+35)) end
+        local start=string.byte(record)==126 and 34 or 44
+        for i=start,#record,36 do call('HDEL',S,'t:'..string.sub(record,i,i+35)) end
     end
     call('HDEL',S,skey(id))
     call('ZREM',H,id)
 end
--- A single delivery without history fits in the deduplication field.
+-- A single delivery fits in the deduplication field until retry or retirement.
 local function single(id,record)
-    -- [group, type, scheduled time, expiry, codec flag, order, receipt, deadline, worker]
+    -- [group, type, scheduled time, expiry, codec flag, order, receipt, deadline, worker, grace]
     local a=decode(string.sub(record,45))
-    local d={id=id,gid=a[1],kind=a[2],at=a[3],ex=a[4],enc=a[5],refs=1,grace=0,
+    local d={id=id,gid=a[1],kind=a[2],at=a[3],ex=a[4],enc=a[5],refs=1,grace=a[10] or 0,
         body=id,pos=false,signature=string.sub(record,1,43)}
     if a[6] then
         d.state='r'; d.attempt=0
         d.key=prefix(d.gid,d.at)..a[6]..':'..id
     else
-        d.state='i'; d.attempt=1; d.receipt=a[7]; d.due=a[8]; d.worker=a[9]
+        d.state='i'; d.attempt=1; d.receipt=a[7]; d.due=a[8]; d.worker=a[9] or nil
     end
     return d
 end
@@ -762,9 +834,9 @@ local function finish(k,d,e,key,record)
     if e.grace==0 then
         local sig=key or skey(d.id)
         if d==e then call('HDEL',S,sig,'e:'..d.id)
-        else dropShared(d.id,sig,record or call('HGET',S,sig)) end
+        else ackRecords.drop(d.id,sig,record or call('HGET',S,sig)) end
     else
-        call('HDEL',S,'e:'..d.id)
+        if d.signature then unpackSingle(d) else call('HDEL',S,'e:'..d.id) end
         call('ZADD',H,now+e.grace,d.id)
     end
 end
@@ -772,6 +844,7 @@ end
 local function complete(k,d,e,receipt,key,sig)
     if e.parent then return packets().finishSparse(k,d,e,receipt) end
     key=key or skey(d.id)
+    if d.signature then return ackRecords.single(k,d.id,key,d.signature,receipt,e.grace) end
     if d==e and e.grace==0 and not e.pos then
         call('HDEL',S,'t:'..receipt,key,'e:'..d.id)
         call('ZREM',T,k)
@@ -783,7 +856,7 @@ local function complete(k,d,e,receipt,key,sig)
         local history=(sig or call('HGET',S,key))..receipt
         if e.refs>1 then
             e.refs=e.refs-1
-            releaseShared(k,d.id,encode(e),key,history,receipt)
+            ackRecords.shared(k,d.id,encode(e),key,history,receipt)
             return
         end
         call('HSET',S,key,history,'t:'..receipt,'+'..k)
@@ -866,15 +939,17 @@ local packetOps,digests
 ${publicationDigests}
 ${frameLua}
 -- Keep the packet factory within Lua's captured variable limit.
-local frameOps={countExtra,storeLease,packedLease,prefix,row,ts}
+local frameOps={countExtra,storeLease,packedLease,prefix,row,ts,expandSingles,
+    parentPrefix,flushArgs,erasePackets,headers,leases,flushLeases,receiptKeys}
 packets=function(writing)
     if packetOps and not writing then return packetOps end
-    local countExtra,storeLease,packedLease,prefix,row,ts=unpack(frameOps)
+    local countExtra,storeLease,packedLease,prefix,row,ts,expandSingles,
+        parentPrefix,flushArgs,erasePackets,headers,leases,flushLeases,receiptKeys=unpack(frameOps)
     ${packetLua}
     ${jointLua}
     ${dispatchLua}
     packetOps={retirePacket=retirePacket,archiveExpired=archiveExpired,atHead=atHead,grant=grant,sharedLease=sharedLease,jointRoot=jointRoot,
-        headers=headers,leases=leases,saveLeases=saveLeases,settleMany=settleMany,
+        settleMany=settleMany,
         replay=replay,dispatch=dispatch,readPages=readPages,settlePages=settlePages,joint=readJoint,jointAck=jointAck,
         availableInPacket=availableInPacket,fitPacket=fitPacket,
         logical=logical,forgetHistory=forgetHistory,forgetExpired=forgetExpired,packetKey=packetKey,packetSlot=packetSlot,packetDigest=packetDigest,
@@ -953,11 +1028,12 @@ if discover or jointOp or deadOp or op=='e:claim' or op=='e:ack' or op=='e:fail'
         and ok('HEXISTS',S,'x') and ok('ZSCORE',H,'x')) then return -4 end
     local reads=pageRead or discover or op=='e:claim' or op=='e:joint' or op=='e:dispatch'
     local sweeps=reads or (not jointOp and not deadOp and #p.ids>1)
+    local ack=op=='e:ack' or (op=='e:claim' and p.ids)
     if not (canSettle(ok,sweeps)
         and (not reads or (ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')))
         and (not discover or (ok('HMGET',C,'x') and ok('ZCARD',R) and (not p.eligibleOnly or ok('HMGET',G,'x'))))
         and (not deadOp or (ok('ZREM',D,'x') and ok('ZSCORE',T,'x')))
-        and (op~='e:ack' or (ok('HEXISTS',S,'x') and ok('ZSCORE',H,'x')))
+        and (not ack or (ok('HEXISTS',S,'x') and ok('ZSCORE',H,'x')))
         and (not pageRead or (ok('HMGET',C,'x') and ok('HMGET',G,'x') and (not p.scan or ok('ZCARD',R))))
         and (op~='e:acks' or ok('HMGET',C,'x'))
         and (not jointOp or op=='e:acks' or (ok('HSET',C,'x','x') and ok('HSET',G,'x','x')))
@@ -1454,6 +1530,8 @@ if op=='e:publish' then
                 end
             elseif string.byte(prior)==35 then
                 if packets().packetDigest(prior,field)~=sig then return err('conflicting event ID') end
+            elseif string.byte(prior)==126 then
+                if digestText(string.sub(prior,2,33))~=sig then return err('conflicting event ID') end
             elseif string.sub(prior,1,43)~=sig then return err('conflicting event ID') end
             mask[i]=0
         else
@@ -1532,6 +1610,11 @@ if op=='e:claim' then
         or (not (ok('HMGET',G,'x') and ok('HSET',G,'x','x')) and #bindings(p.lane)>0) then
         return redis.error_reply('NOPERM quota permissions required')
     end
+    if p.ids then
+        local settled=settleBlocks(gid)
+        if not settled then return -4 end
+        if settled~=p.expected then return settled end
+    end
     -- A replayed ACK must never claim a second event.
     if p.previous then
         local token=p.previous
@@ -1539,7 +1622,8 @@ if op=='e:claim' then
             token=nil
         elseif string.sub(token,15,15)=='8' then
             local root=string.sub(token,1,34)
-            local result=settlePacket(gid,root,1,tonumber(string.sub(token,35),16),true)
+            local result=settlePacket(gid,root,p.whole or 1,tonumber(string.sub(token,35),16),true)
+            if p.whole and result~=p.whole then return -4 end
             if result==0 then return false end
             if result then token=nil end
         end
@@ -1598,12 +1682,7 @@ if op=='e:claim' then
             if a[6] and a[1]==gid and (not a[4] or a[4]>now) then
                 local data=readBody(id,a[5])
                 if not data then return false end
-                a[6]=false; a[7]=token(); a[8]=now+g.ackTimeoutMs; a[9]=p.worker
-                local value=encode(a)
-                call('ZREM',R,key)
-                call('HSET',S,sigKey,string.sub(sig,1,44)..value,'t:'..a[7],k)
-                call('ZADD',T,a[8],k)
-                out[#out+1]={value,data,id}
+                out[#out+1]=leaseSingle(k,id,key,sigKey,sig,a,token(),now+g.ackTimeoutMs,data)
                 claimed=claimed+1
                 return
             end
@@ -1630,7 +1709,7 @@ if op=='e:claim' then
     -- Retry once if expired records hid a due event.
     local expanded=0
     -- A 512-event claim often needs only eight entries in the ready index.
-    local first=p.layout and p.decode and n>=128 and 0 or 1
+    local first=(p.layout or rawIds) and p.decode and n>=128 and 0 or 1
     for page=first,2 do
         local limit=page==0 and math.ceil(n/64) or (page==2 and claimed==0) and 64 or n-claimed
         -- Estimate the remaining packets from page zero, then fall back to singles.
@@ -1665,8 +1744,8 @@ if op=='e:claim' then
         if full then break end
         local records,batch
         if p.decode and #candidates>1 and #candidates<=32 and string.byte(candidates[1],-37)==64 then
-            records=packets().headers(candidates,true)
-            if records then batch=packets().leases() end
+            records=headers(candidates,true)
+            if records then batch=leases() end
         end
         for i,key in ipairs(candidates) do
             if claimed>=n then break end
@@ -1720,13 +1799,13 @@ if op=='e:claim' then
                 end
             elseif take(string.sub(key,-36),key)==false then full=true; break end
         end
-        if batch then packets().saveLeases(batch) end
+        if batch then flushLeases(batch) end
         if claimed==n or full or #candidates<limit or expanded>=256 or
             (page>0 and claimed>0 and not estimate) then break end
     end
     -- Return earlier leases or a committed ACK even if the next body is missing.
     if claimed>0 then chargeClaim(gid,g,policy,claimed)
-    elseif missing and not p.previous then return err('missing event body') end
+    elseif missing and not p.previous and not p.ids then return err('missing event body') end
     return out
 end
 local function deadDelivery(id,raw,record)
@@ -1801,7 +1880,7 @@ end
 if op=='e:ack' or op=='e:fail' then
     local done=0
     if op=='e:ack' and #p.ids>1 and #p.ids<=${PAGE_FRAMES} and string.byte(p.ids[1],35)==35 then
-        local n=packets().settleMany(gid)
+        local n=settleBlocks(gid)
         if n then
             sweep(math.min(#p.ids,128))
             return n

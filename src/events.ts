@@ -1,0 +1,293 @@
+import { millis } from './types.js';
+import type { BulkBatcher } from './bulk.js';
+import type { Batch } from './auto-batch.js';
+import { owner, partition, routeId } from './shard-data.js';
+import type { PayloadCodec } from './codec.js';
+import { bodyFrames, byteaArray, normalizedUuid } from './arrays.js';
+import { rateParams } from './groups.js';
+import { laneParam, type LaneId } from './lane.js';
+
+export const MAX_READY_PAGES = 32;
+export const PAGE_FRAMES = 96;
+export const MIN_HINT_LANES = 4;
+// Bound each response by uncompressed bytes. One oversized event can still make progress.
+export const EVENT_PAGE_BYTES = 64 * 1024 * 1024;
+
+/** Subscription and delivery policy, scoped to one lane and one group name. */
+export interface ConsumerGroupOptions {
+  /** Exact event types, a dotted prefix ending in .* or *. Empty disables new deliveries. */
+  readonly filters?: readonly string[];
+  /** 1..604800000 milliseconds from claim. Defaults to 15 minutes. */
+  readonly ackTimeoutMs?: number;
+  /** Automatic retries after the initial delivery, 0..100. Defaults to zero. */
+  readonly maxRetries?: number;
+  /** Initial interval after a failure or timeout. Defaults to one second. */
+  readonly retryDelayMs?: number;
+  /** Ceiling for exponential retry intervals. Defaults to five minutes. */
+  readonly retryMaxMs?: number;
+  /** Retain unresolved originals even after expiry until explicitly resolved. */
+  readonly required?: boolean;
+  /** Additional cap per group in each fixed time window. Default null is unlimited. */
+  readonly capacity?: number | bigint | null;
+  readonly windowSeconds?: number;
+}
+
+export interface EventToPublish {
+  /** Stable UUID for this event across all retries and consumer groups. */
+  readonly eventId: string;
+  readonly type: string;
+  readonly payload: Buffer;
+  /** Null or omitted for immediate delivery. TTL starts at the scheduled instant. */
+  readonly scheduledAt?: Date | null;
+}
+
+export interface ConsumeEventOptions {
+  /** False reads immediate events, true reads due scheduled events. */
+  readonly scheduled?: boolean;
+  /** Optional worker label for diagnostics. It does not define the subscription. */
+  readonly worker?: string;
+}
+
+interface EventBody {
+  readonly eventId: string;
+  readonly type: string;
+  readonly payload: Buffer;
+  readonly attempt: number;
+  readonly scheduledAt: Date | null;
+  readonly expiresAt: Date | null;
+}
+
+export interface DeliveredEvent extends EventBody {
+  /** This group's token for this attempt only. */
+  readonly receipt: string;
+  readonly ackDueAt: Date;
+}
+
+export interface DeadLetter extends EventBody {
+  readonly reason: string;
+  readonly failedAt: Date;
+  readonly worker: string | null;
+}
+
+export function consumerName(value: string): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    !value.isWellFormed() ||
+    value.trim() !== value ||
+    /\p{Cc}/u.test(value) ||
+    Buffer.byteLength(value) > 128
+  ) {
+    throw new TypeError('Expected a trimmed consumer or worker name of 1..128 UTF-8 bytes without controls');
+  }
+  return value;
+}
+
+const typePattern = /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/;
+
+export function eventType(value: string): string {
+  if (typeof value !== 'string' || value.length > 128 || !typePattern.test(value)) {
+    throw new TypeError('Expected a dotted event type of 1..128 ASCII characters');
+  }
+  return value;
+}
+
+export function eventFilters(filters: readonly string[]): string[] {
+  if (!Array.isArray(filters) || filters.length > 256) throw new RangeError('Expected 0..256 event filters');
+  for (const filter of filters) {
+    if (filter === '*') continue;
+    if (typeof filter !== 'string' || filter.length > 128) throw new TypeError('Invalid event filter');
+    eventType(filter.endsWith('.*') ? filter.slice(0, -2) : filter);
+  }
+  return [...new Set(filters)].sort();
+}
+
+export function consumerArgs(lane: LaneId, group: string, options: ConsumerGroupOptions) {
+  const {
+    filters = ['*'],
+    ackTimeoutMs = 900000,
+    maxRetries = 0,
+    retryDelayMs = 1000,
+    retryMaxMs = 300000,
+    required = false,
+    capacity = null,
+    windowSeconds = 1,
+  } = options;
+  const week = 7 * 24 * 60 * 60 * 1000;
+  if (!Number.isInteger(ackTimeoutMs) || ackTimeoutMs < 1 || ackTimeoutMs > week) {
+    throw new RangeError('Expected ackTimeoutMs of 1..604800000');
+  }
+  if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 100) {
+    throw new RangeError('Expected maxRetries of 0..100');
+  }
+  if (
+    !Number.isInteger(retryDelayMs) ||
+    !Number.isInteger(retryMaxMs) ||
+    retryDelayMs < 0 ||
+    retryMaxMs < retryDelayMs ||
+    retryMaxMs > week
+  ) {
+    throw new RangeError('Expected 0 <= retryDelayMs <= retryMaxMs <= 604800000');
+  }
+  if (typeof required !== 'boolean') throw new TypeError('Expected a boolean required flag');
+  rateParams(capacity, windowSeconds);
+  return {
+    lane: String(laneParam(lane)),
+    name: consumerName(group),
+    config: {
+      filters: eventFilters(filters),
+      ackTimeoutMs,
+      maxRetries,
+      retryDelayMs,
+      retryMaxMs,
+      required,
+      capacity: capacity === null ? false : String(capacity),
+      seconds: windowSeconds,
+      paused: false,
+      used: '0',
+    },
+  };
+}
+
+export function eventLimit(count: number): number {
+  if (!Number.isInteger(count) || count < 1 || count > 1000) throw new RangeError('Expected 1..1000 events');
+  return count;
+}
+
+export function eventUuids(ids: readonly string[]): string[] {
+  if (!Array.isArray(ids)) throw new TypeError('Expected an array of UUIDs');
+  eventLimit(ids.length);
+  const normalized = new Array<string>(ids.length);
+  for (let i = 0; i < normalized.length; i++) normalized[i] = normalizedUuid(ids[i]);
+  return normalized;
+}
+
+export function failureReason(error: string): string {
+  if (typeof error !== 'string' || !error || !error.isWellFormed() || error.includes('\0') || Buffer.byteLength(error) > 2048) {
+    throw new TypeError('Expected an error of 1..2048 UTF-8 bytes without NUL');
+  }
+  return error;
+}
+
+/** Read each event once so admission and encoding use the same payloads. */
+export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1) {
+  if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
+  const length = eventLimit(events.length);
+  let bytes = 0;
+  const ids = new Array<string>(length);
+  let firstType = '';
+  let types: string[] | undefined;
+  const payloads = new Array<Buffer>(length);
+  let times: number[] | undefined;
+  // Direct lookup per row. Preserve the first-seen shard order for submission.
+  const slots = width > 1 && length > 1 ? new Array<number[]>(width) : undefined;
+  const groups = slots && new Map<number, number[]>();
+  for (let i = 0; i < length; i++) {
+    const event = events[i];
+    const uuid = event.eventId;
+    const route = routeId(uuid, width);
+    ids[i] = route & 256 ? uuid.toLowerCase() : uuid;
+    if (slots) {
+      const shard = route & 255;
+      const group = slots[shard];
+      if (group) group.push(i);
+      else {
+        slots[shard] = [i];
+        groups!.set(shard, slots[shard]);
+      }
+    }
+    const type = event.type;
+    if (!i) firstType = eventType(type);
+    else if (type !== firstType) {
+      types ??= new Array<string>(length).fill(firstType);
+      types[i] = eventType(type);
+    }
+    const body = event.payload;
+    if (!Buffer.isBuffer(body)) throw new TypeError('Expected a Buffer payload');
+    const size = body.length;
+    if (!size) body.subarray(0, 0);
+    codec?.checkLength(size);
+    bytes += size;
+    payloads[i] = body;
+    const at = event.scheduledAt;
+    if (at != null) {
+      times ??= new Array<number>(length);
+      times[i] = millis(at);
+    }
+  }
+  return { ids, firstType, types, payloads, times, bytes, width, groups: groups && groups.size > 1 ? groups : undefined };
+}
+
+export function eventBatch(
+  lane: LaneId,
+  input: ReturnType<typeof prepareEvents>,
+  ttl: number | null,
+  shards = 1,
+  pack = false,
+  bulk?: BulkBatcher
+): Batch | Map<number, Batch> | Promise<number> {
+  laneParam(lane);
+  const { ids, firstType, payloads, times } = input;
+  let { types } = input;
+  const length = ids.length;
+  const groups = input.width === shards ? input.groups : shards > 1 && partition(ids, (id) => owner(id, shards));
+  if (groups && bulk && !types) {
+    const joined = bulk.push(lane, ttl, ids, firstType, times, payloads, groups);
+    if (joined) return joined;
+  }
+
+  if (!pack) types ??= new Array<string>(length).fill(firstType);
+  const snapshot = (indices?: number[]): Batch => {
+    const n = indices?.length ?? length;
+    let immediate = 0;
+    if (pack && times) {
+      const first = types?.[indices?.[0] ?? 0];
+      for (let j = 0; j < n; j++) {
+        const i = indices ? indices[j] : j;
+        if (types && types[i] !== first) { immediate = 0; break; }
+        if (times[i] === undefined) immediate++;
+      }
+    }
+    const mixed = immediate > 0 && immediate < n;
+    let keys = ids, kinds = types, rows = payloads, timestamps = times;
+    const later = mixed ? new Array<Buffer>(n - immediate) : undefined;
+    if (indices || mixed) {
+      keys = new Array<string>(n);
+      if (types) kinds = new Array<string>(n);
+      rows = new Array<Buffer>(mixed ? immediate : n);
+      timestamps = times && new Array<number>(n);
+      // Route once, keeping the order within each mode and a single shard ID check.
+      for (let j = 0, next = 0, due = 0; j < n; j++) {
+        const i = indices ? indices[j] : j;
+        let slot: number;
+        if (later && times![i] !== undefined) {
+          slot = immediate + due;
+          later[due++] = payloads[i];
+        } else {
+          slot = next++;
+          rows[slot] = payloads[i];
+        }
+        keys[slot] = ids[i];
+        if (types) kinds![slot] = types[i];
+        if (timestamps) timestamps[slot] = times![i];
+      }
+    }
+    return packEventBatch(lane, ttl, keys, kinds ?? firstType, timestamps, rows, later, pack);
+  };
+  if (!groups) return snapshot();
+  const parts = new Map<number, Batch>();
+  for (const [shard, indices] of groups) parts.set(shard, snapshot(indices));
+  return parts;
+}
+
+export function packEventBatch(
+  lane: LaneId, ttl: number | null, ids: string[], types: string[] | string, timestamps: number[] | undefined,
+  rows: Buffer[], later: Buffer[] | undefined, pack: boolean
+): Batch {
+  const frames = pack && (rows.length > 64 || later) ? bodyFrames(rows) : undefined;
+  const immediateFrames = later ? frames!.length : undefined;
+  if (later) frames!.push(...bodyFrames(later));
+  const commonType = typeof types === 'string' ? types : undefined;
+  return { kind: 'event', lane, ttl, ids, commonType, types: Array.isArray(types) ? types : undefined,
+    timestamps, bodies: frames?.[0] ?? byteaArray(rows), frames, immediateFrames };
+}

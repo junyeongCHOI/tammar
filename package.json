@@ -1,0 +1,68 @@
+{
+  "name": "tammar",
+  "version": "1.0.0",
+  "description": "TypeScript job queue for Valkey with scheduled delivery, shared rate limits, consumer groups and Zstandard batching",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "!dist/*.node",
+    "native",
+    "README.md",
+    "README.*.md",
+    "SECURITY.md",
+    "assets/tammar.png",
+    "docs"
+  ],
+  "engines": {
+    "node": "^22.15.0 || >=23.8.0"
+  },
+  "scripts": {
+    "prepare": "npm run build",
+    "build": "tsc -p tsconfig.json",
+    "build:native": "node native/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "cluster-key-slot": "1.1.1",
+    "ioredis": "5.11.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/junyeongCHOI/tammar.git"
+  },
+  "homepage": "https://github.com/junyeongCHOI/tammar#readme",
+  "bugs": {
+    "url": "https://github.com/junyeongCHOI/tammar/issues"
+  },
+  "keywords": [
+    "valkey",
+    "typescript",
+    "job-queue",
+    "message-queue",
+    "scheduled-jobs",
+    "consumer-groups",
+    "rate-limiting",
+    "elasticache",
+    "zstd"
+  ],
+  "peerDependencies": {
+    "@aws-sdk/client-s3": "^3.1000.0"
+  },
+  "peerDependenciesMeta": {
+    "@aws-sdk/client-s3": {
+      "optional": true
+    }
+  }
+}

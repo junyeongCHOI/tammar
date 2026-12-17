@@ -1,0 +1,21 @@
+# Tammar
+
+> Tammar is a TypeScript queue for Node.js and Valkey 9. A producer publishes a single event body to independently filtered subscriptions. Each subscription controls its own acknowledgments, retries and dead letters.
+
+Use a stable event UUID across retries. A lane is a signed 64-bit queue ID. Workers in the same consumer group share deliveries. Different groups receive independent deliveries. Set scheduledAt to a Date and poll due events separately. Rate limits count deliveries when claimed. Completed IDs remain reserved for 15 minutes by default. External effects need their own idempotency keys.
+
+## Guides
+
+- [Getting started](https://github.com/junyeongCHOI/tammar#quickstart)
+- [SDK and configuration](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md)
+- [Delivery and retries](https://github.com/junyeongCHOI/tammar/blob/main/docs/reliability.md)
+- [Fair rate limits](https://github.com/junyeongCHOI/tammar/blob/main/docs/fairness.md)
+- [S3 archive policies](https://github.com/junyeongCHOI/tammar/blob/main/docs/archive.md)
+- [ElastiCache Serverless](https://github.com/junyeongCHOI/tammar/blob/main/docs/elasticache.md)
+- [Security](https://github.com/junyeongCHOI/tammar/blob/main/SECURITY.md)
+
+## Languages
+
+- [한국어](https://github.com/junyeongCHOI/tammar/blob/main/README.ko.md)
+- [简体中文](https://github.com/junyeongCHOI/tammar/blob/main/README.zh-CN.md)
+- [日本語](https://github.com/junyeongCHOI/tammar/blob/main/README.ja.md)

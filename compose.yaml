@@ -1,0 +1,29 @@
+services:
+  valkey:
+    image: valkey/valkey:9.2.2
+    cpus: 1.0
+    mem_limit: 1280m
+    ports:
+      - "127.0.0.1:${VALKEY_PORT:-6379}:6379"
+    volumes:
+      - queue-data:/data
+    environment:
+      VALKEY_PASSWORD: "${VALKEY_PASSWORD:?Set VALKEY_PASSWORD using openssl rand -hex 24}"
+    user: valkey
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        case "$${VALKEY_PASSWORD}" in *[!a-fA-F0-9]*) exit 1 ;; esac
+        test "$${#VALKEY_PASSWORD}" -ge 32
+        printf 'requirepass %s\n' "$${VALKEY_PASSWORD}" | valkey-server - \
+          --dir /data --appendonly yes --appendfsync always --no-appendfsync-on-rewrite no \
+          --save "" --maxmemory 512mb --maxmemory-policy noeviction
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$${VALKEY_PASSWORD} valkey-cli ping | grep -q PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+
+volumes:
+  queue-data:

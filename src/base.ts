@@ -6,6 +6,7 @@ import { PayloadCodec, type CompressionOptions } from './codec.js';
 import { Engine, warnIdle, type ConnectionOptions } from './engine.js';
 import { consumerName } from './events.js';
 import { MAX_FANOUT } from './fanout.js';
+import type { PersistenceOptions } from './persistence.js';
 import type { RetentionOptions } from './retention.js';
 import { ShardRouter } from './shard-router.js';
 
@@ -21,9 +22,11 @@ export interface QueueOptions extends ConnectionOptions, PublishLimits {
   /** Set to 0 to disable periodic maintenance. Reads still validate due times. */
   maintenanceIntervalMs?: number;
   retention?: RetentionOptions;
+  /** Save ready jobs older than ageMs to an object store and restore them after data loss. Off by default. */
+  persistence?: PersistenceOptions;
 }
 
-function idleReporter(observer?: ConnectionOptions['onIdleError']) {
+export function idleReporter(observer?: ConnectionOptions['onIdleError']) {
   if (observer === undefined) return warnIdle;
   if (typeof observer !== 'function') throw new TypeError('Expected an onIdleError callback');
   const failed = () => process.emitWarning('onIdleError callback failed', { code: 'TAMMAR_IDLE_HANDLER' });

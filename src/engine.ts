@@ -1110,7 +1110,7 @@ export class Engine {
       return this.enqueueJointAck(params as JointAck);
     if (this.writes && op === 'e:pack') {
       const packet = params as Packet;
-      if (packet.packedIds === undefined && !('routes' in params) && packet.ids?.length && packet.frames)
+      if (packet.packedIds === undefined && !('routes' in params) && !('restore' in params) && packet.ids?.length && packet.frames)
         return this.writes.run(0, packet, bodies);
       this.writes.flush();
     }
@@ -1171,7 +1171,7 @@ export class Engine {
       : op.startsWith('e:') && op !== 'e:stats'
         ? this.eventKeys
         : this.controlKeys;
-    const publishing = op === 'e:publish' || op === 'e:pack' || op === 'l:put';
+    const publishing = op === 'e:publish' || op === 'e:pack' || op === 'l:put' || op === 'e:restore';
     const extension = publishing ? this.publishExtension : this.extension;
     if (op === 'e:pack') {
       if ('pending' in params) sealBody(params as Packet, bodies);

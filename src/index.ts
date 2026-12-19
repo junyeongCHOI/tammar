@@ -1,4 +1,8 @@
 import { RetentionWorker, retentionOptions, type RetentionTarget, type RetentionPolicy } from './retention.js';
+import type { ArchiveSink } from './archive.js';
+import { forgetPages, PersistenceWorker, persistenceOptions, restorePages, type RestoreContext, type RestoreResult } from './persistence.js';
+export { MemoryPersistenceStore, S3PersistenceStore, type PersistenceOptions, type PersistenceStore,
+  type RestoreResult, type S3PersistenceStoreOptions } from './persistence.js';
 export type { RetentionTarget, RetentionPolicy, RetentionOptions, RetentionResult } from './retention.js';
 export { S3ArchiveSink, readArchivePage, type S3ArchiveSinkOptions, type ArchiveSink, type ArchivePage,
   type ArchiveSource, type ArchiveRecord, type ArchiveReceipt, type ArchiveCheckpoint, type ArchiveReadPage,
@@ -12,7 +16,7 @@ import { compactSchedule, scheduleWord } from './schedule.js';
 import { isSharedArrayBuffer } from 'node:util/types';
 import { randomInt, randomUUID } from 'node:crypto';
 import { SHA256_SIZE, signFrames } from './signatures.js';
-import type { QueueOptions } from './base.js';
+import { idleReporter, type QueueOptions } from './base.js';
 import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type EventBlock } from './event-block.js';
 import { BulkBatcher } from './bulk.js';
 import type { Batch } from './auto-batch.js';
@@ -201,6 +205,9 @@ export class Queue extends LegacyQueue {
   private readonly fanoutRoutes: { input: LaneId; value: FanoutRoute }[] = [];
 
   private readonly retention: RetentionWorker;
+  private readonly archiveSink?: ArchiveSink;
+  private readonly persistence?: PersistenceWorker;
+  private readonly restoring: RestoreContext;
 
   async setRetention(target: RetentionTarget, policy: RetentionPolicy): Promise<void> {
     if (this.closing) throw new Error('Queue closed');
@@ -220,12 +227,58 @@ export class Queue extends LegacyQueue {
 
   protected override async maintainRetentionTick() {
     await this.retention.run(this.assignedShards(), undefined, true);
+    // Finish restores whose jobs waited for another subscription.
+    if (!this.archiveSink?.readPage) return;
+    for (const shard of this.assignedShards()) {
+      const ids: Buffer[] = await this.engine.run('p:restores', { shard }, [], ['restores']);
+      for (const raw of ids) {
+        const id = raw.toString();
+        const split = id.indexOf(':', 2);
+        // A failed restore waits for its retry time. It does not hold up the others.
+        await restorePages(this.restoring, this.archiveSink, shard, id.slice(2, split), id.slice(split + 1), false)
+          .catch(this.restoring.report);
+      }
+    }
+  }
+
+  /** Run one persistence pass now. A sweep also deletes objects whose jobs are gone. */
+  async maintainPersistence(options: { sweep?: boolean } = {}): Promise<void> {
+    if (this.closing) throw new Error('Queue closed');
+    if (!this.persistence) throw new Error('Persistence is not configured');
+    await this.track(this.persistence.pass(!!options.sweep));
+  }
+
+  /** Restore the jobs that the subscription's archive policy saved while it was paused. */
+  async restoreConsumerGroup(lane: LaneId, group: string): Promise<RestoreResult> {
+    if (this.closing) throw new Error('Queue closed');
+    if (!this.archiveSink?.readPage) throw new Error('Restoring requires a retention sink with readPage');
+    const { lane: key, name } = subscriber(lane, group);
+    const result = { restored: 0, pending: 0 };
+    for (let shard = 0; shard < this.shardCount; shard++) {
+      const part = await this.track(restorePages(this.restoring, this.archiveSink, shard, key, name, true));
+      result.restored += part.restored;
+      result.pending += part.pending;
+    }
+    return result;
   }
 
   constructor(options: QueueOptions = {}) {
     const settings = retentionOptions(options.retention);
+    const persistence = persistenceOptions(options.persistence);
     super(options);
-    this.retention = new RetentionWorker(this.engine, options.namespace ?? 'default', settings, this.decoder);
+    const namespace = options.namespace ?? 'default';
+    this.retention = new RetentionWorker(this.engine, namespace, settings, this.decoder);
+    this.archiveSink = settings.sink;
+    this.restoring = {
+      run: (op, p, bodies, indexes) => this.engine.run(op, p, bodies, indexes),
+      encoder: this.encoder, decoder: this.decoder, shardCount: this.shardCount, grace: this.engine.grace,
+      report: idleReporter(options.onIdleError),
+    };
+    if (persistence) {
+      this.persistence = new PersistenceWorker(this.restoring,
+        { ...persistence, namespace, report: this.restoring.report! }, () => this.assignedShards());
+      this.persistence.start(loop => void this.track(loop));
+    }
     if (this.auto && this.pack && this.shardCount > 1) {
       const limits = typeof options.autoBatch === 'object' ? options.autoBatch : {};
       this.bulk = new BulkBatcher(limits, this.shardCount,
@@ -269,8 +322,25 @@ export class Queue extends LegacyQueue {
     await this.engine.run('e:pause', { ...subscriber(lane, group), paused: true });
   }
 
-  async resumeConsumerGroup(lane: LaneId, group: string): Promise<void> {
+  /**
+   * With restore, jobs archived during the pause return ahead of the jobs still waiting.
+   * Without it, they stay only in the archive.
+   */
+  async resumeConsumerGroup(lane: LaneId, group: string, options: { restore?: boolean } = {}): Promise<void> {
     await this.engine.run('e:pause', { ...subscriber(lane, group), paused: false });
+    if (options.restore) await this.restoreConsumerGroup(lane, group);
+    else await this.forgetPages(lane, group);
+  }
+
+  override async deleteConsumerGroup(lane: LaneId, group: string): Promise<void> {
+    await super.deleteConsumerGroup(lane, group);
+    // A deleted subscription cannot restore its archived pages.
+    await this.forgetPages(lane, group);
+  }
+
+  private async forgetPages(lane: LaneId, group: string) {
+    const { lane: key, name } = subscriber(lane, group);
+    for (let shard = 0; shard < this.shardCount; shard++) await forgetPages(this.restoring, shard, key, name);
   }
 
   private checkedType(value: string) {
@@ -1201,6 +1271,7 @@ export class Queue extends LegacyQueue {
 
   override close() {
     this.#partial?.clear();
+    this.persistence?.stop();
     return super.close();
   }
 

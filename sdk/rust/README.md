@@ -72,3 +72,20 @@ fn main() -> tammar::Result<()> {
 - `set_retention` configures archive or discard policies. Automatic archive sweeps run separately from lease renewal and queue maintenance. Set `maintenanceIntervalMs: 0` to run maintenance explicitly. Use `maintain_retention` for a manual sweep and `read_archive_page` to decode a downloaded gzip page.
 - `invoke(method, args, tail)` accepts [queue method](../../docs/guide.md) names and positional JSON arguments. Use `{"$i":"123"}` for large integers, `{"$d":1700000000000}` for dates and `{"$o":0,"$b":3}` for byte ranges. Read metadata from `reply.value` and bytes with `reply.bytes(marker)`.
 - For custom storage, pass `QueueHooks` to `DistributedQueue::with_hooks`. Implement `ArchiveSink` with create-only writes, checksum-verified recovery and conditional deletion. Return the verified bucket, key, length and SHA-256 receipt from `head`. Use `on_idle_error` to report background failures.
+
+## Saving waiting jobs
+
+[Persistence](../../docs/guide.md#saving-waiting-jobs-to-s3) is off by default. With `persistence` set, `DistributedQueue` saves ready jobs that have waited longer than `ageMs`. Jobs finished sooner are never written. When a shard loses its keys, the next lease holder restores the saved jobs under their original IDs and recreates their subscriptions.
+
+```rust
+let q = DistributedQueue::open(json!({
+    "shards": [std::env::var("VALKEY_A")?],
+    "namespace": "sharded-jobs",
+    "persistence": {"ageMs": 60000, "intervalMs": 5000, "sweepMs": 30000,
+        "s3": {"bucket": "my-bucket", "region": "us-east-1"}}
+}))?;
+```
+
+- One client per shard holds a lease and writes at most one object per scan below 8 MiB, under `tammar/persist/v1/<namespace>/<shard>/` unless `s3.prefix` is set. The S3 options match the archive's, including `endpoint` and `forcePathStyle`. A sweep, at most every `sweepMs`, deletes objects whose jobs are gone. `maintain_persistence(sweep)` runs a pass now and `close` releases the leases.
+- For other storage, implement `PersistenceStore` and pass it to `DistributedQueue::with_persistence`. `MemoryPersistenceStore` suits tests. `on_idle_error` reports skipped damaged objects.
+- [Restore on resume](../../docs/archive.md#restoring-on-resume): while a subscription is paused under an archive policy, `resume_consumer_group(lane, name, true)` puts the archived jobs back ahead of the waiting ones. Jobs still live for another subscription return on a later maintenance tick. `restore_consumer_group` reports the restored and pending counts. A plain resume, including `set_consumer_paused(lane, name, false)`, drops the receipts and leaves the pages in the archive. A custom `ArchiveSink` opts in with `readable` and `read_page`.

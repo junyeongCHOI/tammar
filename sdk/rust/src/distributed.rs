@@ -14,11 +14,13 @@ mod auto;
 mod legacy;
 mod ops;
 mod pages;
+mod persist;
 mod router;
 pub(crate) use router::Placement;
 use router::{owner, Member, Topology};
 
 pub use archive::ArchiveSink;
+pub use persist::{MemoryPersistenceStore, PersistenceStore, RestoreResult};
 
 pub type IdleErrorHandler = Arc<dyn Fn(&(dyn std::error::Error + Send + Sync)) + Send + Sync>;
 
@@ -46,6 +48,7 @@ struct Core {
     archives: Mutex<usize>,
     retention_enabled: AtomicBool,
     auto: auto::Batcher,
+    persist: Option<persist::Worker>,
 }
 impl Drop for Core {
     fn drop(&mut self) {
@@ -87,6 +90,23 @@ impl DistributedQueue {
         Self::with_hooks(options, timeout, QueueHooks::default())
     }
     pub fn with_hooks(options: Value, timeout: Duration, hooks: QueueHooks) -> Result<Self> {
+        Self::build(options, timeout, hooks, None)
+    }
+    /// Save old waiting jobs to a custom store. `options.persistence` sets ageMs, intervalMs and sweepMs.
+    pub fn with_persistence(
+        options: Value,
+        timeout: Duration,
+        hooks: QueueHooks,
+        store: Arc<dyn PersistenceStore>,
+    ) -> Result<Self> {
+        Self::build(options, timeout, hooks, Some(store))
+    }
+    fn build(
+        options: Value,
+        timeout: Duration,
+        hooks: QueueHooks,
+        store: Option<Arc<dyn PersistenceStore>>,
+    ) -> Result<Self> {
         if !options.is_object() || timeout.is_zero() {
             return Err("Invalid queue options".into());
         }
@@ -117,6 +137,8 @@ impl DistributedQueue {
             (Some(s3), None) => Some(Arc::new(s3::Sink::open(s3)?)),
             (_, custom) => custom,
         };
+        let namespace = options["namespace"].as_str().unwrap_or("default");
+        let persist = persist::worker(options.get("persistence"), store, namespace)?;
         let t = Topology::open(options, timeout)?;
         let opts = &t.opts;
         let member = if let Some(value) = opts.get("workerGroup") {
@@ -156,6 +178,7 @@ impl DistributedQueue {
             sink,
             on_idle_error: hooks.on_idle_error,
             auto,
+            persist,
             retention_enabled,
             member: Mutex::new(member),
             assignments: Mutex::new((assigned, None)),
@@ -170,48 +193,66 @@ impl DistributedQueue {
         }));
         if refresh {
             q.refresh_assignment()?;
-            q.spawn(lease / 3, |q| q.refresh_assignment().map(drop))?;
+            q.spawn(lease / 3, false, |q| q.refresh_assignment().map(drop))?;
         }
         if interval > 0 {
-            q.spawn(interval, |q| q.maintain())?;
-            q.spawn(interval, |q| {
+            q.spawn(interval, false, |q| q.maintain())?;
+            q.spawn(interval, false, |q| {
                 if q.0.retention_enabled.load(Ordering::Relaxed) {
                     let pages = q.0.t.opts["retention"]["pagesPerTick"]
                         .as_u64()
                         .unwrap_or(8) as usize;
-                    q.retention(pages, true)?;
+                    let retained = q.retention(pages, true);
+                    // Restores continue even when an archive upload fails.
+                    if let Err(e) = q.continue_restores() {
+                        q.report(&*e);
+                    }
+                    retained?;
                 }
                 Ok(())
             })?;
         }
+        if let Some(w) = &q.0.persist {
+            q.spawn(w.settings.interval, true, |q| q.persist_pass(false))?;
+        }
         Ok(q)
     }
-    fn spawn(&self, ms: u64, work: fn(&Self) -> Result<()>) -> Result<()> {
+    // Paced work runs at once, then every `ms` counted from the start of each run.
+    fn spawn(&self, ms: u64, paced: bool, work: fn(&Self) -> Result<()>) -> Result<()> {
         let weak = Arc::downgrade(&self.0);
+        let period = Duration::from_millis(ms);
         let handle = thread::Builder::new()
             .name("tammar".into())
-            .spawn(move || loop {
-                thread::park_timeout(Duration::from_millis(ms));
-                let Some(core) = weak.upgrade() else { break };
-                if core.closed.load(Ordering::Acquire) {
-                    break;
-                }
-                let queue = DistributedQueue(core);
-                if let Err(error) = work(&queue) {
-                    if let Some(report) = &queue.0.on_idle_error {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            report(&*error)
-                        }))
-                        .is_ok()
-                        {
-                            continue;
-                        }
+            .spawn(move || {
+                let mut wait = if paced { Duration::ZERO } else { period };
+                loop {
+                    thread::park_timeout(wait);
+                    let Some(core) = weak.upgrade() else { break };
+                    if core.closed.load(Ordering::Acquire) {
+                        break;
                     }
-                    eprintln!("Tammar background operation failed");
+                    let started = Instant::now();
+                    let queue = DistributedQueue(core);
+                    if let Err(error) = work(&queue) {
+                        queue.report(&*error);
+                    }
+                    wait = if paced {
+                        period.saturating_sub(started.elapsed())
+                    } else {
+                        period
+                    };
                 }
             })?;
         self.0.tasks.lock().unwrap().push(handle);
         Ok(())
+    }
+    fn report(&self, error: &(dyn std::error::Error + Send + Sync)) {
+        if let Some(report) = &self.0.on_idle_error {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(error))).is_ok() {
+                return;
+            }
+        }
+        eprintln!("Tammar background operation failed");
     }
     fn check(&self) -> Result<()> {
         if self.0.closed.load(Ordering::Acquire) {
@@ -237,6 +278,14 @@ impl DistributedQueue {
     }
     pub fn close(self) -> Result<()> {
         self.0.auto.flush(true);
+        // One last pass with an empty assignment releases every persistence lease.
+        if let Some(w) = &self.0.persist {
+            if !w.stopped.swap(true, Ordering::AcqRel) && !self.0.closed.load(Ordering::Acquire) {
+                if let Err(e) = self.persist_pass(false) {
+                    self.report(&*e);
+                }
+            }
+        }
         if self.0.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -604,6 +653,8 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_millis() as i64
 }
+#[cfg(test)]
+mod persist_tests;
 mod s3;
 mod single;
 #[cfg(test)]

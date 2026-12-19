@@ -340,7 +340,12 @@ impl DistributedQueue {
                         let v = t.edit("e:create", p)?;
                         return Ok(RuntimeReply::new(json!({"$i":v.trim_matches('"')})));
                     }
-                    "deleteConsumerGroup" => "g:deleteConsumer",
+                    "deleteConsumerGroup" => {
+                        t.edit("g:deleteConsumer", p)?;
+                        // A deleted subscription cannot restore its archived pages.
+                        self.forget_pages(lane(&a[0])?, group)?;
+                        return Ok(RuntimeReply::new(Value::Null));
+                    }
                     "setConsumerFilters" => {
                         p["filters"] = control::filters(&serde_json::from_value::<Vec<String>>(
                             a[2].clone(),
@@ -358,6 +363,11 @@ impl DistributedQueue {
                     }
                     _ => {
                         p["paused"] = json!(op == "pauseConsumerGroup");
+                        if op == "resumeConsumerGroup" {
+                            t.edit("e:pause", p)?;
+                            self.resumed(lane(&a[0])?, group, a[2]["restore"] == true)?;
+                            return Ok(RuntimeReply::new(Value::Null));
+                        }
                         "e:pause"
                     }
                 };
@@ -417,6 +427,14 @@ impl DistributedQueue {
                     }
                 }
                 data
+            }
+            "maintainPersistence" => {
+                self.maintain_persistence(a[0]["sweep"] == true)?;
+                Value::Null
+            }
+            "restoreConsumerGroup" => {
+                let r = self.restore_consumer_group(lane(&a[0])?, text(&a[1])?)?;
+                json!({"restored":r.restored,"pending":r.pending})
             }
             "maintainConsumerEvents" | "maintainLegacy" => {
                 let mut count = 0;

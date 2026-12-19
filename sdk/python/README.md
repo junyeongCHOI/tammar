@@ -74,3 +74,23 @@ await q.set_retention(
 ```
 
 Automatic maintenance runs every 500 ms. Uploads run in background threads. Keep the bucket and prefix stable while checkpoints are pending. Pages are gzip-compressed to temporary files and verified using SHA-256 before retirement. Use `maintain_retention()` for a manual sweep and `read_archive_page(data)` to decode a downloaded page.
+
+## Saving waiting jobs to S3
+
+Persistence is off by default. Set `persistence` to save ready jobs that have waited at least `age_ms`. When a shard loses its data, the next worker restores the saved jobs under their original IDs and recreates their subscriptions. Objects use the same format as the other SDKs, so any of them can restore a shard.
+
+```python
+from tammar import DistributedQueue, S3PersistenceStore
+
+store = S3PersistenceStore("queue-state", "production/persist/", region="us-east-1")
+q = DistributedQueue(shards, namespace="jobs4", persistence={"store": store, "age_ms": 60000})
+```
+
+- `age_ms` defaults to 1 minute, `interval_ms` to 5 seconds and `sweep_ms` to 30 seconds. A scan writes at most one object per shard below 8 MiB, and only while a backlog keeps aging. The sweep deletes objects whose jobs all finished. Use S3 Standard.
+- Enable it with the same settings on every worker. One worker per shard holds a lease. Closing the queue releases it. `maintain_persistence(sweep=True)` runs a full pass now. Failures go to `on_idle_error`.
+- A store is any object with `put(key, body)`, `get(key)` returning `None` when absent, `list(prefix)` returning sorted keys and `delete(key)`. Methods may be sync or async. Sync methods run in a worker thread. Each call has a 60 s deadline, or 30 s for `delete`. `MemoryPersistenceStore` is for tests. `S3PersistenceStore` also accepts `client`, `endpoint` and `force_path_style`.
+- Restored jobs start at attempt zero and can repeat if they finished after their last save. Keep handlers idempotent. Use one prefix per namespace, keep the shard count, and delete the prefix before clearing a namespace on purpose.
+
+### Restoring on resume
+
+An archive policy on a paused subscription keeps its pages listed. `resume_consumer_group(lane, group, restore=True)` puts those jobs back ahead of the jobs still waiting. Without `restore`, they stay only in the archive. `restore_consumer_group(lane, group)` returns `{"restored": n, "pending": n}`. Pending jobs wait for another subscription to finish the same event, and maintenance restores them later. This needs the `s3` sink or a custom sink with `read_page(receipt)` that returns the page bytes, or `None` when the page is gone. `read_page` also has a 60 s deadline.

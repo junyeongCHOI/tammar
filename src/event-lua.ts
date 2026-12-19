@@ -1,3 +1,4 @@
+import { persistLua, progressLua, restoreLua } from './persist-lua.js';
 import { retireEvents } from './retention-lua.js';
 import { MAX_MS } from './types.js';
 import { primeSingle } from './single-lua.js';
@@ -162,6 +163,7 @@ if op=='e:create' or op=='e:pause' or op=='e:filters' or op=='e:rate' or op=='e:
             a[#a+1]=gid
             p.config.slice=p.slice
             p.config.name=p.name
+            p.config.lane=p.lane
             -- Replace the filter snapshot in the same command as the membership change.
             if #a==2 then call('HDEL',C,'only:'..p.lane) end
             local filters=p.config.filters
@@ -949,7 +951,7 @@ packets=function(writing)
     ${packetLua}
     ${jointLua}
     ${dispatchLua}
-    packetOps={retirePacket=retirePacket,archiveExpired=archiveExpired,atHead=atHead,grant=grant,sharedLease=sharedLease,jointRoot=jointRoot,
+    packetOps={retirePacket=retirePacket,persistPacket=persistPacket,archiveExpired=archiveExpired,atHead=atHead,grant=grant,sharedLease=sharedLease,jointRoot=jointRoot,
         settleMany=settleMany,
         replay=replay,dispatch=dispatch,readPages=readPages,settlePages=settlePages,joint=readJoint,jointAck=jointAck,
         availableInPacket=availableInPacket,fitPacket=fitPacket,
@@ -1258,7 +1260,8 @@ end
 local publicationSeq,readyCount,timerCount
 if op=='e:pack' or (op=='e:publish' and #p.items>1) then
     local ok=redis.acl_check_cmd
-    if not (canSettle(ok,true) and ok('HSET',B,'x','x') and ok('PERSIST',S) and ok('PERSIST',H)) then
+    if not (canSettle(ok,true) and ok('HSET',B,'x','x') and ok('PERSIST',S) and ok('PERSIST',H)
+        and not (p.restore and p.restore.pages and not ok('HSET',idx(1),'x','x'))) then
         return redis.error_reply('NOPERM packed publication permissions required')
     end
     local invalid=eventKeysError(true,true)
@@ -1273,6 +1276,7 @@ elseif op=='e:publish' and p.validateOnly then
     if invalid then return invalid end
     if not counterValue(call('HGET',S,'seq')) then return err('invalid publication counter') end
 end
+${progressLua}
 if op=='e:pack' then
     local function targets(lane,kind,stored)
         local route,remember=routing(lane,stored)
@@ -1316,6 +1320,41 @@ if op=='e:pack' then
             if r.remember then remember=true end
             if #r.dest==0 or #r.dest>${MAX_FANOUT} then return 0 end
         end
+    elseif p.restore then
+        -- Saved frames go back to their own subscriptions. Anything unusual restores item by item.
+        local r=p.restore
+        if not canPublish(p.lane) or #r.names<1 or #r.names>${MAX_FANOUT} or not p.frames then return 0 end
+        dest={}
+        local seen={}
+        for i,name in ipairs(r.names) do
+            dest[i]=call('HGET',C,'n:'..p.lane..':'..name)
+            if not dest[i] or seen[dest[i]] then return 0 end
+            seen[dest[i]]=true
+        end
+        if r.pages then
+            -- Each saved copy is marked, the first in the calling object. A finished object takes no marks.
+            local marked,total=0,0
+            for i,m in ipairs(r.pages) do
+                local done=call('HGET',idx(1),m[1])
+                if done=='+' or not done then
+                    if i==1 then return 0 end
+                else
+                    m.done=done
+                    marked=marked+progress(done,m[3])
+                    for j=2,#m[3],2 do total=total+m[3][j] end
+                end
+            end
+            -- 3 means an earlier pass restored all of it. Part of it goes item by item.
+            if marked>0 then return marked==total and 3 or 0 end
+        end
+        local due=p.at or now
+        for i,frame in ipairs(p.frames) do
+            local ex=r.expires[i]
+            if ex then
+                if ex<=due then return 0 end
+                frame[3]=ex-due
+            end
+        end
     else
         if not canPublish(p.lane) then return err('lane closed to publishing') end
         dest,remember=targets(p.lane,p.kind)
@@ -1333,7 +1372,7 @@ if op=='e:pack' then
             local seen={}
             for i=1,p.vector do
                 local key=keys[i]
-                if seen[key] then return p.routes and 0 or err('duplicate ID in batch') end
+                if seen[key] then return (p.routes or p.restore) and 0 or err('duplicate ID in batch') end
                 seen[key]=true
             end
         end
@@ -1344,7 +1383,7 @@ if op=='e:pack' then
         for i=1,p.vector do
             local id=textId(string.sub(ARGV[3],16*i-15,16*i))
             p.ids[i]=id
-            if seen[id] then return p.routes and 0 or err('duplicate ID in batch') end
+            if seen[id] then return (p.routes or p.restore) and 0 or err('duplicate ID in batch') end
             seen[id]=true
             keys[i]=skey(id)
         end
@@ -1392,6 +1431,16 @@ if op=='e:pack' then
         if dueWork then sweep(math.min(128,count)) end
         return 1
     end
+    -- A restore marks its slots after its writes.
+    local function settle(result)
+        local r=p.restore
+        if r and r.pages then
+            for _,m in ipairs(r.pages) do
+                if m.done then progress(m.done,m[3],m[1],m[2]) end
+            end
+        end
+        return result
+    end
     if layout and not remember and not p.validateOnly and not p.separate
         -- Wider routes update ready entries directly and need the read-first path.
         and (not dest or #dest<=${MAX_FANOUT}) and #p.frames<=96 and publicationBodies>0
@@ -1404,10 +1453,10 @@ if op=='e:pack' then
                     call('HSET',S,'seq',tonumber(seq)+1,'ready',tonumber(readyCount or 0)+extra,
                         'timers',tonumber(timerCount or 0)+timers)
                     if dueWork then sweep(math.min(128,count)) end
-                    return 1
+                    return settle(1)
                 end
                 call('HINCRBY',S,'seq',1)
-                return countPackets(extra,timers)
+                return settle(countPackets(extra,timers))
             end
             if p.routes then return 0 end
         end
@@ -1415,6 +1464,7 @@ if op=='e:pack' then
     local old=call('HMGET',S,unpack(keys))
     for index=1,count do
         if old[index] then
+            if p.restore then return 0 end
             if index==1 and old[count] and rawIds and p.validateOnly and not p.frames
                 and (not p.routes or p.sizes) then return packets().replay(old,keys) end
             if p.routes or p.separate or not p.frames then return 0 end
@@ -1476,8 +1526,10 @@ if op=='e:pack' then
     elseif not p.routes and remember then rememberRoute(p.lane,remember) end
     wake(B,S,H,nil,publicationBodies)
     local serial=ts(call('HINCRBY',S,'seq',1))
-    return countPackets(addPackets(dest,serial,keys))
+    return settle(countPackets(addPackets(dest,serial,keys)))
 end
+${persistLua}
+${restoreLua}
 if op=='e:publish' then
     if not canPublish(p.lane) then return err('lane closed to publishing') end
     if not publishedRoute then publishedRoute,remembered=routing(p.lane) end

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import inspect
 import io
 import re
 import tempfile
@@ -25,6 +26,14 @@ _PATH = re.compile(r"(group|dlq|bundle)/[a-f0-9]{64}/[a-f0-9]{64}\.tma\.gz")
 _SHA = re.compile(r"[A-Za-z0-9+/]{43}=")
 _METADATA = "tammar-data-sha256"
 _SIZE, _ROW = Struct(">I"), Struct(">II")
+
+
+async def _bounded(fn, *args, timeout=60):
+    """Call a user store or sink hook with a deadline, so close cannot hang. Sync hooks run in a thread."""
+    if inspect.iscoroutinefunction(fn):
+        return await asyncio.wait_for(fn(*args), timeout)
+    result = await asyncio.wait_for(asyncio.to_thread(fn, *args), timeout)
+    return await asyncio.wait_for(result, timeout) if inspect.isawaitable(result) else result
 
 
 def _target(t):
@@ -234,6 +243,21 @@ class _S3:
             time.sleep(.03 * 2**attempt)
         raise RuntimeError("Could not confirm S3 write")
 
+    def read_page(self, receipt):
+        target = self._target(receipt)
+        if "VersionId" not in target and receipt.get("etag"):
+            target["IfMatch"] = receipt["etag"]
+        try:
+            body = self._connect().get_object(**target, ChecksumMode="ENABLED")["Body"]
+        except Exception as error:
+            if _status(error) in (404, 412):
+                return None
+            raise
+        try:
+            return body.read()
+        finally:
+            body.close()
+
     def delete(self, receipt):
         if "uncommitted" in receipt:
             receipt = self.recover(receipt["uncommitted"])
@@ -345,6 +369,14 @@ class Archive:
     async def read_archive_page(self, data, max_page_bytes=None):
         return await asyncio.to_thread(_decode, data, _LIMIT if max_page_bytes is None else max_page_bytes)
 
+    def _readable(self):
+        return bool(self._s3) or callable(getattr(self._sink, "read_page", None))
+
+    async def _read_page(self, receipt):
+        if self._s3:
+            return await asyncio.wait_for(asyncio.to_thread(self._s3.read_page, receipt), 60)
+        return await _bounded(self._sink.read_page, receipt)
+
     async def _maintenance_tick(self):
         if not self._retaining.locked():
             await self._sweep_pages(self._active(), self._pages, True)
@@ -415,7 +447,12 @@ class Archive:
             p = dict(lease, stamp=stamp, count=count)
             if duration:
                 p.update(expires=number(receipt["expiresAt"], 1, 2**53 - 1), receipt=orjson.dumps(receipt).decode())
-            result = await self._local(i, op, p)
+            indexes = ()
+            # A paused subscription's pages stay listed so that resuming can restore them.
+            if job["id"].startswith("p:") and self._readable():
+                p["archived"] = orjson.dumps(receipt).decode()
+                indexes = ("legacy:ready", "legacy:dead", "retention:expiry", "archived:" + job["id"])
+            result = await self._local(i, op, p, indexes=indexes)
             return result or await cancel()
 
         if previous:

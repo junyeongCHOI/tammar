@@ -297,7 +297,7 @@ export abstract class ShardData {
         const id = op === 'e:pack' ? p.ids[0] : p.items[0][0];
         const shard = owner(id, this.shardCount);
         if (this.writes) {
-          if (op === 'e:pack') return this.writes.run(shard, p, bodies);
+          if (op === 'e:pack' && !p.restore) return this.writes.run(shard, p, bodies);
           this.writes.beforeDirect(shard, !!p.validateOnly);
         }
         const result = await this.local(shard, op, p, bodies, indexes);

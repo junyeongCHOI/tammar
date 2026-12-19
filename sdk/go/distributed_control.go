@@ -157,9 +157,6 @@ func (q *DistributedClient) SetConsumerRate(ctx context.Context, lane int64, gro
 func (q *DistributedClient) PauseConsumerGroup(ctx context.Context, lane int64, group string) error {
 	return q.discard(ctx, "pauseConsumerGroup", decimal(lane), group)
 }
-func (q *DistributedClient) ResumeConsumerGroup(ctx context.Context, lane int64, group string) error {
-	return q.discard(ctx, "resumeConsumerGroup", decimal(lane), group)
-}
 func (q *DistributedClient) DeleteConsumerGroup(ctx context.Context, lane int64, group string) error {
 	return q.discard(ctx, "deleteConsumerGroup", decimal(lane), group)
 }

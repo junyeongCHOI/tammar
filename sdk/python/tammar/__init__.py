@@ -453,5 +453,7 @@ class Queue(Engine):
 
 from ._router import RuntimeFailure, UnknownOutcomeError
 from .distributed import DeliveryUncertainError, DistributedQueue
+from ._persistence import MemoryPersistenceStore, S3PersistenceStore
 
-__all__ += ["DistributedQueue", "DeliveryUncertainError", "RuntimeFailure", "UnknownOutcomeError"]
+__all__ += ["DistributedQueue", "DeliveryUncertainError", "RuntimeFailure", "UnknownOutcomeError",
+            "MemoryPersistenceStore", "S3PersistenceStore"]

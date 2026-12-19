@@ -60,6 +60,20 @@ Use a dedicated prefix for archive writes. Enable bucket versioning to guarantee
 
 S3 Lifecycle can run independently to clean up objects left outside the committed queue archive, for example after an upload followed by permanent loss of the source. Its day-based expiration schedule is separate from the worker's hour-based expiry. Size any bucket lifecycle rule to preserve your intended recovery window. See [S3 Lifecycle expiration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html).
 
+## Restoring on resume
+
+A sink with `readPage`, such as `S3ArchiveSink`, also lets a paused subscription take back its archived jobs. This applies to `{ kind: 'consumer', lane, group }` policies. Resume with `restore: true`:
+
+```ts
+await queue.resumeConsumerGroup(42, 'metadata', { restore: true })
+```
+
+- Restored jobs keep their IDs and payloads. They go ahead of the jobs that waited through the pause, in archive order. Pages archived after the restore started wait for the next resume, which also restores them when the earlier restore has not finished.
+- Each page applies once, even when a restore is retried with `restoreConsumerGroup(lane, group)`. A page whose object has expired is skipped. A damaged page is reported to `onIdleError` and skipped. Jobs of a lane closed to publishing are skipped.
+- An event that another subscription still holds in a shared form waits until that subscription finishes it. `restoreConsumerGroup` counts these jobs as `pending`, and retention maintenance retries them every 30 seconds.
+- A restore requires the subscription to be resumed first. A resume without `restore`, or deleting the subscription, drops the list of pages, and the pages stay in the archive.
+- Restored jobs start at attempt zero. Grant `s3:GetObject` on the archive prefix.
+
 ## Reading an archive page
 
 Each object is a gzip page with media type `application/vnd.tammar.archive`. Verify the compressed SHA-256 against the receipt before reading. The SDK bounds the decompressed page and yields records lazily. Iterate to the end to validate all references. Avoid collecting expanded payloads in memory.

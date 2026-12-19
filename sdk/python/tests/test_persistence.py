@@ -1,0 +1,846 @@
+"""Container tests for persistence and restore on resume. Mirrors test/persistence.mjs.
+
+TAMMAR_TEST_CONTAINER=1 python -m unittest discover -s sdk/python/tests
+Set TAMMAR_TEST_S3=http://host:port to run the S3 cases against a path-style mock.
+"""
+import asyncio
+import io
+import os
+import time
+import unittest
+from uuid import uuid4
+
+import orjson
+from redis.asyncio import Redis
+
+from tammar import DistributedQueue, Event, MemoryPersistenceStore, S3PersistenceStore
+from tammar._archive import _Page
+
+URL = os.environ.get("VALKEY_URL", "redis://127.0.0.1:6379")
+S3 = os.environ.get("TAMMAR_TEST_S3")
+
+
+def namespace():
+    return "pypersist" + os.urandom(8).hex()
+
+
+def job(at=None):
+    return Event(str(uuid4()), "job", os.urandom(48), at)
+
+
+def ids(rows):
+    return sorted(row.event_id for row in rows)
+
+
+def now():
+    return time.time_ns() // 1000000
+
+
+class MemorySink:
+    prefix, max_bytes = "mem/", 1 << 26
+
+    def __init__(self):
+        self.pages = {}
+
+    async def write_page(self, page):
+        file = io.BytesIO()
+        out = _Page(file, self, page["id"], page["source"], False)
+        index = 0
+        async for record in page["records"]:
+            payload = record.pop("payload")
+            out.append(index, record, payload)
+            index += 1
+        out.finish("mem")
+        key = f"page{len(self.pages)}"
+        self.pages[key] = file.getvalue()
+        return dict(key=key, checksumSHA256="x" * 43 + "=")
+
+    async def read_page(self, receipt):
+        return self.pages.get(receipt["key"])
+
+
+class FlakyStore(MemoryPersistenceStore):
+    failures = 0
+
+    async def delete(self, key):
+        if self.failures:
+            self.failures -= 1
+            raise ConnectionError("S3 is unavailable")
+        await super().delete(key)
+
+
+def s3_client():
+    import boto3
+    from botocore.config import Config
+    # Fake credentials for the local mock only.
+    return boto3.session.Session(aws_access_key_id="test", aws_secret_access_key="test").client(
+        "s3", region_name="us-east-1", endpoint_url=S3, config=Config(s3={"addressing_style": "path"}))
+
+
+@unittest.skipUnless(os.environ.get("TAMMAR_TEST_CONTAINER") == "1", "needs a Valkey container")
+class PersistenceTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.redis = Redis.from_url(URL)
+        self.queues = []
+
+    async def asyncTearDown(self):
+        for q in self.queues:
+            await q.aclose()
+        await self.redis.aclose()
+
+    def open(self, name, store=None, **options):
+        if store:
+            options["persistence"] = dict(store=store, age_ms=20, interval_ms=3_600_000, sweep_ms=3_600_000)
+        q = DistributedQueue([URL] * options.pop("width", 1), namespace=name, maintenance_interval_ms=0, **options)
+        self.queues.append(q)
+        return q
+
+    async def wipe(self, name):
+        """Lose every key of the namespace, as a failed cache node would."""
+        keys = [k async for k in self.redis.scan_iter(match=f"*{name}*", count=1000)]
+        if keys:
+            await self.redis.delete(*keys)
+
+    async def usage(self, name):
+        return await self.redis.eval("""local n=0
+            for _,k in ipairs(redis.call('KEYS',ARGV[1])) do n=n+redis.call('MEMORY','USAGE',k,'SAMPLES',0) end
+            return n""", 0, f"*{name}*")
+
+    async def drain(self, q, lane, group):
+        seen = []
+        for scheduled in (False, True):
+            while row := await q.consume_event(lane, group, scheduled=scheduled):
+                seen.append(row)
+                self.assertTrue(await q.ack_event(lane, group, row.receipt))
+        return seen
+
+    async def test_off_by_default(self):
+        name = namespace()
+        q = self.open(name)
+        await q.create_consumer_group(1, "a")
+        await q.publish_event(1, job())
+        self.assertIsNone(await self.redis.hget(q._nodes[0].control[4], "#persist"))
+        with self.assertRaisesRegex(RuntimeError, "not configured"):
+            await q.maintain_persistence()
+
+    async def survive(self, store, width=1):
+        name = namespace()
+        q = self.open(name, store, width=width)
+        await q.create_consumer_group(1, "a", max_retries=3, ack_timeout_ms=60_000)
+        await q.create_consumer_group(1, "b")
+        await q.create_consumer_group(2, "solo")
+        shared = [job() for _ in range(3)]
+        solo = [job(), job(now() - 60_000)]
+        for e in shared:
+            await q.publish_event(1, e)
+        await q.publish_event(2, solo[0])
+        await q.maintain_persistence()
+        self.assertEqual(await store.list(""), [], "young jobs are not saved")
+        await q.publish_event(2, solo[1])
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        saved = len(await store.list(""))
+        self.assertGreaterEqual(saved, 1)
+        # A job finished before the loss can return, but none of the waiting ones may be lost.
+        self.assertTrue((await self.drain(q, 1, "b"))[:1])
+        await q.maintain_persistence()
+        self.assertEqual(len(await store.list("")), saved, "a scan saves only new members")
+
+        await self.wipe(name)
+        peer = self.open(name, store, width=width)
+        await peer.maintain_persistence()
+        a = await self.drain(peer, 1, "a")
+        self.assertEqual(ids(a), ids(shared))
+        payloads = {e.event_id: e.payload for e in shared}
+        for row in a:
+            self.assertEqual(row.payload, payloads[row.event_id])
+        self.assertEqual(ids(await self.drain(peer, 1, "b")), ids(shared))
+        self.assertEqual(ids(await self.drain(peer, 2, "solo")), ids(solo))
+        return peer
+
+    async def test_old_jobs_survive(self):
+        peer = await self.survive(MemoryPersistenceStore())
+        self.assertIsNotNone(await self.redis.hget(peer._nodes[0].control[4], "#persist"))
+
+    async def test_old_jobs_survive_on_logical_shards(self):
+        await self.survive(MemoryPersistenceStore(), width=4)
+
+    async def test_sweep_saves_stragglers_and_deletes_finished_objects(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(1, "a", ack_timeout_ms=10, max_retries=5, retry_delay_ms=0)
+        early = job()
+        await q.publish_event(1, early)
+        self.assertEqual((await q.consume_event(1, "a")).event_id, early.event_id)
+        await asyncio.sleep(.03)
+        late = job()
+        await q.publish_event(1, late)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        self.assertEqual(len(store.objects), 1)
+        # The expired lease requeues the early job at its old deadline, behind the scan cursor.
+        await q.maintain_consumer_events()
+        await q.maintain_persistence()
+        self.assertEqual(len(store.objects), 1, "a scan never looks behind its cursor")
+        await q.invoke("maintainPersistence", {"sweep": True})
+        self.assertEqual(len(store.objects), 2)
+
+        await self.wipe(name)
+        peer = self.open(name, store)
+        await peer.maintain_persistence()
+        self.assertEqual(ids(await self.drain(peer, 1, "a")), sorted([early.event_id, late.event_id]))
+        await asyncio.sleep(.04)
+        await peer.maintain_persistence(sweep=True)
+        self.assertEqual(len(store.objects), 0, "finished objects and the old epoch are deleted")
+
+    async def test_packed_batches_and_future_schedules(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(3, "a")
+        await q.create_consumer_group(3, "b")
+        batch = [job() for _ in range(50)]
+        await q.publish_events(3, batch)
+        # Items scheduled apart are saved one by one.
+        spread = [job(now() - 1000 * (i + 1)) for i in range(5)]
+        await q.publish_events(3, spread)
+        await q.publish_event(3, job(now() + 3_600_000))
+        await q.flush()
+        # Part of a frame is already claimed. Only the rest is saved.
+        claimed, = await q.consume_events(3, "b", 1)
+        self.assertTrue(await q.ack_event(3, "b", claimed.receipt))
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        await self.wipe(name)
+        peer = self.open(name, store)
+        await peer.maintain_persistence()
+        both = batch + spread
+        self.assertEqual(ids(await self.drain(peer, 3, "a")), ids(both))
+        self.assertEqual(ids(await self.drain(peer, 3, "b")),
+                         ids([e for e in both if e.event_id != claimed.event_id]))
+
+    async def test_one_holder_per_shard(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        a = self.open(name, store)
+        await a.maintain_persistence()
+        b = self.open(name, store)
+        await a.create_consumer_group(1, "a")
+        for _ in range(3):
+            await a.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await a.maintain_persistence()
+        await b.maintain_persistence()
+        self.assertEqual(len(store.objects), 1)
+        old, = store.objects
+        await a.aclose()
+        await b.maintain_persistence()
+        self.assertEqual(len(store.objects), 2)
+        await asyncio.sleep(.04)
+        await b.maintain_persistence(sweep=True)
+        self.assertEqual(len(store.objects), 1)
+        self.assertNotIn(old, store.objects)
+
+    async def test_lapsed_lease_keeps_its_epoch(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(1, "a")
+        await q.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        groups = q._nodes[0].control[4]
+        marker, lease = await self.redis.hmget(groups, "#persist", "#persist:lease")
+        # Expire the lease as a long pause between ticks would.
+        await self.redis.hset(groups, "#persist:lease", lease.rsplit(b"|", 1)[0] + b"|1")
+        await q.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        self.assertEqual(await self.redis.hget(groups, "#persist"), marker)
+        self.assertEqual(len(store.objects), 2, "only the new job is written")
+        self.assertTrue(all(f"/{marker.decode()}/" in key for key in store.objects))
+
+    async def test_interrupted_recovery_restores_each_job_once(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(1, "a")
+        jobs = [job() for _ in range(600)]
+        for e in jobs:
+            await q.publish_event(1, e)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        await self.wipe(name)
+        errors = []
+        peer = self.open(name, store, on_idle_error=errors.append)
+        # Fail every batch after the first 256 items until the connection returns.
+        local, calls, failing = peer._local, 0, True
+
+        async def flaky(index, op, *args, **kwargs):
+            nonlocal calls
+            if op == "e:restore" and failing:
+                calls += 1
+                if calls > 1:
+                    raise ConnectionError("lost connection")
+            return await local(index, op, *args, **kwargs)
+        peer._local = flaky
+        # The background pass or this call meets the failure. Either way the next pass continues.
+        try:
+            await peer.maintain_persistence()
+        except ConnectionError as error:
+            errors.append(error)
+        self.assertRegex(" ".join(map(str, errors)), "lost connection")
+        # Jobs finished in between must not return when the recovery continues.
+        first = await self.drain(peer, 1, "a")
+        self.assertEqual(len(first), 256)
+        failing = False
+        await peer.maintain_persistence()
+        self.assertEqual(sorted(ids(first) + ids(await self.drain(peer, 1, "a"))), ids(jobs))
+
+    async def test_large_payloads_end_a_page_before_the_object_limit(self):
+        store = MemoryPersistenceStore()
+        q = self.open(namespace(), store)
+        await q.create_consumer_group(1, "a")
+        for _ in range(20):
+            await q.publish_event(1, Event(str(uuid4()), "job", os.urandom(1 << 20)))
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        sizes = [len(body) for body in store.objects.values()]
+        self.assertEqual(len(sizes), 3)
+        self.assertTrue(all(n <= 9 << 20 for n in sizes), sizes)
+
+    async def test_failed_delete_is_retried(self):
+        store = FlakyStore()
+        q = self.open(namespace(), store)
+        await q.create_consumer_group(1, "a")
+        await q.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        await self.drain(q, 1, "a")
+        store.failures = 1
+        with self.assertRaises(ConnectionError):
+            await q.maintain_persistence(sweep=True)
+        self.assertEqual(len(store.objects), 1)
+        await q.maintain_persistence(sweep=True)
+        self.assertEqual(store.objects, {}, "the next sweep deletes it")
+
+    async def test_job_saved_by_two_epochs_runs_once(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        a = self.open(name, store)
+        await a.create_consumer_group(1, "a")
+        x = job()
+        await a.publish_event(1, x)
+        await asyncio.sleep(.04)
+        await a.maintain_persistence()
+        await a.aclose()
+        b = self.open(name, store)
+        await b.maintain_persistence()
+        self.assertEqual(len(store.objects), 2)
+        await b.aclose()
+        await self.wipe(name)
+        peer = self.open(name, store)
+        local, seen, first = peer._local, [], True
+
+        # The job finishes between the two objects.
+        async def run(index, op, *args, **kwargs):
+            nonlocal first
+            reply = await local(index, op, *args, **kwargs)
+            if op == "e:restore" and first:
+                first = False
+                seen.extend(await self.drain(peer, 1, "a"))
+            return reply
+        peer._local = run
+        await peer.maintain_persistence()
+        seen.extend(await self.drain(peer, 1, "a"))
+        self.assertEqual(ids(seen), [x.event_id])
+
+    async def test_failed_write_after_recovery_keeps_recovered_objects(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(1, "a")
+        await q.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        saved = list(store.objects)
+        await q.aclose()
+        await self.wipe(name)
+        # Restored jobs stay young for a minute, so only the recovered object holds them.
+        peer = self.open(name, persistence=dict(store=store, age_ms=60_000, interval_ms=3_600_000,
+                                                sweep_ms=3_600_000))
+        await peer.maintain_persistence()
+        await peer.publish_event(1, job(now() - 120_000))
+        put = store.put
+
+        async def fail(key, body):
+            store.put = put
+            raise ConnectionError("put failed")
+        store.put = fail
+        with self.assertRaisesRegex(ConnectionError, "put failed"):
+            await peer.maintain_persistence(sweep=True)
+        await peer.maintain_persistence(sweep=True)
+        self.assertTrue(all(key in store.objects for key in saved))
+
+    async def test_sweep_strays_share_objects(self):
+        store = MemoryPersistenceStore()
+        q = self.open(namespace(), store)
+        await q.create_consumer_group(1, "a")
+        # One at a time, so each job is its own member.
+        for _ in range(3000):
+            await q.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await q.maintain_persistence(sweep=True)
+        self.assertEqual(len(store.objects), 1)
+
+    async def archived_restore(self, **options):
+        name = namespace()
+        q = self.open(name, **options)
+        await q.create_consumer_group(1, "a")
+        await q.create_consumer_group(1, "b")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        archived = [job() for _ in range(3)]
+        for e in archived:
+            await q.publish_event(1, e)
+        packed = [job() for _ in range(4)]
+        await q.publish_events(1, packed)
+        await q.flush()
+        await q.pause_consumer_group(1, "a")
+        self.assertEqual((await q.maintain_retention(8))["archived"], 7)
+        newer = job()
+        await q.publish_event(1, newer)
+        await q.resume_consumer_group(1, "a", restore=True)
+        # Packed events stay live for b, so they wait until b finishes them.
+        first = []
+        while row := await q.consume_event(1, "a"):
+            first.append(row.event_id)
+            await q.ack_event(1, "a", row.receipt)
+        self.assertEqual(first[:3], [e.event_id for e in archived])
+        self.assertEqual(first[-1], newer.event_id)
+        self.assertEqual(len(first), 4)
+        self.assertEqual(len(set(ids(await self.drain(q, 1, "b")))), 8)
+        self.assertEqual(await q.restore_consumer_group(1, "a"), dict(restored=4, pending=0))
+        self.assertEqual(ids(await self.drain(q, 1, "a")), ids(packed))
+        # Every page finished, so a later call restores nothing twice.
+        self.assertEqual(await q.restore_consumer_group(1, "a"), dict(restored=0, pending=0))
+
+    async def test_resume_restores_archived_jobs_first(self):
+        await self.archived_restore(retention={"sink": MemorySink()})
+
+    async def test_maintenance_finishes_pending_restores(self):
+        name = namespace()
+        q = self.open(name, retention={"sink": MemorySink()})
+        await q.create_consumer_group(1, "a")
+        await q.create_consumer_group(1, "b")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        packed = [job() for _ in range(4)]
+        await q.publish_events(1, packed)
+        await q.pause_consumer_group(1, "a")
+        self.assertEqual((await q.maintain_retention(8))["archived"], 4)
+        await q.invoke("resumeConsumerGroup", 1, "a", {"restore": True})
+        self.assertIsNone(await q.consume_event(1, "a"))
+        self.assertEqual(len(await self.drain(q, 1, "b")), 4)
+        # A pending restore waits 30 s before the next try.
+        await q._maintenance_tick()
+        self.assertIsNone(await q.consume_event(1, "a"))
+        await self.redis.zadd(q._nodes[0].prefix + "restores", {"p:1:a": 0}, xx=True)
+        await q._maintenance_tick()
+        self.assertEqual(ids(await self.drain(q, 1, "a")), ids(packed))
+
+    async def test_damaged_archive_page_is_skipped(self):
+        errors = []
+        sink = MemorySink()
+        q = self.open(namespace(), retention={"sink": sink}, on_idle_error=errors.append)
+        await q.create_consumer_group(1, "a")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        await q.publish_event(1, job())
+        await q.pause_consumer_group(1, "a")
+        self.assertEqual((await q.maintain_retention(8))["archived"], 1)
+        sink.pages["page0"] = b"not a page"
+        await q.resume_consumer_group(1, "a", restore=True)
+        self.assertRegex(str(errors[0]), "damaged archive page")
+        self.assertIsNone(await q.consume_event(1, "a"))
+        self.assertEqual(await q.restore_consumer_group(1, "a"), dict(restored=0, pending=0))
+        self.assertEqual(len(errors), 1, "a skipped page is not read again")
+
+    async def test_second_pause_before_restore_finishes(self):
+        name = namespace()
+        q = self.open(name, retention={"sink": MemorySink()})
+        await q.create_consumer_group(1, "a")
+        await q.create_consumer_group(1, "b")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        packed = [job() for _ in range(4)]
+        await q.publish_events(1, packed)
+        await q.pause_consumer_group(1, "a")
+        await q.maintain_retention(8)
+        # b still holds the packed events, so the restore waits.
+        await q.resume_consumer_group(1, "a", restore=True)
+        await q.pause_consumer_group(1, "a")
+        second = [job() for _ in range(3)]
+        for e in second:
+            await q.publish_event(1, e)
+        await q.maintain_retention(8)
+        await q.resume_consumer_group(1, "a", restore=True)
+        seen = await self.drain(q, 1, "a")
+        self.assertEqual(ids(seen), ids(second))
+        await self.drain(q, 1, "b")
+        await q.restore_consumer_group(1, "a")
+        seen += await self.drain(q, 1, "a")
+        self.assertEqual(ids(seen), ids(packed + second))
+        prefix = q._nodes[0].prefix
+        self.assertEqual(await self.redis.exists(prefix + "archived:p:1:a", prefix + "restores"), 0)
+
+    async def test_restore_onto_live_event_keeps_finished_receipts(self):
+        name = namespace()
+        q = self.open(name, retention={"sink": MemorySink()}, completion_grace_ms=0)
+        for g in "abc":
+            await q.create_consumer_group(1, g)
+        # A waiting job on another lane keeps the state hash.
+        await q.create_consumer_group(2, "z")
+        await q.publish_event(2, job())
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        await q.publish_event(1, job())
+        await q.pause_consumer_group(1, "a")
+        await q.maintain_retention(8)
+        b = await q.consume_event(1, "b")
+        await q.ack_event(1, "b", b.receipt)
+        await q.resume_consumer_group(1, "a", restore=True)
+        await self.drain(q, 1, "a")
+        await self.drain(q, 1, "c")
+        fields = await self.redis.hkeys(q._nodes[0].control[0])
+        self.assertEqual([f for f in fields if f.startswith(b"t:")], [])
+
+    async def test_page_is_restored_once(self):
+        name = namespace()
+        q = self.open(name, retention={"sink": MemorySink()})
+        await q.create_consumer_group(1, "a")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        e = job()
+        await q.publish_event(1, e)
+        await q.pause_consumer_group(1, "a")
+        self.assertEqual((await q.maintain_retention(8))["archived"], 1)
+        await q.resume_consumer_group(1, "a", restore=True)
+        self.assertEqual(ids(await self.drain(q, 1, "a")), [e.event_id])
+        self.assertEqual(await q.restore_consumer_group(1, "a"), dict(restored=0, pending=0))
+        self.assertIsNone(await q.consume_event(1, "a"))
+        # A second pause archives into a new list that only the next resume restores.
+        await q.pause_consumer_group(1, "a")
+        nxt = job()
+        await q.publish_event(1, nxt)
+        self.assertEqual((await q.maintain_retention(8))["archived"], 1)
+        await q.resume_consumer_group(1, "a", restore=True)
+        self.assertEqual(ids(await self.drain(q, 1, "a")), [nxt.event_id])
+
+    async def test_damaged_object_is_skipped(self):
+        await self.damaged(lambda raw: b"not an object")
+
+    async def test_damaged_payload_is_skipped(self):
+        def damage(raw):
+            # Mark the first payload as a packed frame, so that only its decoding fails.
+            end = 21 + int.from_bytes(raw[17:21], "big")
+            header = orjson.loads(raw[21:end])
+            header["entries"][0][0][9] = 0
+            body = orjson.dumps(header)
+            return raw[:17] + len(body).to_bytes(4, "big") + body + raw[end:]
+        await self.damaged(damage)
+
+    async def test_invalid_job_id_is_skipped(self):
+        def damage(raw):
+            end = 21 + int.from_bytes(raw[17:21], "big")
+            header = orjson.loads(raw[21:end])
+            header["entries"][0][0][0] = "not-a-job-id"
+            body = orjson.dumps(header)
+            return raw[:17] + len(body).to_bytes(4, "big") + body + raw[end:]
+        await self.damaged(damage)
+
+    async def damaged(self, damage):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(1, "a")
+        first = job()
+        await q.publish_event(1, first)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        second = job()
+        await q.publish_event(1, second)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        self.assertEqual(len(store.objects), 2)
+        damaged = min(store.objects)
+        store.objects[damaged] = damage(store.objects[damaged])
+        await self.wipe(name)
+        errors = []
+        peer = self.open(name, store, on_idle_error=errors.append)
+        await peer.maintain_persistence()
+        self.assertEqual(ids(await self.drain(peer, 1, "a")), [second.event_id])
+        self.assertRegex(str(errors[0]), "damaged")
+
+    async def test_restore_waits_for_resume_and_plain_resume_drops_receipts(self):
+        name = namespace()
+        sink = MemorySink()
+        q = self.open(name, retention={"sink": sink})
+        await q.create_consumer_group(1, "a")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        await q.publish_event(1, job())
+        await q.pause_consumer_group(1, "a")
+        self.assertEqual((await q.maintain_retention(8))["archived"], 1)
+        with self.assertRaisesRegex(RuntimeError, "resume the subscription"):
+            await q.restore_consumer_group(1, "a")
+        await q.resume_consumer_group(1, "a")
+        self.assertEqual(await q.restore_consumer_group(1, "a"), dict(restored=0, pending=0))
+        self.assertIsNone(await q.consume_event(1, "a"))
+        self.assertEqual(len(sink.pages), 1, "the archive keeps the page")
+
+    async def test_delete_drops_page_receipts(self):
+        name = namespace()
+        q = self.open(name, retention={"sink": MemorySink()})
+        await q.create_consumer_group(1, "a")
+        await q.set_retention({"kind": "consumer", "lane": 1, "group": "a"}, {"action": "archive", "after_ms": 0})
+        await q.publish_event(1, job())
+        await q.pause_consumer_group(1, "a")
+        self.assertEqual((await q.maintain_retention(8))["archived"], 1)
+
+        async def receipts():
+            return [k async for k in self.redis.scan_iter(match=f"*{name}*archived:*", count=1000)]
+        self.assertEqual(len(await receipts()), 1)
+        await q.delete_consumer_group(1, "a")
+        self.assertEqual(await receipts(), [])
+
+    async def test_scan_moves_past_a_drained_window(self):
+        store = MemoryPersistenceStore()
+        q = self.open(namespace(), store)
+        bases = sorted([[f"{await q.create_consumer_group(1, f'g{i}')}|", f"g{i}"] for i in range(600)])
+        await q.publish_event(1, job())
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        # Only the subscription whose base sorts last keeps a waiting job.
+        await q.publish_event(1, job())
+        for _, g in bases[:-1]:
+            await self.drain(q, 1, g)
+        await asyncio.sleep(.04)
+        await asyncio.wait_for(q.maintain_persistence(), 30)
+        self.assertEqual(len(store.objects), 2)
+
+    async def test_close_releases_the_lease(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.maintain_persistence()
+        groups = q._nodes[0].control[4]
+        self.assertIsNotNone(await self.redis.hget(groups, "#persist:lease"))
+        await q.aclose()
+        self.assertIsNone(await self.redis.hget(groups, "#persist:lease"))
+        self.assertIsNotNone(await self.redis.hget(groups, "#persist"))
+
+    async def test_recovery_restores_frames_as_packets(self):
+        for grace in (0, 60_000):
+            with self.subTest(grace=grace):
+                name = namespace()
+                store = MemoryPersistenceStore()
+                q = self.open(name, store, completion_grace_ms=grace)
+                await q.create_consumer_group(1, "a")
+                await q.create_consumer_group(1, "b")
+                batch = [job() for _ in range(200)]
+                await q.publish_events(1, batch)
+                # b read part of the first frame, so the packets split at its offset.
+                for row in await q.consume_events(1, "b", 10):
+                    await q.ack_event(1, "b", row.receipt)
+                await asyncio.sleep(.04)
+                await q.maintain_persistence()
+                before = await self.usage(name)
+                await self.wipe(name)
+                peer = self.open(name, store, completion_grace_ms=grace)
+                await peer.maintain_persistence()
+                self.assertLess(await self.usage(name), before * 1.5, "frames stay packed")
+                payloads = {e.event_id: e.payload for e in batch}
+                a, b = await self.drain(peer, 1, "a"), await self.drain(peer, 1, "b")
+                self.assertEqual(len(a), 200)
+                self.assertEqual(len(b), 190)
+                for row in a + b:
+                    self.assertEqual(row.payload, payloads[row.event_id])
+
+    async def test_interrupted_packed_recovery_restores_each_job_once(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        # Without completion history, only the progress map stops a second restore.
+        q = self.open(name, store, completion_grace_ms=0)
+        await q.create_consumer_group(1, "a")
+        batch = [job() for _ in range(3000)]
+        for i in range(0, len(batch), 1000):
+            await q.publish_events(1, batch[i:i + 1000])
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        await self.wipe(name)
+        errors = []
+        peer = self.open(name, store, completion_grace_ms=0, on_idle_error=errors.append)
+        local, packs, failing = peer._local, 0, True
+
+        async def flaky(index, op, *args, **kwargs):
+            nonlocal packs
+            if op == "e:pack" and failing:
+                packs += 1
+                if packs > 1:
+                    raise ConnectionError("lost connection")
+            return await local(index, op, *args, **kwargs)
+        peer._local = flaky
+        try:
+            await peer.maintain_persistence()
+        except ConnectionError as error:
+            errors.append(error)
+        self.assertRegex(" ".join(map(str, errors)), "lost connection")
+        seen = await self.drain(peer, 1, "a")
+        self.assertEqual(len(seen), 1000)
+        failing = False
+        await peer.maintain_persistence()
+        seen += await self.drain(peer, 1, "a")
+        self.assertEqual(ids(seen), ids(batch))
+
+    async def test_frame_saved_by_two_epochs_runs_once(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        a = self.open(name, store)
+        await a.create_consumer_group(1, "a")
+        batch = [job() for _ in range(100)]
+        await a.publish_events(1, batch)
+        await asyncio.sleep(.04)
+        await a.maintain_persistence()
+        await a.aclose()
+        b = self.open(name, store)
+        await b.maintain_persistence()
+        await b.aclose()
+        await self.wipe(name)
+        peer = self.open(name, store)
+        local, seen, first = peer._local, [], True
+
+        async def run(index, op, *args, **kwargs):
+            nonlocal first
+            reply = await local(index, op, *args, **kwargs)
+            if op == "e:pack" and first:
+                first = False
+                seen.extend(await self.drain(peer, 1, "a"))
+            return reply
+        peer._local = run
+        await peer.maintain_persistence()
+        seen.extend(await self.drain(peer, 1, "a"))
+        self.assertEqual(ids(seen), ids(batch))
+
+    async def big_batch(self, q):
+        # 10 MiB of 64 KiB frames fill more than one object, so a's and b's frames land apart.
+        batch = [Event(str(uuid4()), "job", os.urandom(1000)) for _ in range(10000)]
+        for i in range(0, len(batch), 1000):
+            await q.publish_events(1, batch[i:i + 1000])
+        return batch
+
+    async def test_packet_saved_in_different_objects_reaches_every_subscription(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store)
+        await q.create_consumer_group(1, "a")
+        await q.create_consumer_group(1, "b")
+        batch = await self.big_batch(q)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        self.assertGreaterEqual(len(store.objects), 2)
+        await self.wipe(name)
+        peer = self.open(name, store)
+        await peer.maintain_persistence()
+        self.assertEqual(ids(await self.drain(peer, 1, "a")), ids(batch))
+        self.assertEqual(ids(await self.drain(peer, 1, "b")), ids(batch))
+
+    async def test_recovery_interrupted_between_objects_restores_split_packet_once(self):
+        # The first object restores b's copies held in later objects, or with a ahead, waits for the object
+        # that restores its first packet.
+        for ahead in (False, True):
+            with self.subTest(ahead=ahead):
+                await self.interrupted_between_objects(ahead)
+
+    async def interrupted_between_objects(self, ahead):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        # Without completion history, only the progress marks stop a second restore.
+        q = self.open(name, store, completion_grace_ms=0)
+        await q.create_consumer_group(1, "a")
+        await q.create_consumer_group(1, "b")
+        batch = await self.big_batch(q)
+        read = set()
+        for row in await q.consume_events(1, "a", 10) if ahead else ():
+            read.add(row.event_id)
+            await q.ack_event(1, "a", row.receipt)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        keys = await store.list("")
+        self.assertGreaterEqual(len(keys), 2)
+        await self.wipe(name)
+        errors = []
+        peer = self.open(name, store, completion_grace_ms=0, on_idle_error=errors.append)
+        local, failing = peer._local, True
+
+        # Stop when the second object starts. The first restored its packets for both subscriptions.
+        async def flaky(index, op, p, *args, **kwargs):
+            if (failing and op == "p:progress" and p.get("field") == keys[1]
+                    and not p.get("start") and not p.get("finish")):
+                raise ConnectionError("lost connection")
+            return await local(index, op, p, *args, **kwargs)
+        peer._local = flaky
+        try:
+            await peer.maintain_persistence()
+        except ConnectionError as error:
+            errors.append(error)
+        self.assertRegex(" ".join(map(str, errors)), "lost connection")
+        a, b = await self.drain(peer, 1, "a"), await self.drain(peer, 1, "b")
+        self.assertGreater(len(b), 0)
+        failing = False
+        await peer.maintain_persistence()
+        a += await self.drain(peer, 1, "a")
+        b += await self.drain(peer, 1, "b")
+        self.assertEqual(ids(a), ids([e for e in batch if e.event_id not in read]))
+        self.assertEqual(ids(b), ids(batch))
+
+    async def test_sharded_recovery_restores_each_shards_packets(self):
+        name = namespace()
+        store = MemoryPersistenceStore()
+        q = self.open(name, store, width=3)
+        await q.create_consumer_group(1, "a")
+        await q.create_consumer_group(1, "b")
+        batch = [job() for _ in range(2000)]
+        for i in range(0, len(batch), 1000):
+            await q.publish_events(1, batch[i:i + 1000])
+        read = set()
+        for row in await q.consume_events(1, "b", 10):
+            read.add(row.event_id)
+            await q.ack_event(1, "b", row.receipt)
+        await asyncio.sleep(.04)
+        await q.maintain_persistence()
+        before = await self.usage(name)
+        await self.wipe(name)
+        peer = self.open(name, store, width=3)
+        await peer.maintain_persistence()
+        self.assertLess(await self.usage(name), before * 1.5, "frames stay packed")
+        self.assertEqual(ids(await self.drain(peer, 1, "a")), ids(batch))
+        self.assertEqual(ids(await self.drain(peer, 1, "b")), ids([e for e in batch if e.event_id not in read]))
+
+    @unittest.skipUnless(S3, "needs TAMMAR_TEST_S3")
+    async def test_s3_store(self):
+        store = S3PersistenceStore("pypersist", f"pypersist/{os.urandom(4).hex()}/", client=s3_client())
+        self.assertIsNone(await store.get("missing"))
+        await store.delete("missing")
+        for i in range(5):
+            await store.put(f"page/{i}", b"x")
+        self.assertEqual(await store.list("page/"), [f"page/{i}" for i in range(5)])
+        for i in range(5):
+            await store.delete(f"page/{i}")
+        await self.survive(store, width=2)
+        for key in await store.list(""):
+            await store.delete(key)
+
+    @unittest.skipUnless(S3, "needs TAMMAR_TEST_S3")
+    async def test_s3_archive_restore(self):
+        for bundle in (0, 8 << 20):
+            await self.archived_restore(s3={"bucket": "pypersist", "prefix": f"pypersist/{os.urandom(4).hex()}/",
+                                             "client": s3_client(), "bundle_bytes": bundle})
+
+
+if __name__ == "__main__":
+    unittest.main()

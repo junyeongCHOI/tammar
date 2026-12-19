@@ -50,6 +50,9 @@ pub(super) struct Sink {
 }
 impl Sink {
     pub fn open(v: &Value) -> Result<Self> {
+        Self::open_with(v, "tammar/archive/v1/")
+    }
+    pub fn open_with(v: &Value, default_prefix: &str) -> Result<Self> {
         let bucket = text(&v["bucket"])?.to_string();
         let region = v["region"]
             .as_str()
@@ -72,10 +75,7 @@ impl Sink {
         {
             return Err("Invalid bucket or region".into());
         }
-        let mut prefix = v["prefix"]
-            .as_str()
-            .unwrap_or("tammar/archive/v1/")
-            .to_string();
+        let mut prefix = v["prefix"].as_str().unwrap_or(default_prefix).to_string();
         if !prefix.is_empty() && !prefix.ends_with('/') {
             prefix.push('/')
         }
@@ -142,6 +142,21 @@ impl Sink {
         body: &[u8],
         extra: &[(&str, &str)],
     ) -> Result<Response<Body>> {
+        let query = version
+            .map(|id| format!("versionId={}", quote(id, false)))
+            .unwrap_or_default();
+        self.send(method, key, &query, body, extra, None)
+    }
+    // The query must already be canonical: sorted and encoded. None keeps the 30 s default.
+    fn send(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        body: &[u8],
+        extra: &[(&str, &str)],
+        timeout: Option<Duration>,
+    ) -> Result<Response<Body>> {
         #[cfg(feature = "aws-config")]
         let creds = self.credentials.get(&self.region)?;
         #[cfg(feature = "aws-config")]
@@ -163,14 +178,15 @@ impl Sink {
             "[year][month][day]T[hour][minute][second]Z"
         ))?;
         let day = &date[..8];
-        let mut endpoint = format!("{}/{}", self.root, quote(key, true));
-        let query = version
-            .map(|id| format!("versionId={}", quote(id, false)))
-            .unwrap_or_default();
+        let mut endpoint = if key.is_empty() {
+            self.root.clone()
+        } else {
+            format!("{}/{}", self.root, quote(key, true))
+        };
         let path = url::Url::parse(&endpoint)?.path().to_owned();
         if !query.is_empty() {
             endpoint.push('?');
-            endpoint.push_str(&query);
+            endpoint.push_str(query);
         }
         let sha = format!("{:x}", Sha256::digest(body));
         let mut headers = BTreeMap::from([
@@ -208,7 +224,14 @@ impl Sink {
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={names}, Signature={sig}"
         );
-        let req = request.header("authorization", auth).body(body)?;
+        let mut req = request.header("authorization", auth).body(body)?;
+        if timeout.is_some() {
+            req = self
+                .agent
+                .configure_request(req)
+                .timeout_global(timeout)
+                .build();
+        }
         Ok(self.agent.run(req)?)
     }
     fn check<'a>(&self, v: &'a Value) -> Result<&'a str> {
@@ -346,6 +369,38 @@ impl Sink {
         }
         Ok(Some(receipt))
     }
+    // GetObject pinned to the receipt's version, or to its ETag when unversioned.
+    pub fn read_page(&self, receipt: &Value) -> Result<Option<Vec<u8>>> {
+        let key = self.check(receipt)?;
+        let version = receipt["versionId"].as_str();
+        let mut extra = vec![("x-amz-checksum-mode", "ENABLED")];
+        if version.is_none() {
+            extra.push(("if-match", text(&receipt["etag"])?));
+        }
+        let query = version.map_or(String::new(), |id| {
+            format!("versionId={}", quote(id, false))
+        });
+        let mut reply = self.send("GET", key, &query, &[], &extra, LONG)?;
+        if matches!(reply.status().as_u16(), 404 | 412) {
+            return Ok(None);
+        }
+        if !reply.status().is_success() {
+            return Err(format!("S3 GET failed ({})", reply.status()).into());
+        }
+        let length = index(&receipt["length"])?;
+        let mut data = Vec::with_capacity(length);
+        reply
+            .body_mut()
+            .as_reader()
+            .take(length as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() != length
+            || STANDARD.encode(Sha256::digest(&data)) != text(&receipt["checksumSHA256"])?
+        {
+            return Err("Archive page changed".into());
+        }
+        Ok(Some(data))
+    }
     pub fn delete(&self, receipt: &Value) -> Result<()> {
         let pending = receipt.get("uncommitted");
         let target = pending.unwrap_or(receipt);
@@ -370,5 +425,132 @@ impl Sink {
             }
         }
         Ok(())
+    }
+}
+
+/// Persistence objects under their own prefix, tammar/persist/v1/ by default.
+pub(super) struct Store(Sink);
+const LONG: Option<Duration> = Some(Duration::from_secs(60));
+const OBJECT_LIMIT: u64 = 1 << 30;
+impl Store {
+    pub fn open(v: &Value) -> Result<Self> {
+        Ok(Self(Sink::open_with(v, "tammar/persist/v1/")?))
+    }
+    fn status(r: &Response<Body>, what: &str) -> Result<()> {
+        if r.status().is_success() {
+            return Ok(());
+        }
+        Err(format!("S3 {what} failed ({})", r.status()).into())
+    }
+    fn send(
+        &self,
+        method: &str,
+        key: &str,
+        body: &[u8],
+        extra: &[(&str, &str)],
+    ) -> Result<Response<Body>> {
+        let timeout = if method == "DELETE" { None } else { LONG };
+        let key = format!("{}{key}", self.0.prefix);
+        self.0.send(method, &key, "", body, extra, timeout)
+    }
+}
+// XML text: the five named entities and numeric references.
+fn unescape(s: &str) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let (name, tail) = rest[i + 1..].split_once(';').ok_or(INVALID)?;
+        let c = match name {
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            "amp" => '&',
+            _ => {
+                let n = match name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                    Some(hex) => u32::from_str_radix(hex, 16)?,
+                    None => name.strip_prefix('#').ok_or(INVALID)?.parse()?,
+                };
+                char::from_u32(n).ok_or(INVALID)?
+            }
+        };
+        out.push(c);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    xml.split(open.as_str())
+        .skip(1)
+        .filter_map(|s| s.split_once(close.as_str()).map(|p| p.0))
+        .collect()
+}
+impl PersistenceStore for Store {
+    fn put(&self, key: &str, body: &[u8]) -> Result<()> {
+        let r = self.send(
+            "PUT",
+            key,
+            body,
+            &[("content-type", "application/octet-stream")],
+        )?;
+        Self::status(&r, "PUT")
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let mut r = self.send("GET", key, &[], &[])?;
+        if r.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        Self::status(&r, "GET")?;
+        let mut data = Vec::new();
+        r.body_mut()
+            .as_reader()
+            .take(OBJECT_LIMIT + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > OBJECT_LIMIT {
+            return Err(format!("Persistence object {key} exceeds 1 GiB").into());
+        }
+        Ok(Some(data))
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        let full = format!("{}{prefix}", self.0.prefix);
+        let mut keys = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut query = String::new();
+            if let Some(t) = &token {
+                query = format!("continuation-token={}&", quote(t, false));
+            }
+            query.push_str(&format!("list-type=2&prefix={}", quote(&full, false)));
+            let mut r = self.0.send("GET", "", &query, &[], &[], LONG)?;
+            Self::status(&r, "LIST")?;
+            let xml = r.body_mut().read_to_string()?;
+            for k in tags(&xml, "Key") {
+                let k = unescape(k)?;
+                keys.push(k.strip_prefix(&self.0.prefix).ok_or(INVALID)?.to_string());
+            }
+            if tags(&xml, "IsTruncated").first() != Some(&"true") {
+                break;
+            }
+            let next = tags(&xml, "NextContinuationToken")
+                .first()
+                .map(|t| unescape(t))
+                .transpose()?;
+            if next.is_none() || next == token {
+                return Err("S3 listing did not advance".into());
+            }
+            token = next;
+        }
+        keys.sort_unstable();
+        Ok(keys)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        let r = self.send("DELETE", key, &[], &[])?;
+        if r.status().as_u16() == 404 {
+            return Ok(());
+        }
+        Self::status(&r, "DELETE")
     }
 }

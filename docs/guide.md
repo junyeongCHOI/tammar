@@ -587,6 +587,37 @@ Publication checks the target index types and relevant counters before inserting
 
 **Duplicate protection.** Reuse the original UUID, lane, type, payload and schedule on retry. An identical live or retained event returns `false`. A retry never extends TTL. The ID stays reserved until every group has finished, including DLQ resolution, and for 1 minute after final settlement by default. Set `completionGraceMs` to cover a longer producer retry window. Explicit zero grace allows UUID reuse immediately after completion. Use the namespace, destination and event ID as an external idempotency key so repeated requests have one effect. See [reliability and recovery](reliability.md).
 
+## Saving waiting jobs to S3
+
+Persistence is off by default. Set `persistence` to save ready jobs that have waited at least `ageMs`. Jobs finished sooner are never written. When a shard loses its data, the next worker restores the saved jobs under their original IDs and recreates their subscriptions. The Go, Python and Rust distributed clients support the same option, and every SDK can restore objects saved by another. See the [SDK guides](../sdk/README.md).
+
+```js
+import { S3Client } from '@aws-sdk/client-s3'
+import { Queue, S3PersistenceStore } from 'tammar'
+
+const queue = new Queue({
+  url: process.env.VALKEY_URL,
+  persistence: {
+    store: new S3PersistenceStore({ client: new S3Client({}), bucket: 'queue-state', prefix: 'production/persist/' }),
+    ageMs: 60_000,
+  },
+})
+```
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `ageMs` | 1 minute | Age at which a ready job is saved. A shorter age protects more jobs and writes more. |
+| `intervalMs` | 5 seconds | Scan interval. A scan that finds newly aged jobs writes one object per shard, plus one for each further 8 MiB. |
+| `sweepMs` | 30 seconds | Minimum interval of the full check. It saves jobs that returned with old timestamps and deletes objects whose jobs all finished. |
+
+- **S3 cost.** A queue without old jobs writes nothing. While a backlog keeps aging, each shard writes at most one object per interval, which is up to 17,280 PUT requests per shard per day at the default. Raise `intervalMs` for fewer requests and a later save. Objects are deleted once their jobs finish. A worker lists the prefix only after it takes over a shard, after a failed write, or when the shard's marker is missing. It reads objects only during recovery, each once, or twice when the objects to restore exceed 64 MiB. Use S3 Standard, because infrequent-access and archive classes bill minimum storage durations.
+- **Valkey cost.** Each scan reads only the subscriptions whose next job has turned old. Once per `ageMs` it also visits every subscription with waiting jobs. A packed frame is saved as its raw IDs and one shared body. The worker fetches each body once per object.
+- **Loss window.** A ready job is saved about `ageMs` to `ageMs + intervalMs` after it became ready. A scheduled job becomes ready when it is due. A claimed job is not saved. If its lease expires, it returns as ready and the next sweep saves it.
+- **Workers.** Enable persistence with the same settings on every worker that can be assigned a shard. One worker per shard holds a lease. A new holder starts a new epoch and deletes the previous holder's objects after it has saved every old job itself. `maintainPersistence({ sweep: true })` runs one full pass immediately. Failures go to `onIdleError`.
+- **Recovery.** A worker restores a shard when its marker is missing and saved objects exist. Progress for each object is kept in Valkey, so a restarted recovery does not restore an item twice. Recreated subscriptions keep their filters, retry settings, ACK timeouts and rate settings. Groups, quotas and pauses are not recreated. A damaged object is reported and skipped. A packed frame comes back as a packet, so restored jobs take about the Valkey memory they used before the loss. Subscriptions that had read a frame to different points share a packet from each point. A frame that cannot come back as a packet, for example because one of its IDs was published again, comes back as separate jobs.
+- **Limits.** Restored jobs start at attempt zero, and their order within a subscription can change. A job finished after its last save and before the loss can run again, and so can a single job that two epochs saved and that finished more than `completionGraceMs` before recovery reached its second copy. A packed frame is saved from its first unread item, so items finished out of order can also repeat. Keep handlers idempotent. With `completionGraceMs: 0`, a single job on the compact route is saved only after maintenance moves it to the ready index.
+- **Prefix.** Use one prefix per namespace and environment, and keep the shard count. Items whose ID moved to another shard are restored without progress tracking. Stale objects come back if a shard loses its marker, so delete the prefix before clearing a namespace on purpose. Grant `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and `s3:ListBucket` on the prefix.
+
 ## Retention policies
 
 A paused group and its dead-letter queue (DLQ) have independent policies. Use `setRetention(target, policy)` to replace one policy and `getRetention(target)` to read it. The default is `keep`. It clears that target's action. Message TTLs, claim deadlines and policies on other targets still apply.

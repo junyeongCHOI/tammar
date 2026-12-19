@@ -52,7 +52,8 @@ export function retentionOptions(options: RetentionOptions = {}) {
   if (sink !== undefined && (!sink || typeof sink.writePage !== 'function' ||
       (sink.deleteExpired !== undefined && typeof sink.deleteExpired !== 'function') ||
       (sink.writeStreamPage !== undefined && typeof sink.writeStreamPage !== 'function') ||
-      (sink.recoverPage !== undefined && typeof sink.recoverPage !== 'function')))
+      (sink.recoverPage !== undefined && typeof sink.recoverPage !== 'function') ||
+      (sink.readPage !== undefined && typeof sink.readPage !== 'function')))
     throw new TypeError('Expected an archive sink');
   if (sink?.bundleBytes !== undefined) bounded(sink.bundleBytes, 'bundleBytes', 0, 1024 * MIB);
   if (sink?.bundleWaitMs !== undefined) bounded(sink.bundleWaitMs, 'bundleWaitMs', 0, 30_000);
@@ -216,9 +217,12 @@ export class RetentionWorker {
     const commit = async (receipt: ArchiveReceipt, stamp: string, count: number) => {
       if (!receipt?.key || !receipt.checksumSHA256 || (job.duration && !Number.isSafeInteger(receipt.expiresAt)))
         throw new Error('Invalid archive receipt');
+      // A paused subscription's pages stay listed so that resuming can restore them.
+      const restorable = job.id.startsWith('p:') && !!sink.readPage;
       const n: number = await this.engine.run(op, {
         ...key, stamp, count, expires: receipt.expiresAt, receipt: job.duration && JSON.stringify(receipt),
-      }, [], indexes);
+        archived: restorable ? JSON.stringify(receipt) : undefined,
+      }, [], restorable ? [...indexes, 'archived:' + job.id] : indexes);
       return n || cancel();
     };
     if (job.checkpoint) {

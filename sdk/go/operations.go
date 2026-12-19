@@ -170,6 +170,16 @@ func (q *DistributedClient) operation(ctx context.Context, op string, a [8]any) 
 			return nil, e
 		}
 		return q.archive.run(ctx, q, int(num(a[0], int64(q.archive.pages))), false)
+	case "maintainPersistence":
+		if q.persistence == nil {
+			return nil, errNoPersistence
+		}
+		return nil, q.persistence.pass(ctx, a[0] == true || obj(a[0])["sweep"] == true, false)
+	case "restoreConsumerGroup":
+		if !validName(str(a[1])) {
+			return nil, errInvalid
+		}
+		return q.restoreConsumerGroup(ctx, decimal(l), str(a[1]))
 	case "readArchivePage":
 		raw, _ := a[0].([]byte)
 		return readArchive(raw, int(num(a[1], archiveLimit)))

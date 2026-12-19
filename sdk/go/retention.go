@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -283,7 +284,13 @@ func (r *retention) next(ctx context.Context, c *Client, res *RetentionResult, a
 			p["expires"] = receipt["expiresAt"]
 			p["receipt"] = string(canonical(receipt))
 		}
-		m, e := c.run(ctx, op, p, archiveIndexes)
+		indexes := archiveIndexes
+		// A paused subscription's pages stay listed so that resuming can restore them.
+		if id := str(job["id"]); strings.HasPrefix(id, "p:") && r.readable() {
+			p["archived"] = string(canonical(receipt))
+			indexes = slices.Concat(archiveIndexes, []string{"archived:" + id})
+		}
+		m, e := c.run(ctx, op, p, indexes)
 		if e != nil {
 			return e
 		}

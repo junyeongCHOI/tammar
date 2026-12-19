@@ -180,6 +180,34 @@ func (r *retention) head(ctx context.Context, key string, version *string) (*s3.
 	}
 	return h, e
 }
+func (r *retention) readable() bool {
+	_, ok := r.sink.(ArchivePageReader)
+	return ok || r.client != nil
+}
+
+// readPage returns nil when the page is gone.
+func (r *retention) readPage(ctx context.Context, receipt Object) ([]byte, error) {
+	if reader, ok := r.sink.(ArchivePageReader); ok {
+		return reader.ReadPage(ctx, maps.Clone(receipt))
+	}
+	key := str(receipt["key"])
+	if !r.valid(str(receipt["bucket"]), key) {
+		return nil, errFrame
+	}
+	in := &s3.GetObjectInput{Bucket: &r.target.Bucket, Key: &key, VersionId: ptr(receipt["versionId"]), ChecksumMode: types.ChecksumModeEnabled}
+	if in.VersionId == nil {
+		in.IfMatch = ptr(receipt["etag"])
+	}
+	out, e := r.client.GetObject(ctx, in)
+	if c := statusCode(e); c == 404 || c == 412 {
+		return nil, nil
+	}
+	if e != nil {
+		return nil, e
+	}
+	defer out.Body.Close()
+	return io.ReadAll(io.LimitReader(out.Body, int64(2*max(archiveLimit, r.target.MaxPageBytes)+65)))
+}
 func (r *retention) verify(ctx context.Context, cp Object) (Object, error) {
 	key := str(cp["key"])
 	limit := num(cp["sourceLength"], -1)

@@ -1,4 +1,5 @@
 import { retirePacket } from './retention-lua.js';
+import { persistPacket } from './persist-lua.js';
 import { PAGE_FRAMES } from './events.js';
 import { MAX_FANOUT } from './fanout.js';
 import { sparseLua } from './sparse-lua.js';
@@ -668,6 +669,7 @@ local function emitPacket(f,root,due,out,first,n)
 end
 ${sparseLua}
 ${retirePacket}
+${persistPacket}
 -- Preview only the members that this request can actually lease.
 local function availableInPacket(f,gid)
     local last=f.sparse and f.groups[gid].last or 0

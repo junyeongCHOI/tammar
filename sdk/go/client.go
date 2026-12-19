@@ -176,7 +176,7 @@ func (q *Client) run(ctx context.Context, op string, p params, indexes []string,
 		p["persist"] = true
 	}
 	switch op {
-	case "e:publish", "e:pack", "l:put":
+	case "e:publish", "e:pack", "l:put", "e:restore":
 		p["grace"] = q.grace
 	case "e:pause", "e:rate", "g:state", "g:rate", "g:detach", "g:groups", "g:quotas", "g:fair":
 		p["change"] = uuid.NewString()

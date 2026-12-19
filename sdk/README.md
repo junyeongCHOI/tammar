@@ -24,6 +24,7 @@ Use a direct client for one hash slot. Use a distributed client for automatic ro
 - **Delivery.** Poll immediate and scheduled jobs separately. The default ACK deadline is 15 minutes. Completed IDs stay reserved for one minute by default. A lost reply can leave an unknown outcome. Reconcile before retrying and use stable idempotency keys for [external effects](../docs/guide.md#protected-delivery).
 - **Memory.** Settle block and page handles on the client that claimed them. Release unused handles to free local state. Releasing a handle does not ACK the work. Bound outstanding work and split publishes over 64 MiB.
 - **Maintenance and S3.** Keep periodic maintenance active on at least one client. Set the interval to zero to run sweeps manually. Keep the same bucket and prefix until pending checkpoints have been reconciled. Python uses the optional `s3` extra. Rust supports environment credentials by default and the `aws-config` feature for the AWS provider chain.
+- **Persistence.** Every distributed client can [save waiting jobs to S3](../docs/guide.md#saving-waiting-jobs-to-s3) and [restore archived jobs on resume](../docs/archive.md#restoring-on-resume). Objects use one format, so any SDK can restore a shard saved by another with the same namespace, shard count and prefix. Enable persistence with the same settings on every worker.
 
 ## Development
 

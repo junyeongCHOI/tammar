@@ -15,6 +15,7 @@ from ._protocol import Engine, flag, lane_id, name, number, subscriber, _key, _r
 from ._archive import Archive
 from ._pages import Pages, event_dict
 from ._legacy import Legacy, milliseconds
+from ._persistence import Persistence, forget_pages, persistence_options, restore_pages
 from ._single import Single
 from ._router import Router, scatter
 from ._workers import _call, poll, process
@@ -58,6 +59,8 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
                 raise ValueError("Expected distinct fanout groups")
         self._retention = "retention" in config or "s3" in config
         self._setup_archive()
+        if settings := persistence_options(config.get("persistence")):
+            self._persister = Persistence(self, dict(settings, namespace=self._namespace))
         self._processing = set()
         self._publications = set()
         self._stop_task = None
@@ -192,8 +195,57 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
     async def discard_event(self, lane, group, event_id):
         return await self.discard_events(lane, group, [event_id]) == 1
 
+    async def _maintenance_tick(self):
+        await super()._maintenance_tick()
+        if not self._readable():
+            return
+        # Finish restores whose jobs waited for another subscription.
+        for shard in self._active():
+            for raw in await self._local(shard, "p:restores", dict(shard=shard), indexes=("restores",)):
+                pid = raw.decode()
+                split = pid.index(":", 2)
+                # A failed restore waits for its retry time. It does not hold up the others.
+                try:
+                    await restore_pages(self, self._read_page, shard, pid[2:split], pid[split + 1:], False)
+                except Exception as error:
+                    await self._report(error)
+
+    async def maintain_persistence(self, *, sweep=False):
+        """Run one persistence pass now. A sweep also deletes objects whose jobs are gone."""
+        if not self._persister:
+            raise RuntimeError("Persistence is not configured")
+        await self.start()
+        await self._track(self._persister.run_pass(flag(sweep)))
+
+    async def restore_consumer_group(self, lane, group):
+        """Restore the jobs that the subscription's archive policy saved while it was paused."""
+        if not self._readable():
+            raise RuntimeError("Restoring requires an archive sink with read_page")
+        await self.start()
+        sub = subscriber(lane, group)
+        result = dict(restored=0, pending=0)
+        for shard in range(self._width):
+            part = await self._track(restore_pages(self, self._read_page, shard, sub["lane"], sub["name"], True))
+            result["restored"] += part["restored"]
+            result["pending"] += part["pending"]
+        return result
+
+    async def resume_consumer_group(self, lane, group, *, restore=False):
+        """With restore, jobs archived during the pause return ahead of waiting jobs. Otherwise they stay archived."""
+        await super().resume_consumer_group(lane, group)
+        if restore:
+            await self.restore_consumer_group(lane, group)
+            return
+        sub = subscriber(lane, group)
+        for shard in range(self._width):
+            await forget_pages(self, shard, sub["lane"], sub["name"])
+
     async def delete_consumer_group(self, lane, group):
-        await self._run("g:deleteConsumer", subscriber(lane, group))
+        sub = subscriber(lane, group)
+        await self._run("g:deleteConsumer", sub)
+        # A deleted subscription cannot restore its archived pages.
+        for shard in range(self._width):
+            await forget_pages(self, shard, sub["lane"], sub["name"])
 
     async def pause_group(self, key):
         await self.set_group_state(key, "PAUSED")
@@ -390,7 +442,8 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
 
 
 _KEYWORDS = {
-    "create_consumer_group": 2, "resume_group": 1, "consume_event": 2, "consume_events": 3,
+    "create_consumer_group": 2, "resume_group": 1, "resume_consumer_group": 2, "maintain_persistence": 0,
+    "consume_event": 2, "consume_events": 3,
     "consume_event_blocks": 3, "turn_event_blocks": 4, "consume_event_pages": 3, "turn_event_pages": 4,
     "consume_fanout_blocks": 2, "consume_ready_fanout_blocks": 1, "consume_ready_fanout_pages": 1,
     "turn_ready_fanout_pages": 2, "ready_event_lanes": 2, "wait_scheduled": 1, "buffered": 1, "buffered_at": 2,

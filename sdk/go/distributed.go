@@ -52,6 +52,7 @@ type DistributedOptions struct {
 	FanoutGroups                  []string
 	S3                            *S3Options
 	ArchiveSink                   ArchiveSink
+	Persistence                   *PersistenceOptions // nil keeps persistence off.
 	Extra                         Object
 	MaxInflight                   int
 	OnIdleError                   func(error)
@@ -81,6 +82,7 @@ type DistributedClient struct {
 	admission                                  sync.Mutex
 	pending, used, maxPending, maxPendingBytes int
 	codec                                      compression
+	persistence                                *persistWorker
 }
 
 type assignment struct {
@@ -106,6 +108,10 @@ func OpenDistributed(ctx context.Context, o DistributedOptions) (*DistributedCli
 	}
 	if !namespacePattern.MatchString(o.Namespace) {
 		return nil, errInvalid
+	}
+	settings, err := persistenceSettings(o.Persistence)
+	if err != nil {
+		return nil, err
 	}
 	if o.MaxInflight == 0 {
 		o.MaxInflight = 128
@@ -303,9 +309,16 @@ func OpenDistributed(ctx context.Context, o DistributedOptions) (*DistributedCli
 			if !q.archive.enabled.Load() {
 				return nil
 			}
-			_, e := q.archive.run(ctx, q, q.archive.pages, true)
-			return e
+			if _, e := q.archive.run(ctx, q, q.archive.pages, true); e != nil {
+				return e
+			}
+			return q.continueRestores(ctx)
 		})
+	}
+	if settings != nil {
+		q.persistence = &persistWorker{q: q, s: settings, shards: map[int]*shardPersist{}}
+		q.tasks.Add(1)
+		go func() { defer q.tasks.Done(); q.persistence.run(bg) }()
 	}
 	success = true
 	return q, nil

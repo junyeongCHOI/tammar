@@ -14,6 +14,14 @@ pub trait ArchiveSink: Send + Sync {
     fn head(&self, checkpoint: &Value) -> Result<Option<Value>>;
     /// Delete only the version identified by this receipt or abandoned checkpoint.
     fn delete(&self, receipt: &Value) -> Result<()>;
+    /// Whether read_page works. Enables restore on resume.
+    fn readable(&self) -> bool {
+        false
+    }
+    /// Return the gzip page of a receipt from head, or None when the page is gone.
+    fn read_page(&self, _receipt: &Value) -> Result<Option<Vec<u8>>> {
+        Err("This archive sink cannot read pages".into())
+    }
 }
 impl ArchiveSink for Sink {
     fn bucket(&self) -> &str {
@@ -30,6 +38,12 @@ impl ArchiveSink for Sink {
     }
     fn delete(&self, c: &Value) -> Result<()> {
         Sink::delete(self, c)
+    }
+    fn readable(&self) -> bool {
+        true
+    }
+    fn read_page(&self, receipt: &Value) -> Result<Option<Vec<u8>>> {
+        Sink::read_page(self, receipt)
     }
 }
 fn verified(sink: &dyn ArchiveSink, checkpoint: &Value) -> Result<Option<Value>> {
@@ -268,12 +282,15 @@ impl Lease<'_> {
             "l:retire"
         }
     }
-    fn request(&self, op: &str, mut fields: Value) -> Result<Reply> {
+    fn request(&self, op: &str, fields: Value) -> Result<Reply> {
+        self.send(op, fields, KEY)
+    }
+    fn send(&self, op: &str, mut fields: Value, indexes: &[&str]) -> Result<Reply> {
         fields
             .as_object_mut()
             .unwrap()
             .extend(self.key.as_object().unwrap().clone());
-        self.queue.retire_call(self.i, op, fields)
+        self.queue.node(self.i)?.execute(op, fields, &[], indexes)
     }
     fn cancel(&self) -> Result<usize> {
         self.request("r:cancel", json!({}))?;
@@ -287,7 +304,17 @@ impl Lease<'_> {
             p["expires"] = json!(t);
             p["receipt"] = json!(receipt.to_string());
         }
-        let n = number(self.request(self.op(), p)?)?;
+        let id = text(&self.job["id"])?;
+        // A paused subscription's pages stay listed so that resuming can restore them.
+        let n = number(
+            if id.starts_with("p:") && self.queue.0.sink.as_ref().is_some_and(|s| s.readable()) {
+                p["archived"] = json!(receipt.to_string());
+                let archived = format!("archived:{id}");
+                self.send(self.op(), p, &[KEY[0], KEY[1], KEY[2], &archived])?
+            } else {
+                self.request(self.op(), p)?
+            },
+        )?;
         if n == 0 {
             return self.cancel();
         }

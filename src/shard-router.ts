@@ -393,7 +393,8 @@ export class ShardRouter extends ShardData {
     switch (op) {
       case 'r:chunk': case 'r:stage': case 'r:cancel':
       case 'r:next': case 'r:release': case 'r:policy': case 'r:due': case 'r:defer': case 'r:deleted':
-      case 'e:retire': case 'l:retire':
+      case 'e:retire': case 'l:retire': case 'e:restore':
+      case 'p:lease': case 'p:scan': case 'p:sources': case 'p:bodies': case 'p:names': case 'p:pages': case 'p:restores': case 'p:progress':
         return this.local(p.shard, op, p, bodies, indexes);
       case 'g:maintain':
         return (await all()).find(Boolean) ?? null;

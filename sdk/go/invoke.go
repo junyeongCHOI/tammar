@@ -156,9 +156,19 @@ func (q *DistributedClient) invoke(ctx context.Context, op string, args ...any) 
 	case "pauseConsumerGroup":
 		return nil, c.PauseConsumerGroup(ctx, lane, g)
 	case "resumeConsumerGroup":
-		return nil, c.ResumeConsumerGroup(ctx, lane, g)
+		if e := c.ResumeConsumerGroup(ctx, lane, g); e != nil {
+			return nil, e
+		}
+		if obj(a[2])["restore"] == true {
+			return q.restoreConsumerGroup(ctx, decimal(lane), g)
+		}
+		return nil, q.forgetPages(ctx, decimal(lane), g)
 	case "deleteConsumerGroup":
-		return nil, c.DeleteConsumerGroup(ctx, lane, g)
+		if e := c.DeleteConsumerGroup(ctx, lane, g); e != nil {
+			return nil, e
+		}
+		// A deleted subscription cannot restore its archived pages.
+		return nil, q.forgetPages(ctx, decimal(lane), g)
 	case "createLane":
 		return nil, c.CreateLane(ctx, lane, sliceOf[string](a[1]))
 	case "setLaneGroups":

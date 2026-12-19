@@ -320,7 +320,7 @@ impl Queue {
         if self.dispatch {
             args["dispatch"] = json!(true);
         }
-        if matches!(op, "e:publish" | "e:pack" | "l:put") {
+        if matches!(op, "e:publish" | "e:pack" | "l:put" | "e:restore") {
             args["grace"] = json!(self.options.completion_grace_ms);
         }
         if self.options.cluster || self.options.persistent_history {
@@ -533,7 +533,7 @@ fn take(r: &mut [Reply], i: usize) -> Reply {
 mod distributed;
 mod runtime;
 pub use distributed::{
-    AdaptiveWorkers, ArchiveSink, DeliveryState, DistributedQueue, IdleErrorHandler, QueueHooks,
-    ReadOptions, WorkerPool,
+    AdaptiveWorkers, ArchiveSink, DeliveryState, DistributedQueue, IdleErrorHandler,
+    MemoryPersistenceStore, PersistenceStore, QueueHooks, ReadOptions, RestoreResult, WorkerPool,
 };
 pub use runtime::RuntimeReply;

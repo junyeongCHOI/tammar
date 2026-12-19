@@ -94,6 +94,24 @@ return q.RunEventWorkers(ctx, 1, "work", handler, tammar.WorkerOptions{
 - For text jobs, pair `Enqueue` with `Consume`. For scheduled binary jobs, pair `SendAt` with `WaitScheduled` and `AckBlock`. Pass a cancelable context to stop waiting. Zero timeout selects the 15-minute ACK deadline.
 - `Invoke(ctx, method, args...)` accepts [queue operations](../../docs/guide.md) by name. Use typed methods for workers and buffered handlers. Use `tammar.Object`, `[]any`, `int64`, `time.Time` and `[]byte`. An interrupted request can return `ErrUnknownOutcome`. Commands are never replayed by the Go transport.
 
+## Persistence and restore
+
+Persistence is off by default. Set `Persistence` to save ready jobs that have waited `AgeMS` to a store, so they survive a lost Valkey node. Objects are shared with the other SDKs. See [the guide](../../docs/guide.md#saving-waiting-jobs-to-s3).
+
+```go
+store, err := tammar.NewS3PersistenceStore(s3.NewFromConfig(cfg), bucket, "")
+if err != nil { return err }
+q, err := tammar.OpenDistributed(ctx, tammar.DistributedOptions{
+    URL: url, Namespace: "jobs",
+    Persistence: &tammar.PersistenceOptions{Store: store, AgeMS: 60000},
+})
+```
+
+- One client holds each shard's lease and scans every `IntervalMS` (5 s). A sweep at least every `SweepMS` (30 s) deletes objects whose jobs are gone. After a loss, the holder restores jobs under their IDs and recreates their subscriptions. `MaintainPersistence(ctx, sweep)` runs a pass now.
+- Jobs ready for less than `AgeMS` are not saved. Use an S3 Standard bucket: other classes bill minimum storage durations. `NewMemoryPersistenceStore` is for tests.
+- A paused subscription archived with `RetentionPolicy{Action: "archive"}` can return its jobs: `ResumeConsumerGroup(ctx, lane, group, tammar.ResumeOptions{Restore: true})` puts them ahead of newer jobs. A plain resume leaves them only in the archive. The built-in S3 archive reads pages back. A custom `ArchiveSink` must also implement `ArchivePageReader`.
+- `RestoreConsumerGroup` finishes a restore later. Events still live for another subscription wait until it finishes them, and maintenance retries them.
+
 ## Tuning
 
 - `NewEventIDs(ctx, count)` creates UUIDs for one rotating shard per batch. Persist them before publishing. Existing UUIDs retain their original routing.

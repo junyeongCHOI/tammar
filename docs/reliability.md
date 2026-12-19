@@ -20,4 +20,4 @@ Use [protected delivery](guide.md#protected-delivery) to deduplicate effects wit
 
 ## Store durability
 
-Keep queue keys on a persistent, no-eviction deployment. On standalone Valkey, `requireAof: true` checks synchronous append-only file settings and persistence health when connecting. Maintain a source of record and consistent backups across shards. A failover can roll back acknowledged writes, receipts and duplicate markers. Reconcile against the source before resuming after storage loss or restoration.
+Keep queue keys on a persistent, no-eviction deployment. On standalone Valkey, `requireAof: true` checks synchronous append-only file settings and persistence health when connecting. Maintain a source of record and consistent backups across shards. A failover can roll back acknowledged writes, receipts and duplicate markers. Reconcile against the source before resuming after storage loss or restoration. [Persistence](guide.md#saving-waiting-jobs-to-s3) restores jobs that waited longer than its age limit.

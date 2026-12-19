@@ -406,6 +406,8 @@ local function committed()
     if job.action=='archive' then
         if job.duration then call('ZADD',idx(3),p.expires,p.receipt) end
         if job.cleanup then call('ZREM',idx(3),job.cleanup) end
+        -- A paused subscription can restore these pages when it resumes.
+        if p.archived then call('ZADD',idx(4),now,p.archived) end
         p.policy.page=nil; p.policy.pending=nil
         call('HSET',G,'#retention:'..job.id,encode(p.policy))
     end

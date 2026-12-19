@@ -140,7 +140,7 @@ class _Node:
         self.file = "sharded.lua" if sharded else "events.lua"
         self.legacy_file = "sharded-legacy.lua" if sharded else "legacy.lua"
 
-    async def execute(self, op, p, *bodies):
+    async def execute(self, op, p, *bodies, indexes=()):
         if op.startswith("l:"):
             keys, file = self.legacy, self.legacy_file
         else:
@@ -148,10 +148,15 @@ class _Node:
             file = self.file
         if op.startswith("r:") or op in ("l:retire", "e:retire"):
             keys = self.retention
+        if indexes:
+            # Index keys follow the 14 fixed keys, as idx(i) expects.
+            keys = self.control[:14] + tuple((self.prefix + k).encode() for k in indexes) + self.control[14:]
         return await _eval(self.client, file, keys, op, orjson.dumps(p | self.extra), *bodies)
 
 
 class Router(Queue):
+    _persister = None
+
     def __init__(self, config, timeout, max_pending):
         self._config = c = config
         self._namespace = ns = c.get("namespace", "default")
@@ -288,6 +293,8 @@ class Router(Queue):
                     self._spawn(self._periodic(self._lease / 3000, self._heartbeat))
                 if self._interval:
                     self._spawn(self._periodic(self._interval, self._maintain))
+                if self._persister:
+                    self._spawn(self._persister.run())
                 self._running = True
         return self
 
@@ -374,13 +381,16 @@ class Router(Queue):
         try:
             await job()
         except Exception as error:
-            if self._on_error:
-                try:
-                    await _call(self._on_error, error)
-                    return
-                except Exception:
-                    pass
-            warnings.warn(f"Background queue task failed: {type(error).__name__}", RuntimeWarning)
+            await self._report(error)
+
+    async def _report(self, error):
+        if self._on_error:
+            try:
+                await _call(self._on_error, error)
+                return
+            except Exception:
+                pass
+        warnings.warn(f"Background queue task failed: {type(error).__name__}", RuntimeWarning)
 
     async def _periodic(self, delay, job):
         while not self._stop.is_set():
@@ -424,16 +434,16 @@ class Router(Queue):
                 else:
                     replies = await scatter((send(*response[j:j + 3]) for j in range(2, len(response), 3)), self._connections)
 
-    async def _local(self, index, op, p, *bodies):
+    async def _local(self, index, op, p, *bodies, indexes=()):
         async with self._inflight:
-            return await self._execute(index, op, p, *bodies)
+            return await self._execute(index, op, p, *bodies, indexes=indexes)
 
-    async def _execute(self, index, op, p, *bodies):
+    async def _execute(self, index, op, p, *bodies, indexes=()):
         node = self._nodes[index]
         if not self._sharded:
             if op in _CHANGE:
                 p = dict(p, change=str(uuid4()))
-            return await node.execute(op, p, *bodies)
+            return await node.execute(op, p, *bodies, indexes=indexes)
         moved = False
         previous = p.get("prev")
         while True:
@@ -446,7 +456,7 @@ class Router(Queue):
                     p = dict(p, limit=0)
                 else:
                     return []
-            reply = await node.execute(op, p, *bodies)
+            reply = await node.execute(op, p, *bodies, indexes=indexes)
             if reply == -8:
                 await self._change()
                 continue

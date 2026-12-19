@@ -17,7 +17,7 @@ Tammar is a background job queue for Valkey. Publish a job from Node.js, pick it
 
 - **Publish.** The SDK routes jobs by UUID, packs up to 64 compatible jobs together and uses Zstandard when it saves space. Valkey stores one copy of the payload across consumer groups.
 - **Consume.** Workers in a group split the work. Each group filters jobs by type and tracks its own acknowledgments, retries and dead letters. Valkey applies shared rate limits when workers claim jobs.
-- **Schedule.** Workers poll immediate and scheduled jobs separately. A scheduled job’s lifetime starts when it becomes due. Pause a queue group, resume it or [archive paused jobs to S3](docs/archive.md).
+- **Schedule.** Workers poll immediate and scheduled jobs separately. A scheduled job’s lifetime starts when it becomes due. Pause a queue group, resume it or [archive paused jobs to S3](docs/archive.md) and restore them on resume. Optionally [save jobs that wait too long](docs/guide.md#saving-waiting-jobs-to-s3) so they survive data loss.
 
 Tammar reserves each ID until all groups finish and for one more minute by default. Reuse the ID when retrying a publish. [Protect external operations](docs/reliability.md) against repeat execution separately.
 

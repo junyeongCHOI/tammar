@@ -83,6 +83,8 @@ export interface ArchiveSink {
     : Promise<ArchiveReceipt | undefined>;
   /** Idempotently remove a durable page after its source commit and expiry. */
   deleteExpired?(receipt: ArchiveReceipt, signal?: AbortSignal): Promise<void>;
+  /** Return the stored page bytes for readArchivePage, or undefined if the page is gone. Enables restore on resume. */
+  readPage?(receipt: ArchiveReceipt, signal?: AbortSignal): Promise<Uint8Array | undefined>;
 }
 
 export interface S3ArchiveSinkOptions {
@@ -321,6 +323,25 @@ export class S3ArchiveSink implements ArchiveSink {
     if (duration === undefined) return receipt;
     // Recovery can follow a failed source commit. Keep the object for a full retention window.
     return { ...receipt, expiresAt: Math.max(receipt.lastModified, Date.now()) + duration };
+  }
+
+  async readPage(receipt: ArchiveReceipt, signal?: AbortSignal): Promise<Uint8Array | undefined> {
+    const { key, versionId, etag } = receipt;
+    if (receipt.bucket !== this.bucket || !key.startsWith(this.prefix) || !PAGE_PATH.test(key.slice(this.prefix.length)))
+      throw new TypeError('Invalid receipt for this archive sink');
+    const aws = await s3Commands();
+    try {
+      const { Body } = await this.client.send(new aws.GetObjectCommand({
+        Bucket: this.bucket, Key: key, VersionId: versionId, IfMatch: versionId ? undefined : etag, ChecksumMode: 'ENABLED',
+      }), { abortSignal: signal }) as { Body?: Readable };
+      if (!(Body instanceof Readable)) throw new Error(`Could not read archive object ${key}`);
+      const chunks: Buffer[] = [];
+      for await (const chunk of Body) chunks.push(chunk);
+      return Buffer.concat(chunks);
+    } catch (error) {
+      if (missing(error) || status(error) === 412) return undefined;
+      throw error;
+    }
   }
 
   async deleteExpired(receipt: ArchiveReceipt, signal?: AbortSignal): Promise<void> {

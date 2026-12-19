@@ -68,11 +68,19 @@ local function subscribers()
     return ids
 end
 local tag=p.seed and sub(p.seed,1,2)
-local sha1hex=redis.sha1hex
-local function jointRoot(seed,j)
-    local h=sha1hex(seed..j)
-    return tag..sub(h,3,8)..'-'..sub(h,9,12)..'-8'..
-        sub(h,14,16)..'-a'..sub(h,18,20)..'-'..sub(h,21,30)
+-- One digest per call. The odd stride keeps 24-bit prefixes unique within the call.
+-- rootMint is shared because a writer can build a second factory.
+local function jointRoot()
+    local m=rootMint
+    if not m.tail then
+        local h=redis.sha1hex(p.seed..':roots')
+        m.base=tonumber(sub(h,1,6),16)
+        m.tail='-'..sub(h,9,12)..'-8'..sub(h,14,16)..'-a'..sub(h,18,20)..'-'..sub(h,21,30)
+        m.n=0
+    end
+    local n=m.n+1
+    m.n=n
+    return tag..string.format('%06x',(m.base+n*10368889)%16777216)..m.tail
 end
 local function ordered(ids)
     ids.order=ids.order or table.concat(ids,',')
@@ -92,17 +100,16 @@ local function sharedLease(ids,policies)
     ids.lease=',\n"lease":{"order":"'..ordered(ids)..'","due":'..ids.deadline..worker..',"roots":"'
     return ids.lease
 end
-local function grant(f,ids,policies,index,batch,entry,last,finish)
+local function grant(f,ids,policies,batch,entry,last,finish)
     local fields,ready,timers=batch.fields,batch.ready,batch.timers
     local base,start=#fields,#ready
     local suffix=not f.sparse and #ids>1 and sub(entry,#ids[1]+1)
     local deadline=ids.deadline or now+policies[1].ackTimeoutMs
-    local seed=p.seed..':'..index..':'
     -- All frames in this turn use the same subscriber width.
     local roots=batch.roots
     local receipt
     for i=1,#ids do
-        local gid,root=ids[i],jointRoot(seed,i)
+        local gid,root=ids[i],jointRoot()
         if independent then receipt=root else roots[i]=root end
         fields[base+2*i-1]='r:'..root
         fields[base+2*i]=f.body
@@ -151,8 +158,8 @@ local function lease(f,ids,policies,limit,index,remaining,batch,softLimit,entry)
             last=v.last
         elseif v~='r' then return end
     end
-    -- Avoid splitting a ready frame just to fill the last few slots of a large page.
-    if softLimit and index>1 and limit<f.n-last and p.limit>=128 and not f.sparse then return false end
+    -- Avoid splitting a ready frame just to fill the last few slots of a page.
+    if softLimit and index>1 and limit<f.n-last and not f.sparse then return false end
     local finish=math.min(last+limit,f.n)
     if f.sparse or finish<f.n or (f.latest and f.latest>now) then
         finish=lastDue(f,last,finish)
@@ -175,7 +182,7 @@ local function lease(f,ids,policies,limit,index,remaining,batch,softLimit,entry)
     local size=f.bytes or bodySize(data,true)
     if index>1 and size>remaining then return false end
     if f.clock then splitClock(f,batch) end
-    local receipt,deadline=grant(f,ids,policies,index,batch,entry,last,finish)
+    local receipt,deadline=grant(f,ids,policies,batch,entry,last,finish)
     local count,fields=finish-last,batch.fields
     if unclaimed then unclaimed[f]=nil end
     fields[#fields+1]='P:'..f.body
@@ -414,6 +421,10 @@ local function joint(sharedBatch,paired)
     batch.nextDue=nil
     local out,claimed,remaining={},0,pageBytes
     local more=false
+    -- Pages of 128+ never split a second frame. Pages of 64..127 split at most one,
+    -- so later claims stay frame-aligned. Smaller pages split frames to fill the claim.
+    local soft=not independent and p.limit>=128
+    local splitOnce=not independent and p.limit>=64
     repeat
         local records=headers(rows,true,1)
         local before=#out
@@ -432,7 +443,8 @@ local function joint(sharedBatch,paired)
             if result==nil then
                 f=f or get('P:'..key,raw,false,independent and ids[1],p.lane,budget-claimed)
                 result,n,size=lease(f,ids,policies,budget-claimed,frames+before+i,remaining,batch,
-                    not independent and budget==p.limit-leased,entry)
+                    soft and budget==p.limit-leased,entry)
+                if result and f.sparse and splitOnce then soft=true end
             end
             if result==false and claimed==0 then return false end
             if not result then break end
@@ -718,7 +730,9 @@ local function confirm(ids,token,key,batch,record)
     end
     if f.sparse then
         -- A one-item turn has already swept due timers. Commit the next lease and ACK together.
-        local resume=op=='e:joint' and f.grace==0 and f.left>n and f.groups[ids[1]].key
+        -- Only a single receipt may defer its write. Several would share one deferred slot.
+        local resume=op=='e:joint' and #p.pages==1 and #p.pages[1][3]==1
+            and f.grace==0 and f.left>n and f.groups[ids[1]].key
         for i,gid in ipairs(ids) do
             local v=f.groups[gid]
             parts[i].due=nil; parts[i].worker=nil
@@ -864,7 +878,11 @@ local function readJoint()
         return out
     end
     if not p.pages then return joint() end
-    if jointAck()~=1 then return 0 end
+    -- A short ACK claims nothing. The ACK may name no mode, so restore the claim's route.
+    local lane,scheduled=p.lane,p.scheduled
+    local settled=jointAck()
+    if settled~=(p.expected or 1) then return settled end
+    p.lane,p.scheduled=lane,scheduled
     local result=joint()
     if unclaimed then saveLeases(leases()) end
     return result

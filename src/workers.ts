@@ -158,6 +158,22 @@ export class AdaptiveWorkers {
   }
 }
 
+/** Follow two signals until dispose(). AbortSignal.any would keep each composite alive as long as its sources. */
+export function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSignal; dispose(): void } {
+  if (a.aborted) return { signal: a, dispose() {} };
+  if (b.aborted) return { signal: b, dispose() {} };
+  const controller = new AbortController();
+  const dispose = () => {
+    a.removeEventListener('abort', fromA);
+    b.removeEventListener('abort', fromB);
+  };
+  const fromA = () => { dispose(); controller.abort(a.reason); };
+  const fromB = () => { dispose(); controller.abort(b.reason); };
+  a.addEventListener('abort', fromA, { once: true });
+  b.addEventListener('abort', fromB, { once: true });
+  return { signal: controller.signal, dispose };
+}
+
 export interface WorkerPoolOptions extends WorkerOptions {
   signal?: AbortSignal;
   intervalMs?: number;

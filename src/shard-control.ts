@@ -274,7 +274,8 @@ if op=='m:hold' then
             local q=decode(value)
             if not q.state or q.state=='CANCELLED' then ready=false end
             if p.op=='g:rate' and (q.state=='ACTIVE' or q.state=='PAUSED') then scope=key end
-            local fair=q.fair and redis.sha1hex(encode(q.fair))
+            -- Rows from before the digest format still hold the child list.
+            local fair=type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair
             policies[#policies+1]={index=index,key=key,consumer=consumer,capacity=q.capacity,seconds=q.seconds,fair=fair,
                 start=q.start,used=q.used,hold=q.hold}
         else ready=false end

@@ -16,7 +16,7 @@ import type { QueueOptions } from './base.js';
 import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type EventBlock } from './event-block.js';
 import { BulkBatcher } from './bulk.js';
 import type { Batch } from './auto-batch.js';
-import { pollWorkers, type WorkerPoolOptions } from './workers.js';
+import { linkSignals, pollWorkers, type WorkerPoolOptions } from './workers.js';
 import { eventSignature, PayloadCodec, pooledRawFrame } from './codec.js';
 import { LegacyQueue } from './legacy.js';
 import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, copyRange, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
@@ -1087,14 +1087,22 @@ export class Queue extends LegacyQueue {
   private async readFanout(
     lane: string, groups: readonly string[], limit: number, scheduled: boolean, worker?: string, roots?: string
   ) {
-    const frames = limit < 64 ? (this.#partial ??= new PartialFrames()).frames(lane, scheduled) : undefined;
-    const rows = await this.engine.run('e:joint', {
-      lane, groups, limit, scheduled, worker, seed: randomUUID(),
-      cache: frames && Array.from(frames.keys()),
-      ...(roots ? { pages: [[lane, scheduled, [roots + '1']]], expected: 1 } : {})
-    });
+    const { rows, frames } = await this.jointRead(lane, groups, limit, scheduled, worker,
+      roots ? { pages: [[lane, scheduled, [roots + '1']]], expected: 1 } : undefined);
     if (roots && rows === 0) return null;
     return this.fanoutPage(rows, groups.length, frames);
+  }
+
+  /** One joint claim, optionally after an ACK of whole receipts in the same script. */
+  private async jointRead(
+    lane: string, groups: readonly string[], limit: number, scheduled: boolean, worker: string | undefined,
+    ack?: { pages: [string, boolean | null, string[]][]; expected: number }
+  ) {
+    const frames = limit < 64 ? (this.#partial ??= new PartialFrames()).frames(lane, scheduled) : undefined;
+    const rows = await this.engine.run('e:joint', {
+      lane, groups, limit, scheduled, worker, seed: randomUUID(), cache: frames && Array.from(frames.keys()), ...ack
+    });
+    return { rows, frames };
   }
 
   /** Read one due lane per call. A null lane means there was no ready hint on this poll. */
@@ -1231,6 +1239,35 @@ export class Queue extends LegacyQueue {
     return this.engine.run('e:jointAck', {
       lane: String(laneParam(lane)), groups, ids: fanoutReceipts(blocks, groups.length)
     });
+  }
+
+  /**
+   * Confirm intact blocks from this lane and claim more in the same Valkey call.
+   * A short ACK claims nothing: `acknowledged` then counts what was confirmed.
+   */
+  async turnFanoutBlocks(lane: LaneId, previous: readonly FanoutBlock[], limit: number, options: ConsumeEventOptions = {}):
+    Promise<{ acknowledged: number; blocks: FanoutBlock[]; fallback: boolean }> {
+    if (this.closing) throw new Error('Queue closed');
+    const groups = this.fanoutGroups;
+    if (!groups) throw new TypeError('Configure fanoutGroups on the queue');
+    const { scheduled = false, worker } = options;
+    if (typeof scheduled !== 'boolean') throw new TypeError('Expected boolean scheduled');
+    if (!Array.isArray(previous)) throw new TypeError('Expected previous blocks');
+    const key = String(laneParam(lane));
+    limit = eventLimit(limit);
+    const name = worker === undefined ? undefined : consumerName(worker);
+    const ids = previous.length ? fanoutReceipts(previous, groups.length) : [];
+    // fanoutReceipts drops repeated blocks, so count its tokens.
+    let expected = 0;
+    for (const token of ids) expected += Number(token.slice(34 * groups.length));
+    const { rows, frames } = await this.jointRead(key, groups, limit, scheduled, name,
+      expected ? { pages: [[key, null, ids]], expected } : undefined);
+    // A count instead of rows: the ACK settled this many and nothing was claimed.
+    if (expected && typeof rows === 'number' && rows >= 0) {
+      if (!Number.isInteger(rows) || rows > expected) throw new Error('Invalid fanout response');
+      return { acknowledged: rows, blocks: [], fallback: false };
+    }
+    return { acknowledged: expected, ...this.fanoutPage(rows, groups.length, frames) };
   }
 
   /** ACK the previous live receipt and claim at most one event in the same call. */
@@ -1495,9 +1532,14 @@ export class Queue extends LegacyQueue {
   ): Promise<void> {
     if (this.closing) throw new Error('Queue closed');
     const stop = this.stopWorkers ??= new AbortController();
-    const signal = options.signal ? AbortSignal.any([stop.signal, options.signal]) : stop.signal;
+    const linked = options.signal ? linkSignals(stop.signal, options.signal) : null;
+    const signal = linked?.signal ?? stop.signal;
     const poll = () => this.processEvents(lane, group, handler, options);
-    await this.track(pollWorkers(poll, { ...options, signal }, false));
+    try {
+      await this.track(pollWorkers(poll, { ...options, signal }, false));
+    } finally {
+      linked?.dispose();
+    }
   }
 
   /** Process one batch and propagate handler and ACK errors. */

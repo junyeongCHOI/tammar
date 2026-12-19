@@ -941,6 +941,7 @@ ${frameLua}
 -- Keep the packet factory within Lua's captured variable limit.
 local frameOps={countExtra,storeLease,packedLease,prefix,row,ts,expandSingles,
     parentPrefix,flushArgs,erasePackets,headers,leases,flushLeases,receiptKeys}
+local rootMint={}
 packets=function(writing)
     if packetOps and not writing then return packetOps end
     local countExtra,storeLease,packedLease,prefix,row,ts,expandSingles,

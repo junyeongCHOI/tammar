@@ -6,6 +6,7 @@ import type { Batch } from './auto-batch.js';
 import { BufferedLane, type BufferedOptions } from './buffered.js';
 import { GroupQueue } from './group-ops.js';
 import { laneParam, type LaneId } from './lane.js';
+import { linkSignals } from './workers.js';
 import {
   DEFAULT_ACK_TIMEOUT_MS,
   MAX_MS,
@@ -490,19 +491,24 @@ export class LegacyQueue extends GroupQueue {
     const { limit, timeoutMs, buffered, shard, maxPollMs = 200 } = options;
     bounded(maxPollMs, 1000);
     const stop = (this.stopWorkers ??= new AbortController()).signal;
-    const signal = options.signal ? AbortSignal.any([options.signal, stop]) : stop;
-    while (!signal.aborted && !this.closing) {
-      const group = await this.consumeScheduled(lane, limit, timeoutMs, buffered, shard);
-      if (group || signal.aborted || this.closing) return group;
-      const delay = await this.scheduleWaitMs(lane, buffered, shard, maxPollMs);
-      try {
-        await sleep(Math.max(1, delay), undefined, { signal });
-      } catch (error) {
-        if (signal.aborted && error instanceof Error && error.name === 'AbortError') return null;
-        throw error;
+    const linked = options.signal ? linkSignals(options.signal, stop) : null;
+    const signal = linked?.signal ?? stop;
+    try {
+      while (!signal.aborted && !this.closing) {
+        const group = await this.consumeScheduled(lane, limit, timeoutMs, buffered, shard);
+        if (group || signal.aborted || this.closing) return group;
+        const delay = await this.scheduleWaitMs(lane, buffered, shard, maxPollMs);
+        try {
+          await sleep(Math.max(1, delay), undefined, { signal });
+        } catch (error) {
+          if (signal.aborted && error instanceof Error && error.name === 'AbortError') return null;
+          throw error;
+        }
       }
+      return null;
+    } finally {
+      linked?.dispose();
     }
-    return null;
   }
 
   buffered(lane: LaneId, options: BufferedOptions = {}): BufferedLane {

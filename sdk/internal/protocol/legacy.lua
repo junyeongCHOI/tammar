@@ -11,6 +11,9 @@ local singleRoute
 local A=p.dispatch and KEYS[#KEYS-2]
 local freed=false
 local publishEpoch,verifiedLane
+
+return (function()
+
 local function wake(bodies,state,history,dead,knownSize)
     if (knownSize or call('HLEN',bodies))>0 then return end
     if op=='e:pack' and not p.separate and call('HLEN',S)==0 then call('HSET',S,'#bin',2) end
@@ -52,27 +55,37 @@ end
 local function fairField(parent,child)
     return parent..'\000'..child
 end
+-- Each fair parent on a lane needs exactly one child on that lane. Probe the lane's other
+-- keys for child budgets so the cost follows the lane's keys, not the parent's child count.
 local function fairFields(names,rows,indexed)
-    local present,extra
+    local parents,probes={},{}
     for i,key in ipairs(names) do
         local raw=rows[indexed and key or i]
         if raw and string.find(raw,'"fair":',1,true) then
-            if not present then
-                present,extra={},{}
-                for _,name in ipairs(names) do present[name]=true end
+            parents[#parents+1]=key
+            for _,other in ipairs(names) do
+                if other~=key then probes[#probes+1]=fairField(key,string.sub(other,2)) end
             end
-            local match
-            for _,child in ipairs(decode(raw).fair) do
-                if present['q'..child] then
-                    if match then return {'\000'} end
-                    match=child
-                end
-            end
-            if not match then return {'\000'} end
-            extra[#extra+1]=fairField(key,match)
         end
     end
-    return extra
+    local extra,values,per={},{},#names-1
+    if #probes>0 then
+        local found={}
+        for i=1,#probes,512 do
+            local page=call('HMGET',G,unpack(probes,i,math.min(#probes,i+511)))
+            for j=1,#page do found[i+j-1]=page[j] end
+        end
+        for j=1,#parents do
+            for i=(j-1)*per+1,j*per do
+                if found[i] then
+                    if extra[j] then return {'\000'},{false} end
+                    extra[j],values[j]=probes[i],found[i]
+                end
+            end
+            if not extra[j] then return {'\000'},{false} end
+        end
+    elseif #parents>0 then return {'\000'},{false} end
+    return extra,values
 end
 -- Within one script, identical balances stay identical when every lane charges
 -- the same keys. Keep one calculation and write the result to every key.
@@ -150,18 +163,15 @@ local function loadBudgets(hints,plain,linksOnly)
         end
     end
     if hasFair and op~='g:maintain' then
-        fields={}
+        local count=0
         for _,names in pairs(lists) do
-            local extra=fairFields(names,rows,true)
-            for _,key in ipairs(extra or {}) do
+            local extra,values=fairFields(names,rows,true)
+            for i,key in ipairs(extra) do
                 names[#names+1]=key
-                if rows[key]==nil then fields[#fields+1]=key; rows[key]=true end
+                rows[key]=values[i]
             end
-            if #fields>1024 then return end
-        end
-        if #fields>0 then
-            local raw=call('HMGET',G,unpack(fields))
-            for i,key in ipairs(fields) do rows[key]=raw[i] end
+            count=count+#extra
+            if count>1024 then return end
         end
     end
     if not plain and budgetCount>=8 and not paused then
@@ -201,15 +211,9 @@ local function policies(lane,admission)
         fairEnabled=not not rows[marker]
         names[marker],rows[marker]=nil,nil
     end
-    local extra=admission and fairEnabled and fairFields(names,rows,false)
-    if extra then
-        for i=1,#extra,512 do
-            local page=call('HMGET',G,unpack(extra,i,math.min(#extra,i+511)))
-            for j=1,#page do
-                local at=n+i+j-1
-                names[at]=extra[i+j-1]; rows[at]=page[j]
-            end
-        end
+    if admission and fairEnabled then
+        local extra,values=fairFields(names,rows,false)
+        for i,key in ipairs(extra) do names[n+i],rows[n+i]=key,values[i] end
     end
     return names,rows
 end
@@ -1240,17 +1244,23 @@ if string.sub(op,1,2)=='g:' then
         end
         if #remove>0 then call('HDEL',G,unpack(remove)) end
     end
-    local function saveFair(key,q)
-        local base,extra=divide(q.capacity,#q.fair)
+    -- Claims decode the parent row, so it keeps a digest and 'f'..key keeps the children.
+    -- Rows written before this change still hold the list itself.
+    local function fairChildren(key,q)
+        if type(q.fair)=='table' then return q.fair end
+        return q.fair and decode(call('HGET',G,'f'..key))
+    end
+    local function saveFair(key,q,children)
+        local base,extra=divide(q.capacity,#children)
         local fields={}
-        for i,child in ipairs(q.fair) do
+        for i,child in ipairs(children) do
             local field=fairField('q'..key,child)
             local rank=p.shardIndex
             if p.layout and string.sub(p.layout,1,3)=='v2-' then
                 local origin=tonumber(string.sub(redis.sha1hex(field),1,8),16)%p.shards
                 rank=(rank-origin)%p.shards
             end
-            local budget={fairBase=base,fairExtra=extra,fairRank=i-1,fairCount=#q.fair,
+            local budget={fairBase=base,fairExtra=extra,fairRank=i-1,fairCount=#children,
                 fairShard=rank,fairShards=p.shards,capacity='0',seconds=q.seconds,used='0'}
             fields[#fields+1]=field
             fields[#fields+1]=encode(budget)
@@ -1412,7 +1422,8 @@ if string.sub(op,1,2)=='g:' then
             local children=nullable(p.children)
             if not q or not q.capacity then return invalid('Fair consumption requires a finite shared quota') end
             if q.state=='CANCELLED' then return invalid('Group cancelled') end
-            if encode(children or false)==encode(q.fair or false) then return 'true' end
+            local digest=children and redis.sha1hex(encode(children))
+            if digest==(type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair) then return 'true' end
             local keep={}
             for _,child in ipairs(children or {}) do
                 local row=policy(child)
@@ -1423,13 +1434,13 @@ if string.sub(op,1,2)=='g:' then
                 return invalid('Fair consumption permissions required')
             end
             preserveFairWindow(q,p.fairHold)
-            local previous=q.fair
-            q.fair=children
+            local previous=fairChildren(key,q)
+            q.fair=digest
             if children then
                 -- Piggyback this marker on existing reads to skip child checks in other namespaces.
-                call('HSET',G,'#fair','1')
-                saveFair(key,q)
-            end
+                call('HSET',G,'#fair','1','f'..key,encode(children))
+                saveFair(key,q,children)
+            else call('HDEL',G,'f'..key) end
             clearFair(key,previous,keep)
             q.reserve=0
             savePolicy(key,q)
@@ -1554,10 +1565,10 @@ end
                 if #members==0 then call('HDEL',C,field) else call('HSET',C,field,encode(members)) end
                 call('HDEL',C,'n:'..lane..':'..p.name,'g:'..identity,'f:'..identity)
             else
-                clearFair(key,policy(key).fair)
+                clearFair(key,fairChildren(key,policy(key)))
                 if op=='g:delete' then clearRetention('g:'..key) end
                 call('ZREM',GT,key)
-                call('HDEL',G,'q'..key,'n'..key,'z'..key)
+                call('HDEL',G,'q'..key,'n'..key,'z'..key,'f'..key)
             end
             return 'true'
         end
@@ -1627,7 +1638,11 @@ end
             for k in pairs(existing) do if not nextKeys[k] then edit(k,-1) end end
             for k in pairs(nextKeys) do if not existing[k] then edit(k,1) end end
             call('HDEL',G,'o'..lane)
-            if p.change then call('HSET',G,'l'..lane,encode(keys),'#policy',p.change)
+            -- A missing link reads as no keys. createLane keeps '{}' to catch a conflicting redeclaration.
+            if #keys==0 and op~='g:lane' then
+                call('HDEL',G,'l'..lane)
+                if p.change then call('HSET',G,'#policy',p.change) end
+            elseif p.change then call('HSET',G,'l'..lane,encode(keys),'#policy',p.change)
             else call('HSET',G,'l'..lane,encode(keys)) end
             parkLane(lane,keys)
             return 'true'
@@ -1677,7 +1692,7 @@ end
                 end
                 q.start=nil; q.used='0'
             end
-            if resetFair then saveFair(key,q) end
+            if resetFair then saveFair(key,q,fairChildren(key,q)) end
         elseif op~='g:state' then return invalid('Unknown group operation') end
         if op=='g:state' or resume then
             q.state=resume and 'ACTIVE' or p.state
@@ -2421,3 +2436,4 @@ local reply=execute()
 idle(LB,L,LR,idx(2))
 if p.leaseClock and type(reply)=='table' and #reply>0 then reply[#reply+1]=now end
 return reply
+end)()

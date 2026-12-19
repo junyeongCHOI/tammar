@@ -65,30 +65,34 @@ impl DistributedQueue {
 
         Ok(())
     }
-    pub(super) fn handle(&self, mut v: Value) -> Result<String> {
+    pub(super) fn handle(&self, v: Value) -> Result<String> {
         let mut all = self.0.handles.lock().unwrap();
-        if all.len() >= 1024 && all.len().is_multiple_of(256) {
-            let clock = now();
-            all.retain(|_, r| r["until"].as_i64().is_none_or(|t| clock < t));
-        }
         if all.len() >= 16384 {
-            return Err("Release or settle more claims".into());
+            return Err("Close unused buffered lanes or worker controllers".into());
         }
         let token = Uuid::new_v4().to_string();
-        if let Some(n) = v["due"].as_i64() {
-            v["until"] = json!(n + 60000);
-        }
         all.insert(token.clone(), v);
         Ok(token)
     }
+    // Claim tokens carry their own state, so an unsettled claim keeps nothing in the registry.
+    pub(super) fn seal(&self, mut v: Value) -> String {
+        v["q"] = json!(self.owner());
+        v.to_string()
+    }
     pub(super) fn resolve(&self, v: &Value) -> Result<Value> {
-        self.0
-            .handles
-            .lock()
-            .unwrap()
-            .get(text(&v["$handle"])?)
-            .cloned()
-            .ok_or_else(|| "Unknown claim".into())
+        let token = text(&v["$handle"])?;
+        if token.starts_with('{') {
+            let state: Value = serde_json::from_str(token)?;
+            if state["q"] == self.owner() {
+                return Ok(state);
+            }
+        } else if let Some(state) = self.0.handles.lock().unwrap().get(token) {
+            return Ok(state.clone());
+        }
+        Err("Unknown claim".into())
+    }
+    fn owner(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
     }
     pub(super) fn release_handle(&self, v: &Value) {
         if let Some(h) = v["$handle"].as_str() {

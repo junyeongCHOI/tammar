@@ -298,9 +298,6 @@ impl DistributedQueue {
             }
             p["block"] = block;
             let ok = number(self.node(owner)?.execute("l:settle", p, &[], INDEXES)?)? > 0;
-            if !item {
-                self.release_handle(&a[0]);
-            }
             return Ok(json!(ok));
         }
         let multi = op == "ackBatch";
@@ -468,9 +465,6 @@ impl DistributedQueue {
                 p["tokens"] = Value::Array(tokens);
                 let mut r = rows(q.execute("l:get", p.clone(), &[], INDEXES)?)?;
                 if p.get("prev").is_some() {
-                    if block {
-                        self.release_handle(prev);
-                    }
                     p.as_object_mut().ok_or(INVALID)?.remove("prev");
                     let state = number(take(&mut r, 0))?;
                     ack = state != 0;
@@ -514,7 +508,7 @@ impl DistributedQueue {
                     }
                 }
                 result.value = if block {
-                    let h=self.handle(json!({"block":{"b":meta["b"],"i":meta["i"],"r":meta["r"]},"count":items.len(),"due":meta["due"],"buffer":cfg["buffer"]}))?;
+                    let h=self.seal(json!({"block":{"b":meta["b"],"i":meta["i"],"r":meta["r"]},"count":items.len(),"buffer":cfg["buffer"]}));
                     let v = json!({"$handle":h,"count":items.len(),"eventIds":items,"payloads":payloads,"blockId":meta["b"],"first":meta["i"],"receipt":meta["r"],"expiresAt":date(meta["exp"].as_i64()),"ackDueAt":date(meta["due"].as_i64()),"scheduledAt":date(meta["at"].as_i64()),"shard":meta["s"]});
                     if op == "claim" {
                         json!({"block":v,"clockMs":number(take(&mut r,2))?})

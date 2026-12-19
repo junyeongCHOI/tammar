@@ -191,6 +191,11 @@ local singleRoute
 local A=p.dispatch and KEYS[#KEYS-2]
 local freed=false
 local publishEpoch,verifiedLane
+`;
+
+// Lua 5.1 walks the open upvalue list for every captured local. Nesting the rest of the
+// script makes this context an upvalue, which closures copy directly.
+const commonHelpers = String.raw`
 local function wake(bodies,state,history,dead,knownSize)
     if (knownSize or call('HLEN',bodies))>0 then return end
     if op=='e:pack' and not p.separate and call('HLEN',S)==0 then call('HSET',S,'#bin',2) end
@@ -224,6 +229,8 @@ function script(suffix: string, sharded = false) {
   const cleanup = suffix === legacyLua ? 'idle(LB,L,LR,idx(2))' : 'idle(B,S,H)';
   const text = [
     common,
+    'return (function()',
+    commonHelpers,
     suffix === eventLua ? directAck + sharedAck + idleDispatch : '',
     groupBudgetLua,
     retentionValidation,
@@ -238,6 +245,7 @@ function script(suffix: string, sharded = false) {
     cleanup,
     "if p.leaseClock and type(reply)=='table' and #reply>0 then reply[#reply+1]=now end",
     'return reply',
+    'end)()',
   ].join('\n').replace(/^[ \t]+$/gm, '');
   return { text, sha: createHash('sha1').update(text).digest('hex') };
 }

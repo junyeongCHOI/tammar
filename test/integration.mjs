@@ -125,3 +125,79 @@ test('partial reads across packed frames preserve every body and receipt', async
   }
   assert.equal(await q.consumeEvent(1, 'g'), null)
 })
+
+// Each publish of 1,000 leaves a 40-event frame, so pages cross frame boundaries.
+async function fanoutQueue(t, groups, total, options = {}) {
+  const q = open(t, { fanoutGroups: groups, completionGraceMs: 0, ...options })
+  for (const g of groups) await q.createConsumerGroup(1, g)
+  const payloads = new Map()
+  for (let sent = 0; sent < total; sent += 1000) {
+    const events = Array.from({ length: Math.min(1000, total - sent) }, () => job({ payload: randomBytes(24) }))
+    assert.equal(await q.publishEvents(1, events), events.length)
+    for (const e of events) payloads.set(e.eventId, e.payload)
+  }
+  return { q, payloads }
+}
+
+function take(blocks, groups, payloads, receipts) {
+  let count = 0
+  for (const block of blocks) {
+    for (let i = 0; i < block.count; i++) {
+      assert.deepEqual(block.payload(i), payloads.get(block.eventId(i)))
+      assert.ok(payloads.delete(block.eventId(i)))
+      for (let g = 0; g < groups.length; g++) {
+        const receipt = block.receipt(g, i)
+        assert.equal(receipt[14], '8')
+        assert.ok(!receipts.has(receipt))
+        receipts.add(receipt)
+      }
+    }
+    count += block.count
+  }
+  return count
+}
+
+test('joint fanout pages deliver every original once with distinct receipts', async t => {
+  for (const [width, limit] of [[3, 64], [3, 100], [16, 1000], [2, 10]]) {
+    const groups = Array.from({ length: width }, (_, i) => 'g' + i)
+    const { q, payloads } = await fanoutQueue(t, groups, 2100)
+    const receipts = new Set()
+    for (;;) {
+      const { blocks, fallback } = await q.consumeFanoutBlocks(1, limit)
+      assert.equal(fallback, false)
+      if (!blocks.length) break
+      const count = take(blocks, groups, payloads, receipts)
+      assert.ok(count <= limit)
+      assert.equal(await q.ackFanoutBlocks(1, blocks), count)
+    }
+    assert.equal(payloads.size, 0)
+  }
+})
+
+test('a fanout turn confirms intact blocks and claims in one call', async t => {
+  const groups = ['a', 'b', 'c']
+  const { q, payloads } = await fanoutQueue(t, groups, 1500)
+  const receipts = new Set()
+  let previous = []
+  for (;;) {
+    const expected = previous.reduce((sum, b) => sum + b.count, 0)
+    const { acknowledged, blocks, fallback } = await q.turnFanoutBlocks(1, [...previous, ...previous], 64)
+    assert.equal(fallback, false)
+    assert.equal(acknowledged, expected)
+    if (!blocks.length) break
+    assert.ok(take(blocks, groups, payloads, receipts) <= 64)
+    previous = blocks
+  }
+  assert.equal(payloads.size, 0)
+
+  // A block settled in part is not intact. The turn reports a short count and claims nothing.
+  const rest = await fanoutQueue(t, groups, 300)
+  const { blocks } = await rest.q.consumeFanoutBlocks(1, 128)
+  const claimed = blocks.reduce((sum, b) => sum + b.count, 0)
+  assert.equal(await rest.q.ackEvent(1, 'b', blocks[0].receipt(1, 0)), true)
+  const turn = await rest.q.turnFanoutBlocks(1, blocks, 100)
+  assert.deepEqual(turn.blocks, [])
+  assert.ok(turn.acknowledged < claimed)
+  const left = await rest.q.consumeFanoutBlocks(1, 1000)
+  assert.equal(left.blocks.reduce((sum, b) => sum + b.count, 0), 300 - claimed)
+})

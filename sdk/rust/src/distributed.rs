@@ -606,3 +606,5 @@ fn now() -> i64 {
 }
 mod s3;
 mod single;
+#[cfg(test)]
+mod tests;

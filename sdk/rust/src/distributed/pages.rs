@@ -84,8 +84,7 @@ impl DistributedQueue {
                 .map(|r| marker(data, &r.payload))
                 .collect::<Result<Vec<_>>>()?;
             let events: Vec<_> = group.iter().map(|r| r.id).collect();
-            let token = self
-                .handle(json!({"lane":l,"group":name,"ids":receipts,"due":head.ack_due_at_ms}))?;
+            let token = self.seal(json!({"lane":l,"group":name,"ids":receipts}));
             out.push(json!({"$handle":token,"count":group.len(),"type":head.kind.as_ref(),"attempt":head.attempt,"scheduledAt":date(head.scheduled_at_ms),"expiresAt":date(head.expires_at_ms),"ackDueAt":date(Some(head.ack_due_at_ms)),"eventIds":events,"receipts":receipts,"payloads":payloads}));
             first = end;
         }
@@ -107,9 +106,6 @@ impl DistributedQueue {
         } else {
             self.settle(l, name, all.into_iter(), None)?
         };
-        for b in list(blocks)? {
-            self.release_handle(b)
-        }
         Ok((n, expected))
     }
     fn ack_pages(&self, name: &str, pages: &Value) -> Result<(usize, usize)> {
@@ -271,9 +267,7 @@ impl DistributedQueue {
                 .iter()
                 .map(|e| marker(data, &e.payload))
                 .collect::<Result<Vec<_>>>()?;
-            let handle = self.handle(
-                json!({"lane":l,"joint":format!("{roots}{n}"),"count":n,"due":first.ack_due_at_ms}),
-            )?;
+            let handle = self.seal(json!({"lane":l,"joint":format!("{roots}{n}"),"count":n}));
             blocks.push(json!({"$handle":handle,"count":n,"payloads":payloads,"type":first.kind.as_ref(),"attempt":first.attempt,
                 "eventIds":live.iter().map(|e|e.id).collect::<Vec<_>>(),"ackDueAt":date(Some(first.ack_due_at_ms)),"receipts":receipts,
                 "scheduledAt":live.iter().map(|e|date(e.scheduled_at_ms)).collect::<Vec<_>>(),
@@ -303,9 +297,6 @@ impl DistributedQueue {
                     &[],
                 )?)?;
             }
-        }
-        for b in list(blocks)? {
-            self.release_handle(b)
         }
         Ok((count, expected))
     }
@@ -461,7 +452,6 @@ impl DistributedQueue {
             .iter()
             .map(|r| text(&r[0]))
             .collect::<Result<_>>()?;
-        self.release_handle(b);
         Ok(
             json!({"acknowledged":acknowledged,"fallback":false,"event":{"eventId":b["eventIds"][0],"payload":b["payloads"][0],"attempt":b["attempt"],"type":b["type"],"receipt":receipts.join(""),"receipts":receipts,"ackDueAt":b["ackDueAt"],"scheduledAt":b["scheduledAt"][0],"expiresAt":b["expiresAt"][0]}}),
         )

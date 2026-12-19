@@ -379,7 +379,7 @@ local function packedLease(v,entry,key,ids,policies,index,remaining,limit,batch,
     if not solo then
         local common=packetOps.sharedLease(ids,policies)
         local f={body=key,groups=not common and {},ex=expiry,clock=common and clock}
-        local roots,deadline=packetOps.grant(f,ids,policies,index,batch,entry,0,n)
+        local roots,deadline=packetOps.grant(f,ids,policies,batch,entry,0,n)
         local j=#batch.fields
         batch.fields[j+1]='P:'..key
         if common then
@@ -405,7 +405,7 @@ local function packedLease(v,entry,key,ids,policies,index,remaining,limit,batch,
         local worker=p.workers and p.workers[p.offset+1] or p.worker
         workerField=worker and ',"worker":'..encode(worker) or ''
     end
-    local root=receipt or packetOps.jointRoot(p.seed..':'..index..':',1)
+    local root=receipt or packetOps.jointRoot()
     local due=now+(receipt and policies or policies[1]).ackTimeoutMs
     local lease='"root":"'..root..'","due":'..due
     local record=sub(v,1,endpoint-3)..'{'..lease..workerField..'}\n'..sub(v,endpoint+1)

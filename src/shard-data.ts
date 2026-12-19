@@ -351,7 +351,8 @@ export abstract class ShardData {
           p.seed = this.tags[shard] + p.seed.slice(2);
           const page = await this.local(shard, op, p, [], indexes);
           if (p.pages) {
-            if (page === 0 || (dispatch && typeof page === 'number')) return page;
+            // A short ACK claims nothing. Its count can be partial for several blocks.
+            if (typeof page === 'number' && (dispatch || page >= 0)) return page;
             p.pages = p.expected = undefined;
           }
           if (page === -11 && p.probe && count === 1) return page;

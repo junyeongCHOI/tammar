@@ -88,6 +88,31 @@ test('two clients share one exact claim limit across immediate and scheduled lan
   assert.equal(pending.size, 0)
 })
 
+test('fair consumption splits a shared limit and holds lanes without exactly one child', async t => {
+  const q = open(t)
+  const [alpha, beta, gamma] = ['customer:alpha', 'customer:beta', 'customer:gamma']
+  await q.setQuota(key, 2147483647, 101)
+  for (const child of [alpha, beta, gamma]) await q.createGroup(child)
+  const lanes = [[10, [alpha]], [20, [beta]], [30, []], [40, [alpha, beta]], [50, [gamma]]]
+  for (const [lane, children] of lanes) {
+    await q.setLaneQuotas(lane, [key])
+    await q.setLaneGroups(lane, children)
+    await q.createConsumerGroup(lane, group)
+    assert.equal(await q.publishEvents(lane, Array.from({ length: 120 }, () => job())), 120)
+  }
+  // Without charges, replacing a child applies at once.
+  await q.configureFairConsume(key, [alpha, gamma])
+  await q.configureFairConsume(key, [alpha, beta])
+  async function drain(lane) {
+    let n = 0
+    for (let rows; (rows = await q.consumeEvents(lane, group, 64)).length; n += rows.length)
+      assert.equal(await q.ackEvents(lane, group, rows.map(r => r.receipt)), rows.length)
+    return n
+  }
+  assert.deepEqual([await drain(30), await drain(40), await drain(50)], [0, 0, 0])
+  assert.deepEqual([await drain(10), await drain(20)].sort(), [50, 51])
+})
+
 test('an archive checkpoint survives a lost upload reply and prevents a second write', async t => {
   const name = namespace()
   const event = job()
@@ -127,4 +152,29 @@ test('an archive checkpoint survives a lost upload reply and prevents a second w
   const row = await peer.consumeEvent(1, 'other')
   assert.equal(row.eventId, event.eventId)
   assert.equal(await peer.ackEvent(1, 'other', row.receipt), true)
+})
+
+test('detached lanes leave no binding behind in the group index', async t => {
+  const { Redis } = await import('ioredis')
+  const redis = new Redis('redis://127.0.0.1:6379')
+  t.after(() => redis.disconnect())
+  const name = namespace()
+  const queue = open(t, name)
+  await queue.createGroup('campaign:1')
+  await queue.setQuota(key, 1, 1000)
+  const fields = async () => (await redis.hkeys(`{tammar:${name}}:groups`)).filter(field => /^l\d/.test(field)).sort()
+  for (let lane = 1; lane <= 50; lane++) {
+    await queue.attachGroup(lane, 'campaign:1')
+    await queue.setLaneQuotas(lane, [key])
+    await queue.detachGroup(lane, 'campaign:1')
+    await queue.setLaneQuotas(lane, [])
+  }
+  assert.deepEqual(await fields(), [])
+  // An explicit empty lane still rejects a conflicting second declaration.
+  await queue.createLane(99, [])
+  await queue.createLane(99, [])
+  await assert.rejects(queue.createLane(99, [key]), /Conflicting/)
+  await queue.attachGroup(1, 'campaign:1')
+  assert.deepEqual(await queue.laneGroups(1), ['campaign:1'])
+  assert.deepEqual(await fields(), ['l1', 'l99'])
 })

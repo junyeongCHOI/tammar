@@ -24,6 +24,7 @@ Use the original UUID and identical content for publish retries. By default, Tam
 - [Delivery guarantees and recovery](https://github.com/junyeongCHOI/tammar/blob/main/docs/reliability.md)
 - [Shared rate limits](https://github.com/junyeongCHOI/tammar/blob/main/docs/fairness.md)
 - [S3 archive policies](https://github.com/junyeongCHOI/tammar/blob/main/docs/archive.md)
+- [Saving waiting jobs to S3](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md#saving-waiting-jobs-to-s3)
 - [Amazon ElastiCache Serverless for Valkey](https://github.com/junyeongCHOI/tammar/blob/main/docs/elasticache.md)
 - [Security](https://github.com/junyeongCHOI/tammar/blob/main/SECURITY.md)
 - [Benchmarks](https://github.com/junyeongCHOI/tammar#benchmarks) — Local burst tests through the final acknowledgment. The SDK comparison used one Valkey server, one publisher and one consumer. The four-shard Rust run used four of each. Every container was limited to 1 vCPU and 1 GiB.

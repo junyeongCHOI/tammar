@@ -6,9 +6,10 @@ rust-version = "1.89"
 description = "Native Valkey job queues with scheduled delivery, per-subscriber ACKs and packed Zstandard batches"
 keywords = ["valkey", "job-queue", "scheduling", "workers", "zstd"]
 categories = ["database", "concurrency"]
+license = "MIT"
 repository = "https://github.com/junyeongCHOI/tammar"
 readme = "rust/README.md"
-include = ["rust/**", "internal/protocol/*.lua", "Cargo.toml"]
+include = ["rust/**", "internal/protocol/*.lua", "Cargo.toml", "LICENSE"]
 
 [lib]
 path = "rust/src/lib.rs"

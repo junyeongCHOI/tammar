@@ -41,13 +41,20 @@ var (
 	scratch = sync.Pool{New: func() any { return new([]byte) }}
 )
 
-func (q *Client) encodeFrame(events []Event) []byte {
-	size := 20 + len(events)*4
+// Stop at either frame limit. A large payload need not force all the other
+// events in the publication onto the individual-message path.
+func (q *Client) encodeFrame(events []Event) ([]byte, int) {
+	size := 20
 	for i := range events {
-		size += len(events[i].Payload)
-	}
-	if size > maxBytes {
-		return nil
+		next := size + 4 + len(events[i].Payload)
+		if next > maxBytes {
+			if i == 0 {
+				return nil, 0
+			}
+			events = events[:i]
+			break
+		}
+		size = next
 	}
 	// Reserve the envelope up front so incompressible frames need no second copy.
 	b := make([]byte, size+18)
@@ -62,7 +69,7 @@ func (q *Client) encodeFrame(events []Event) []byte {
 		be.PutUint32(raw[off:], uint32(len(body)))
 		off += 4 + copy(raw[off+4:], body)
 	}
-	return q.envelope(raw, b)
+	return q.envelope(raw, b), len(events)
 }
 
 func (q *Client) envelope(raw, b []byte) []byte {
@@ -105,7 +112,8 @@ func (q *Client) envelope(raw, b []byte) []byte {
 	return b
 }
 
-// All bodies returned to the caller own writable storage.
+// Individual bodies own writable storage. Frame decoding may retain an
+// immutable view of the wire data until the requested bodies are copied.
 func decodeBody(w []byte, encoded, shared bool, budget *int) ([]byte, error) {
 	if !encoded || (!shared && !bytes.HasPrefix(w, []byte(magic))) {
 		if len(w) > maxBytes || len(w) > *budget {
@@ -126,6 +134,9 @@ func decodeBody(w []byte, encoded, shared bool, budget *int) ([]byte, error) {
 	if w[9] != 1 {
 		if len(raw) != size || (shared && w[9] != 2) || (!shared && (w[9] != 0 || !bytes.HasPrefix(raw, []byte(magic)))) {
 			return nil, errFrame
+		}
+		if shared {
+			return raw, nil
 		}
 		return bytes.Clone(raw), nil
 	}
@@ -160,14 +171,17 @@ func oneFrame(raw []byte, start int) bool {
 	return false
 }
 
-func unpack(m message, budget *int) ([][]byte, error) {
+func unpack(m message, budget *int, readOnly bool) ([][]byte, error) {
 	wire, err := m.AsBytes()
 	if err != nil {
 		return nil, err
 	}
-	return decodeFrame(wire, budget)
+	return frameBodies(wire, budget, readOnly)
 }
 func decodeFrame(wire []byte, budget *int) ([][]byte, error) {
+	return frameBodies(wire, budget, false)
+}
+func frameBodies(wire []byte, budget *int, readOnly bool) ([][]byte, error) {
 	raw, err := decodeBody(wire, true, true, budget)
 	if err != nil || len(raw) < 20 || be.Uint32(raw) != 1 || be.Uint32(raw[4:]) != 0 || be.Uint32(raw[8:]) != 17 || be.Uint32(raw[16:]) != 1 {
 		return nil, errFrame
@@ -175,6 +189,9 @@ func decodeFrame(wire []byte, budget *int) ([][]byte, error) {
 	n := int(be.Uint32(raw[12:]))
 	if n < 1 || n > 64 {
 		return nil, errFrame
+	}
+	if !readOnly && wire[9] == 2 {
+		raw = bytes.Clone(raw)
 	}
 	bodies := make([][]byte, n)
 	raw = raw[20:]

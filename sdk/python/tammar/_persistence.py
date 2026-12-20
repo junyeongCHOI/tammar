@@ -16,7 +16,7 @@ from uuid import uuid4
 import orjson
 
 from ._archive import _LIMIT, _bounded, _decode, _status
-from ._codec import _ARRAY, _U32, Codec, _uuid
+from ._codec import _ARRAY, _U32, Codec, _uuids
 from ._protocol import UUID, number
 
 _MIB = 1 << 20
@@ -27,6 +27,7 @@ _PROGRESS = ("persist:restoring",)
 _NONE = -1
 _LOST = object()
 _BASE = re.compile(r"\d+\|[01]\|")
+_NON_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
@@ -142,6 +143,25 @@ class S3PersistenceStore:
 
     async def delete(self, key):
         await asyncio.to_thread(self._send, "delete_object", key)
+
+    def _delete_many(self, keys):
+        # DeleteObjects serializes keys as XML 1.0. Never change a key to make it fit.
+        if _NON_XML.search(self.prefix) or any(map(_NON_XML.search, keys)):
+            return False
+        delete = getattr(self._connect(), "delete_objects", None)
+        if not callable(delete):
+            return False
+        objects = [{"Key": self.prefix + key} for key in keys]
+        try:
+            reply = delete(Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True})
+        except Exception as error:
+            if isinstance(error, NotImplementedError) or _status(error) in (405, 501):
+                return False
+            raise
+        # A successful HTTP status can still include per-key failures.
+        if errors := reply.get("Errors"):
+            raise RuntimeError("S3 delete failed: " + errors[0].get("Code", "unknown"))
+        return True
 
 
 class _Draft:
@@ -354,7 +374,7 @@ def _object_items(data, limit):
         parts = unpack(body)
         if type(first) is not int or first < 0 or first + n != len(parts) or not isinstance(kind, str):
             raise ValueError("Invalid persistence object")
-        uids = [_uuid(ids[k:k + 16]) if w == 16 else ids[k:k + w].decode("latin-1") for k in range(0, len(ids), w)]
+        uids = _uuids(ids) if w == 16 else [ids[k:k + w].decode("latin-1") for k in range(0, len(ids), w)]
         if not all(UUID.fullmatch(uid) for uid in uids):
             raise ValueError("Invalid job ID")
         source = sources[src - 1] if type(src) is int and 1 <= src <= len(sources) else None
@@ -631,6 +651,7 @@ class _Shard:
     async def _recover(self):
         # A packet's subscriptions can be saved in different objects. Find every copy before restoring any.
         ensured, plan, later, cached, budget = set(), _Plan(), [], {}, 64 * _MIB
+        single = None
         for key in self.recovery:
             granted, _ = await self._lease()
             if not granted:
@@ -646,7 +667,10 @@ class _Shard:
                 continue
             # A planned packet can reach subscriptions listed only in a later object.
             await _ensure(self.q, items[0], ensured)
-            if len(data) <= budget:
+            if len(self.recovery) == 1:
+                # No other subscription copy can change this object's plan.
+                single = items
+            elif len(data) <= budget:
                 budget -= len(data)
                 cached[key] = data
             plan.add(key, items)
@@ -656,13 +680,14 @@ class _Shard:
                 return self._reset()
             if await self._run("p:progress", _PROGRESS, field=key) == b"+":
                 continue
-            data = cached.pop(key, None) or await _bounded(self.s["store"].get, key)
-            items = None
-            try:
-                items = data and await asyncio.to_thread(_object_items, data, self.q._codec.limit)
-            except Exception as error:
-                # Retrying cannot repair a damaged object. Report it and restore the rest.
-                await self.q._report(_damaged(f"Skipped damaged persistence object {key}", error))
+            items = single
+            if items is None:
+                data = cached.pop(key, None) or await _bounded(self.s["store"].get, key)
+                try:
+                    items = data and await asyncio.to_thread(_object_items, data, self.q._codec.limit)
+                except Exception as error:
+                    # Retrying cannot repair a damaged object. Report it and restore the rest.
+                    await self.q._report(_damaged(f"Skipped damaged persistence object {key}", error))
             # An object holding packets that a later object restores finishes after it.
             waits = items and await _restore_object(self.q, self.shard, key, items, ensured, plan)
             plan.restored.add(key)
@@ -855,8 +880,19 @@ class _Shard:
         self.names = None
 
     async def _remove(self, keys):
+        store = self.s["store"]
+        # Respect custom delete hooks and clients supporting only single-key deletes.
+        if (len(keys) > 1 and isinstance(store, S3PersistenceStore)
+                and getattr(store.delete, "__func__", None) is S3PersistenceStore.delete):
+            for i in range(0, len(keys), 1000):
+                batch = keys[i:i + 1000]
+                if len(batch) == 1 or not await _bounded(store._delete_many, batch, timeout=30):
+                    keys = keys[i:]
+                    break
+            else:
+                return
         for i in range(0, len(keys), 16):
-            await asyncio.gather(*(_bounded(self.s["store"].delete, key, timeout=30) for key in keys[i:i + 16]))
+            await asyncio.gather(*(_bounded(store.delete, key, timeout=30) for key in keys[i:i + 16]))
 
 
 class Persistence:

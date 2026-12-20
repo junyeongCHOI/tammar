@@ -32,10 +32,18 @@ pub struct QueueHooks {
 
 #[derive(Clone)]
 pub struct DistributedQueue(Arc<Core>);
+type Assignments = Arc<Mutex<(Vec<u8>, Option<Instant>)>>;
+#[derive(Clone, Copy)]
+enum Settlement<'a> {
+    Ack,
+    // Plain ACKs accept replays during grace. A turn must only count new ACKs.
+    Turn,
+    Fail(&'a str),
+}
 struct Core {
     t: Arc<Topology>,
     member: Mutex<Option<Member>>,
-    assignments: Mutex<(Vec<u8>, Option<Instant>)>,
+    assignments: Assignments,
     cursor: AtomicUsize,
     recent_write: AtomicUsize,
     write: AtomicUsize,
@@ -181,7 +189,7 @@ impl DistributedQueue {
             persist,
             retention_enabled,
             member: Mutex::new(member),
-            assignments: Mutex::new((assigned, None)),
+            assignments: Arc::new(Mutex::new((assigned, None))),
             cursor: AtomicUsize::new(0),
             recent_write: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
@@ -192,6 +200,11 @@ impl DistributedQueue {
             archives: Mutex::new(0),
         }));
         if refresh {
+            for node in &q.0.t.nodes {
+                if let Some(p) = &mut node.lock().unwrap().placement {
+                    p.assignments = Some(q.0.assignments.clone());
+                }
+            }
             q.refresh_assignment()?;
             q.spawn(lease / 3, false, |q| q.refresh_assignment().map(drop))?;
         }
@@ -422,6 +435,9 @@ impl DistributedQueue {
         if ttl_ms.is_some_and(|n| n == 0 || n > MAX_MS) {
             return Err("Invalid TTL".into());
         }
+        if self.n() == 1 {
+            return self.node(0)?.publish_events(lane, events, ttl_ms);
+        }
         let i = owner(events[0].id, self.n());
         if events.iter().all(|e| owner(e.id, self.n()) == i) {
             return self.node(i)?.publish_events(lane, events, ttl_ms);
@@ -502,9 +518,24 @@ impl DistributedQueue {
     ) -> Result<(Vec<Delivery>, i64)> {
         check_name(group)?;
         limit(n)?;
-        let order = self.poll_order(read.read_shard, (n == 1 && !timed).then_some(read.scheduled))?;
-        for id in order {
+        let order = self.poll_order(
+            read.read_shard,
+            (n == 1 && !timed).then_some(read.scheduled),
+        )?;
+        self.claim_ordered(lane, group, n, read, timed, &order)
+    }
+    fn claim_ordered(
+        &self,
+        lane: i64,
+        group: &str,
+        n: usize,
+        read: ReadOptions<'_>,
+        timed: bool,
+        order: &[u8],
+    ) -> Result<(Vec<Delivery>, i64)> {
+        for &id in order {
             let mut node = self.node(id as usize)?;
+            let mut cold = false;
             if !timed && n == 1 && self.fast() {
                 let (status, event) = self.compact_claim(&mut node, lane, &[group], read, "")?;
                 if let Some((event, _)) = event {
@@ -513,16 +544,22 @@ impl DistributedQueue {
                 if status == 0 {
                     continue;
                 }
+                // A publisher may open the compact route between this probe
+                // and e:claim. Let the next poll read it without expanding it.
+                cold = status == -1;
             }
-            let (rows, clock) = if !timed && read.worker.is_none() {
+            let (rows, clock) = if !cold && !timed && read.worker.is_none() {
                 (node.consume_events(lane, group, n, read.scheduled)?, 0)
             } else {
                 let mut p = json!({"lane":lane.to_string(),"name":group,"limit":n,"scheduled":read.scheduled,"seed":Uuid::new_v4(),"decode":true,"leaseClock":timed});
+                if cold {
+                    p["cold"] = json!(true);
+                }
                 if let Some(worker) = read.worker.or(node.options.worker.as_deref()) {
                     check_name(worker)?;
                     p["worker"] = json!(worker);
                 }
-                node.claim_with(p, timed)?
+                node.claim_with(p, timed, n)?
             };
             if !rows.is_empty() {
                 return Ok((rows, clock));
@@ -535,11 +572,12 @@ impl DistributedQueue {
         lane: i64,
         group: &str,
         receipts: impl ExactSizeIterator<Item = Uuid>,
-        reason: Option<&str>,
+        action: Settlement<'_>,
     ) -> Result<usize> {
         limit(receipts.len())?;
         check_name(group)?;
-        if reason.is_some_and(|s| s.is_empty() || s.len() > 2048 || s.contains('\0')) {
+        if matches!(action, Settlement::Fail(s) if s.is_empty() || s.len() > 2048 || s.contains('\0'))
+        {
             return Err("Invalid reason".into());
         }
         let mut by = vec![Vec::new(); self.n()];
@@ -547,33 +585,59 @@ impl DistributedQueue {
             let i = id.as_bytes()[0] as usize % self.n();
             by[i].push(id);
         }
-        let mut count = 0;
+        // Validate repeated receipts on every shard before sending the first ACK.
+        let mut prepared = Vec::new();
         for (i, ids) in by.into_iter().enumerate() {
-            if ids.is_empty() {
-                continue;
+            if !ids.is_empty() {
+                prepared.push((i, read::tokens(&ids, |id| *id)?));
             }
-            let mut p = json!({"lane":lane.to_string(),"name":group,"ids":read::tokens(&ids)?});
-            let op = if let Some(s) = reason {
-                p["reason"] = json!(s);
-                "e:fail"
-            } else {
-                "e:ack"
+        }
+        let mut count = 0;
+        for (i, ids) in prepared {
+            let mut p = json!({"lane":lane.to_string(),"name":group,"ids":ids});
+            let op = match action {
+                Settlement::Ack => "e:ack",
+                Settlement::Turn => {
+                    p["turn"] = json!(true);
+                    "e:ack"
+                }
+                Settlement::Fail(s) => {
+                    p["reason"] = json!(s);
+                    "e:fail"
+                }
             };
             count += number(self.node(i)?.call(op, p, &[])?)?;
         }
         Ok(count)
     }
     pub fn ack_events(&self, lane: i64, group: &str, rows: &[Delivery]) -> Result<usize> {
+        self.ack_deliveries(lane, group, rows, false)
+    }
+    fn ack_deliveries(
+        &self,
+        lane: i64,
+        group: &str,
+        rows: &[Delivery],
+        turn: bool,
+    ) -> Result<usize> {
+        if self.n() == 1 {
+            return self.node(0)?.ack_deliveries(lane, group, rows, turn);
+        }
         if let Some(first) = rows.first() {
             let i = first.receipt.as_bytes()[0] as usize % self.n();
             if rows
                 .iter()
                 .all(|r| r.receipt.as_bytes()[0] as usize % self.n() == i)
             {
-                return self.node(i)?.ack_events(lane, group, rows);
+                return self.node(i)?.ack_deliveries(lane, group, rows, turn);
             }
         }
-        self.settle(lane, group, rows.iter().map(|r| r.receipt), None)
+        let action = if turn {
+            Settlement::Turn
+        } else {
+            Settlement::Ack
+        };
+        self.settle(lane, group, rows.iter().map(|r| r.receipt), action)
     }
     pub fn fail_events(
         &self,
@@ -582,7 +646,12 @@ impl DistributedQueue {
         rows: &[Delivery],
         reason: &str,
     ) -> Result<usize> {
-        self.settle(lane, group, rows.iter().map(|r| r.receipt), Some(reason))
+        self.settle(
+            lane,
+            group,
+            rows.iter().map(|r| r.receipt),
+            Settlement::Fail(reason),
+        )
     }
     fn dead(&self, lane: i64, group: &str, n: usize) -> Result<Vec<DeadLetter>> {
         limit(n)?;

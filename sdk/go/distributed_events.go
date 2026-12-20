@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -261,24 +260,46 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 		start = q.single.start(lane, scheduled, ids, start)
 	}
 	route := decimal(lane)
+	var who string
+	if n == 1 && clock == nil && q.fast() && len(q.opts.FanoutGroups) == 0 {
+		who = singleReader(route, g, scheduled)
+	}
 	for j := range ids {
 		ix := ids[(start+j)%len(ids)]
 		c := q.nodes[ix]
-		a := params{"lane": route, "name": g, "limit": n, "scheduled": scheduled, "decode": true, "seed": q.seed(ix)}
+		seed := q.seed(ix)
+		cold := false
+		if who != "" {
+			d, status, e := c.compactRead(ctx, "turn", who, "", seed, w, scheduled)
+			if e == errAssignmentLost {
+				continue
+			}
+			if e != nil {
+				return nil, e
+			}
+			if d.Receipt != "" {
+				return []Delivery{d}, nil
+			}
+			if status == 0 {
+				continue
+			}
+			cold = status == -1
+		}
+		a := params{"lane": route, "name": g, "limit": n, "scheduled": scheduled, "decode": true, "seed": seed}
+		if cold {
+			a["cold"] = true
+		}
 		if w != "" {
 			a["worker"] = w
 		}
 		if clock != nil {
 			a["leaseClock"] = true
 		}
-		var cache *partialFrame
-		if n <= 64 {
-			cache = c.partial.Load()
-			if cache != nil {
-				a["cache"] = [1]string{cache.key}
-			}
-		}
+		cache := c.offerFrame(a, n)
 		m, e := c.call(ctx, "e:claim", a)
+		if e == errAssignmentLost {
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -300,13 +321,13 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 	}
 	return nil, nil
 }
-func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string, ids []string, reason string) (int, error) {
+func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string, ids []string, reason string, turn bool) (int, error) {
 	if !validCount(len(ids)) || !validName(g) {
 		return 0, errInvalid
 	}
 	width := len(q.nodes)
 	if width == 1 {
-		return q.nodes[0].settle(ctx, lane, g, op, ids, reason)
+		return q.nodes[0].settle(ctx, lane, g, op, ids, reason, turn)
 	}
 	byID := op == "e:redrive" || op == "e:discard"
 	target := func(id string) int {
@@ -333,7 +354,7 @@ func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string
 		}
 	}
 	if parts == nil {
-		return q.nodes[first].settle(ctx, lane, g, op, ids, reason)
+		return q.nodes[first].settle(ctx, lane, g, op, ids, reason, turn)
 	}
 	for _, id := range ids {
 		if uuid.Validate(id) != nil {
@@ -346,14 +367,14 @@ func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string
 	}
 	return scatter(len(keys), func(j int) (int, error) {
 		ix := keys[j]
-		return q.nodes[ix].settle(ctx, lane, g, op, parts[ix], reason)
+		return q.nodes[ix].settle(ctx, lane, g, op, parts[ix], reason, turn)
 	})
 }
 func (q *DistributedClient) AckEvents(ctx context.Context, lane int64, g string, ids []string) (int, error) {
-	return q.settle(ctx, lane, g, "e:ack", ids, "")
+	return q.settle(ctx, lane, g, "e:ack", ids, "", false)
 }
 func (q *DistributedClient) FailEvents(ctx context.Context, lane int64, g string, ids []string, reason string) (int, error) {
-	return q.settle(ctx, lane, g, "e:fail", ids, reason)
+	return q.settle(ctx, lane, g, "e:fail", ids, reason, false)
 }
 func (q *DistributedClient) AckEvent(ctx context.Context, lane int64, g, id string) (bool, error) {
 	n, e := q.AckEvents(ctx, lane, g, []string{id})
@@ -375,17 +396,18 @@ type channelKey struct {
 }
 type packet struct {
 	events   []Event
+	ids      []byte
 	done     chan struct{}
 	inserted []bool
 	err      error
 	deadline time.Time
 	target   int
 	bytes    int
-	keys     map[string]bool
+	keys     map[uuid.UUID]bool
 }
 type publisher struct {
 	timer                                               *time.Timer
-	adaptive                                            bool
+	adaptive, directIdle                                bool
 	target                                              [256]uint16
 	legacy, closed                                      bool
 	q                                                   *DistributedClient
@@ -403,6 +425,7 @@ func (p *publisher) init(q *DistributedClient, opt any) error {
 	}
 	cfg := obj(opt)
 	p.q = q
+	p.directIdle = opt == nil && p == &q.batch && len(q.opts.FanoutGroups) == 0
 	p.windows = make(map[channelKey]*packet)
 	p.maxItems = int(num(cfg["maxItems"], 64))
 	p.adaptive = cfg["adaptive"] == true || (cfg["adaptive"] == nil && cfg["maxItems"] == nil)
@@ -423,7 +446,8 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if len(e.ID) != 36 || uuid.Validate(e.ID) != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || len(e.Type) > 128 || !eventType.MatchString(e.Type) {
+	id, err := uuid.Parse(e.ID)
+	if len(e.ID) != 36 || err != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || !validEventType(e.Type) {
 		return false, errInvalid
 	}
 	if err := p.q.acquire(1, len(e.Payload)); err != nil {
@@ -454,7 +478,16 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 	}
 	p.pending++
 	p.used += len(e.Payload)
-	id := strings.ToLower(e.ID)
+	// A serial producer cannot fill its own window. Keep the request counted
+	// until it returns so concurrent calls still batch, and Flush waits for it.
+	if p.directIdle && p.pending == 1 {
+		p.mu.Unlock()
+		// As in drain, cancellation after admission cannot abandon a write
+		// while the caller's payload may still be in use.
+		n, err := p.q.nodes[k.shard].PublishEvents(context.Background(), lane, []Event{e}, ttl)
+		p.finish(1, len(e.Payload), nil)
+		return n == 1, err
+	}
 	b := p.windows[k]
 	if b != nil && (b.bytes+len(e.Payload) > p.maxBytes || b.keys[id]) {
 		p.drain(k, b)
@@ -468,9 +501,16 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 				target = min(p.maxItems, int(p.target[k.shard]))
 			}
 		}
+		size := min(target, 64)
+		if p.adaptive || p.legacy {
+			size = min(size, 16)
+		}
 		b = &packet{
-			events: make([]Event, 0, min(target, 16)), done: make(chan struct{}),
-			keys: make(map[string]bool), deadline: time.Now().Add(p.wait), target: target,
+			events: make([]Event, 0, size), done: make(chan struct{}),
+			keys: make(map[uuid.UUID]bool, size), deadline: time.Now().Add(p.wait), target: target,
+		}
+		if !p.legacy {
+			b.ids = make([]byte, 0, size*16)
 		}
 		p.windows[k] = b
 		if p.timer == nil {
@@ -478,6 +518,9 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 		}
 	}
 	b.keys[id] = true
+	if !p.legacy {
+		b.ids = append(b.ids, id[:]...)
+	}
 	index := len(b.events)
 	b.events = append(b.events, e)
 	b.bytes += len(e.Payload)
@@ -535,22 +578,29 @@ func (p *publisher) drain(k channelKey, b *packet) {
 			}
 			_, err = p.q.legacyWrite(context.Background(), k.lane, "u", ids, payloads, at, k.ttl, mask)
 		} else {
-			_, err = p.q.nodes[k.shard].publish(context.Background(), k.lane, b.events, k.ttl, mask)
+			_, err = p.q.nodes[k.shard].publish(context.Background(), k.lane, b.events, k.ttl, mask, b.ids)
 		}
-		b.events, b.inserted, b.err = nil, mask, err
-		p.mu.Lock()
-		p.pending -= count
-		p.used -= b.bytes
-		close(b.done)
-		if p.pending == 0 {
-			if p.legacy {
-				p.q.buffers.Delete(p)
-			}
-			close(p.drained)
-		}
-		p.mu.Unlock()
+		b.events, b.ids, b.inserted, b.err = nil, nil, mask, err
+		p.finish(count, b.bytes, b.done)
 	}()
 }
+
+func (p *publisher) finish(count, size int, done chan struct{}) {
+	p.mu.Lock()
+	p.pending -= count
+	p.used -= size
+	if done != nil {
+		close(done)
+	}
+	if p.pending == 0 {
+		if p.legacy {
+			p.q.buffers.Delete(p)
+		}
+		close(p.drained)
+	}
+	p.mu.Unlock()
+}
+
 func (p *publisher) flush(ctx context.Context) error {
 	p.mu.Lock()
 	for k, b := range p.windows {

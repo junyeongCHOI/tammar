@@ -18,6 +18,7 @@ from tammar._archive import _Page
 
 URL = os.environ.get("VALKEY_URL", "redis://127.0.0.1:6379")
 S3 = os.environ.get("TAMMAR_TEST_S3")
+AGE_MS = 20
 
 
 def namespace():
@@ -34,6 +35,11 @@ def ids(rows):
 
 def now():
     return time.time_ns() // 1000000
+
+
+async def wait_until(deadline):
+    while (left := deadline - now()) > 0:
+        await asyncio.sleep(left / 1000)
 
 
 class MemorySink:
@@ -88,11 +94,17 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
             await q.aclose()
         await self.redis.aclose()
 
-    def open(self, name, store=None, **options):
+    def open(self, name, store=None, *, age_ms=AGE_MS, **options):
         if store:
-            options["persistence"] = dict(store=store, age_ms=20, interval_ms=3_600_000, sweep_ms=3_600_000)
+            options["persistence"] = dict(store=store, age_ms=age_ms, interval_ms=3_600_000, sweep_ms=3_600_000)
         q = DistributedQueue([URL] * options.pop("width", 1), namespace=name, maintenance_interval_ms=0, **options)
         self.queues.append(q)
+        return q
+
+    async def open_fresh(self, name, store, **options):
+        # Complete the first scan before publishing any members of a batch.
+        q = self.open(name, store, **options)
+        await q.maintain_persistence()
         return q
 
     async def wipe(self, name):
@@ -106,12 +118,20 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
             for _,k in ipairs(redis.call('KEYS',ARGV[1])) do n=n+redis.call('MEMORY','USAGE',k,'SAMPLES',0) end
             return n""", 0, f"*{name}*")
 
-    async def drain(self, q, lane, group):
+    async def drain(self, q, lane, group, *, limit=1):
         seen = []
         for scheduled in (False, True):
-            while row := await q.consume_event(lane, group, scheduled=scheduled):
-                seen.append(row)
-                self.assertTrue(await q.ack_event(lane, group, row.receipt))
+            while rows := await q.consume_events(lane, group, limit, scheduled=scheduled):
+                self.assertEqual(await q.ack_events(lane, group, [row.receipt for row in rows]), len(rows))
+                seen.extend(rows)
+        return seen
+
+    async def read_prefix(self, q, group):
+        rows = await q.consume_events(1, group, 10)
+        self.assertEqual(len(rows), 10)
+        seen = {row.event_id for row in rows}
+        self.assertEqual(len(seen), 10)
+        self.assertEqual(await q.ack_events(1, group, [row.receipt for row in rows]), 10)
         return seen
 
     async def test_off_by_default(self):
@@ -123,9 +143,18 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "not configured"):
             await q.maintain_persistence()
 
+    async def test_young_jobs_stay_unsaved(self):
+        store = MemoryPersistenceStore()
+        q = self.open(namespace(), store, age_ms=60_000)
+        await q.create_consumer_group(1, "a")
+        await q.publish_event(1, job())
+        for sweep in (False, True):
+            await q.maintain_persistence(sweep=sweep)
+            self.assertEqual(await store.list(""), [])
+
     async def survive(self, store, width=1):
         name = namespace()
-        q = self.open(name, store, width=width)
+        q = await self.open_fresh(name, store, width=width)
         await q.create_consumer_group(1, "a", max_retries=3, ack_timeout_ms=60_000)
         await q.create_consumer_group(1, "b")
         await q.create_consumer_group(2, "solo")
@@ -134,15 +163,13 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         for e in shared:
             await q.publish_event(1, e)
         await q.publish_event(2, solo[0])
-        await q.maintain_persistence()
-        self.assertEqual(await store.list(""), [], "young jobs are not saved")
         await q.publish_event(2, solo[1])
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         saved = len(await store.list(""))
         self.assertGreaterEqual(saved, 1)
         # A job finished before the loss can return, but none of the waiting ones may be lost.
-        self.assertTrue((await self.drain(q, 1, "b"))[:1])
+        self.assertEqual(ids(await self.drain(q, 1, "b")), ids(shared))
         await q.maintain_persistence()
         self.assertEqual(len(await store.list("")), saved, "a scan saves only new members")
 
@@ -168,15 +195,16 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_sweep_saves_stragglers_and_deletes_finished_objects(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(1, "a", ack_timeout_ms=10, max_retries=5, retry_delay_ms=0)
         early = job()
         await q.publish_event(1, early)
-        self.assertEqual((await q.consume_event(1, "a")).event_id, early.event_id)
-        await asyncio.sleep(.03)
+        claimed = await q.consume_event(1, "a")
+        self.assertEqual(claimed.event_id, early.event_id)
+        await wait_until(claimed.ack_due_at_ms + 1)
         late = job()
         await q.publish_event(1, late)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         self.assertEqual(len(store.objects), 1)
         # The expired lease requeues the early job at its old deadline, behind the scan cursor.
@@ -190,14 +218,14 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         peer = self.open(name, store)
         await peer.maintain_persistence()
         self.assertEqual(ids(await self.drain(peer, 1, "a")), sorted([early.event_id, late.event_id]))
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await peer.maintain_persistence(sweep=True)
         self.assertEqual(len(store.objects), 0, "finished objects and the old epoch are deleted")
 
     async def test_packed_batches_and_future_schedules(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(3, "a")
         await q.create_consumer_group(3, "b")
         batch = [job() for _ in range(50)]
@@ -210,7 +238,7 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         # Part of a frame is already claimed. Only the rest is saved.
         claimed, = await q.consume_events(3, "b", 1)
         self.assertTrue(await q.ack_event(3, "b", claimed.receipt))
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         await self.wipe(name)
         peer = self.open(name, store)
@@ -223,13 +251,12 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_one_holder_per_shard(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        a = self.open(name, store)
-        await a.maintain_persistence()
+        a = await self.open_fresh(name, store)
         b = self.open(name, store)
         await a.create_consumer_group(1, "a")
         for _ in range(3):
             await a.publish_event(1, job())
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await a.maintain_persistence()
         await b.maintain_persistence()
         self.assertEqual(len(store.objects), 1)
@@ -237,7 +264,7 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         await a.aclose()
         await b.maintain_persistence()
         self.assertEqual(len(store.objects), 2)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await b.maintain_persistence(sweep=True)
         self.assertEqual(len(store.objects), 1)
         self.assertNotIn(old, store.objects)
@@ -245,17 +272,17 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_lapsed_lease_keeps_its_epoch(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(1, "a")
         await q.publish_event(1, job())
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         groups = q._nodes[0].control[4]
         marker, lease = await self.redis.hmget(groups, "#persist", "#persist:lease")
         # Expire the lease as a long pause between ticks would.
         await self.redis.hset(groups, "#persist:lease", lease.rsplit(b"|", 1)[0] + b"|1")
         await q.publish_event(1, job())
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         self.assertEqual(await self.redis.hget(groups, "#persist"), marker)
         self.assertEqual(len(store.objects), 2, "only the new job is written")
@@ -264,12 +291,12 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_interrupted_recovery_restores_each_job_once(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(1, "a")
         jobs = [job() for _ in range(600)]
         for e in jobs:
             await q.publish_event(1, e)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         await self.wipe(name)
         errors = []
@@ -292,19 +319,20 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
             errors.append(error)
         self.assertRegex(" ".join(map(str, errors)), "lost connection")
         # Jobs finished in between must not return when the recovery continues.
-        first = await self.drain(peer, 1, "a")
+        first = await self.drain(peer, 1, "a", limit=512)
         self.assertEqual(len(first), 256)
         failing = False
         await peer.maintain_persistence()
-        self.assertEqual(sorted(ids(first) + ids(await self.drain(peer, 1, "a"))), ids(jobs))
+        first.extend(await self.drain(peer, 1, "a", limit=512))
+        self.assertEqual(ids(first), ids(jobs))
 
     async def test_large_payloads_end_a_page_before_the_object_limit(self):
         store = MemoryPersistenceStore()
-        q = self.open(namespace(), store)
+        q = await self.open_fresh(namespace(), store)
         await q.create_consumer_group(1, "a")
         for _ in range(20):
             await q.publish_event(1, Event(str(uuid4()), "job", os.urandom(1 << 20)))
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         sizes = [len(body) for body in store.objects.values()]
         self.assertEqual(len(sizes), 3)
@@ -312,10 +340,10 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_delete_is_retried(self):
         store = FlakyStore()
-        q = self.open(namespace(), store)
+        q = await self.open_fresh(namespace(), store)
         await q.create_consumer_group(1, "a")
         await q.publish_event(1, job())
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         await self.drain(q, 1, "a")
         store.failures = 1
@@ -328,11 +356,11 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_job_saved_by_two_epochs_runs_once(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        a = self.open(name, store)
+        a = await self.open_fresh(name, store)
         await a.create_consumer_group(1, "a")
         x = job()
         await a.publish_event(1, x)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await a.maintain_persistence()
         await a.aclose()
         b = self.open(name, store)
@@ -359,10 +387,10 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_failed_write_after_recovery_keeps_recovered_objects(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(1, "a")
         await q.publish_event(1, job())
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         saved = list(store.objects)
         await q.aclose()
@@ -385,12 +413,12 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_sweep_strays_share_objects(self):
         store = MemoryPersistenceStore()
-        q = self.open(namespace(), store)
+        q = await self.open_fresh(namespace(), store)
         await q.create_consumer_group(1, "a")
-        # One at a time, so each job is its own member.
         for _ in range(3000):
-            await q.publish_event(1, job())
-        await asyncio.sleep(.04)
+            self.assertTrue(await q.publish_event(1, job()))
+        await wait_until(now() + AGE_MS)
+        self.assertEqual(len(store.objects), 0)
         await q.maintain_persistence(sweep=True)
         self.assertEqual(len(store.objects), 1)
 
@@ -557,15 +585,15 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def damaged(self, damage):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(1, "a")
         first = job()
         await q.publish_event(1, first)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         second = job()
         await q.publish_event(1, second)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         self.assertEqual(len(store.objects), 2)
         damaged = min(store.objects)
@@ -610,24 +638,31 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_scan_moves_past_a_drained_window(self):
         store = MemoryPersistenceStore()
-        q = self.open(namespace(), store)
-        bases = sorted([[f"{await q.create_consumer_group(1, f'g{i}')}|", f"g{i}"] for i in range(600)])
-        await q.publish_event(1, job())
-        await asyncio.sleep(.04)
+        q = await self.open_fresh(namespace(), store)
+        bases = [(f"{await q.create_consumer_group(1, g)}|", g) for g in (f"g{i}" for i in range(600))]
+        pair = [job(), job()]
+        expected = ids(pair)
+        await q.publish_event(1, pair[0])
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
+        self.assertEqual(len(store.objects), 1)
         # Only the subscription whose base sorts last keeps a waiting job.
-        await q.publish_event(1, job())
-        for _, g in bases[:-1]:
-            await self.drain(q, 1, g)
-        await asyncio.sleep(.04)
+        await q.publish_event(1, pair[1])
+        expires = now() + AGE_MS
+        _, last = max(bases)
+        for _, g in bases:
+            if g != last:
+                rows = await q.consume_events(1, g, 3)
+                self.assertEqual(ids(rows), expected)
+                self.assertEqual(await q.ack_events(1, g, [row.receipt for row in rows]), len(rows))
+        await wait_until(expires)
         await asyncio.wait_for(q.maintain_persistence(), 30)
         self.assertEqual(len(store.objects), 2)
 
     async def test_close_releases_the_lease(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
-        await q.maintain_persistence()
+        q = await self.open_fresh(name, store)
         groups = q._nodes[0].control[4]
         self.assertIsNotNone(await self.redis.hget(groups, "#persist:lease"))
         await q.aclose()
@@ -639,15 +674,14 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(grace=grace):
                 name = namespace()
                 store = MemoryPersistenceStore()
-                q = self.open(name, store, completion_grace_ms=grace)
+                q = await self.open_fresh(name, store, completion_grace_ms=grace)
                 await q.create_consumer_group(1, "a")
                 await q.create_consumer_group(1, "b")
                 batch = [job() for _ in range(200)]
                 await q.publish_events(1, batch)
                 # b read part of the first frame, so the packets split at its offset.
-                for row in await q.consume_events(1, "b", 10):
-                    await q.ack_event(1, "b", row.receipt)
-                await asyncio.sleep(.04)
+                await self.read_prefix(q, "b")
+                await wait_until(now() + AGE_MS)
                 await q.maintain_persistence()
                 before = await self.usage(name)
                 await self.wipe(name)
@@ -655,7 +689,8 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
                 await peer.maintain_persistence()
                 self.assertLess(await self.usage(name), before * 1.5, "frames stay packed")
                 payloads = {e.event_id: e.payload for e in batch}
-                a, b = await self.drain(peer, 1, "a"), await self.drain(peer, 1, "b")
+                a = await self.drain(peer, 1, "a", limit=512)
+                b = await self.drain(peer, 1, "b", limit=512)
                 self.assertEqual(len(a), 200)
                 self.assertEqual(len(b), 190)
                 for row in a + b:
@@ -665,12 +700,12 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         name = namespace()
         store = MemoryPersistenceStore()
         # Without completion history, only the progress map stops a second restore.
-        q = self.open(name, store, completion_grace_ms=0)
+        q = await self.open_fresh(name, store, completion_grace_ms=0)
         await q.create_consumer_group(1, "a")
         batch = [job() for _ in range(3000)]
         for i in range(0, len(batch), 1000):
             await q.publish_events(1, batch[i:i + 1000])
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         await self.wipe(name)
         errors = []
@@ -690,21 +725,21 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         except ConnectionError as error:
             errors.append(error)
         self.assertRegex(" ".join(map(str, errors)), "lost connection")
-        seen = await self.drain(peer, 1, "a")
+        seen = await self.drain(peer, 1, "a", limit=512)
         self.assertEqual(len(seen), 1000)
         failing = False
         await peer.maintain_persistence()
-        seen += await self.drain(peer, 1, "a")
+        seen += await self.drain(peer, 1, "a", limit=512)
         self.assertEqual(ids(seen), ids(batch))
 
     async def test_frame_saved_by_two_epochs_runs_once(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        a = self.open(name, store)
+        a = await self.open_fresh(name, store)
         await a.create_consumer_group(1, "a")
         batch = [job() for _ in range(100)]
         await a.publish_events(1, batch)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await a.maintain_persistence()
         await a.aclose()
         b = self.open(name, store)
@@ -736,18 +771,19 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
     async def test_packet_saved_in_different_objects_reaches_every_subscription(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store)
+        q = await self.open_fresh(name, store)
         await q.create_consumer_group(1, "a")
         await q.create_consumer_group(1, "b")
         batch = await self.big_batch(q)
-        await asyncio.sleep(.04)
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         self.assertGreaterEqual(len(store.objects), 2)
         await self.wipe(name)
         peer = self.open(name, store)
         await peer.maintain_persistence()
-        self.assertEqual(ids(await self.drain(peer, 1, "a")), ids(batch))
-        self.assertEqual(ids(await self.drain(peer, 1, "b")), ids(batch))
+        expected = ids(batch)
+        self.assertEqual(ids(await self.drain(peer, 1, "a", limit=512)), expected)
+        self.assertEqual(ids(await self.drain(peer, 1, "b", limit=512)), expected)
 
     async def test_recovery_interrupted_between_objects_restores_split_packet_once(self):
         # The first object restores b's copies held in later objects, or with a ahead, waits for the object
@@ -760,15 +796,12 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         name = namespace()
         store = MemoryPersistenceStore()
         # Without completion history, only the progress marks stop a second restore.
-        q = self.open(name, store, completion_grace_ms=0)
+        q = await self.open_fresh(name, store, completion_grace_ms=0)
         await q.create_consumer_group(1, "a")
         await q.create_consumer_group(1, "b")
         batch = await self.big_batch(q)
-        read = set()
-        for row in await q.consume_events(1, "a", 10) if ahead else ():
-            read.add(row.event_id)
-            await q.ack_event(1, "a", row.receipt)
-        await asyncio.sleep(.04)
+        read = await self.read_prefix(q, "a") if ahead else set()
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         keys = await store.list("")
         self.assertGreaterEqual(len(keys), 2)
@@ -789,37 +822,36 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         except ConnectionError as error:
             errors.append(error)
         self.assertRegex(" ".join(map(str, errors)), "lost connection")
-        a, b = await self.drain(peer, 1, "a"), await self.drain(peer, 1, "b")
+        a = await self.drain(peer, 1, "a", limit=512)
+        b = await self.drain(peer, 1, "b", limit=512)
         self.assertGreater(len(b), 0)
         failing = False
         await peer.maintain_persistence()
-        a += await self.drain(peer, 1, "a")
-        b += await self.drain(peer, 1, "b")
+        a += await self.drain(peer, 1, "a", limit=512)
+        b += await self.drain(peer, 1, "b", limit=512)
         self.assertEqual(ids(a), ids([e for e in batch if e.event_id not in read]))
         self.assertEqual(ids(b), ids(batch))
 
     async def test_sharded_recovery_restores_each_shards_packets(self):
         name = namespace()
         store = MemoryPersistenceStore()
-        q = self.open(name, store, width=3)
+        q = await self.open_fresh(name, store, width=3)
         await q.create_consumer_group(1, "a")
         await q.create_consumer_group(1, "b")
         batch = [job() for _ in range(2000)]
         for i in range(0, len(batch), 1000):
             await q.publish_events(1, batch[i:i + 1000])
-        read = set()
-        for row in await q.consume_events(1, "b", 10):
-            read.add(row.event_id)
-            await q.ack_event(1, "b", row.receipt)
-        await asyncio.sleep(.04)
+        read = await self.read_prefix(q, "b")
+        await wait_until(now() + AGE_MS)
         await q.maintain_persistence()
         before = await self.usage(name)
         await self.wipe(name)
         peer = self.open(name, store, width=3)
         await peer.maintain_persistence()
         self.assertLess(await self.usage(name), before * 1.5, "frames stay packed")
-        self.assertEqual(ids(await self.drain(peer, 1, "a")), ids(batch))
-        self.assertEqual(ids(await self.drain(peer, 1, "b")), ids([e for e in batch if e.event_id not in read]))
+        self.assertEqual(ids(await self.drain(peer, 1, "a", limit=512)), ids(batch))
+        self.assertEqual(ids(await self.drain(peer, 1, "b", limit=512)),
+                         ids(e for e in batch if e.event_id not in read))
 
     @unittest.skipUnless(S3, "needs TAMMAR_TEST_S3")
     async def test_s3_store(self):

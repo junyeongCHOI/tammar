@@ -13,7 +13,7 @@ from . import _uuid, _MAX_TIME
 from ._codec import MAX_BYTES
 from ._pages import Handle
 from ._protocol import number, lane_id, flag
-from ._router import scatter
+from ._router import _seeds, scatter
 from ._workers import _call
 
 _TIMEOUT = 900000
@@ -162,10 +162,15 @@ class Legacy:
         if shard is not None:
             p["shard"] = number(shard, 0, 15)
         candidates = self._cycle()
-        if previous:
+        if previous is not None:
             if mode.lower() in ("t", "o"):
-                p["prev"] = _ticket(mode.lower(), previous["eventId"], previous["receipt"])
+                try:
+                    p["prev"] = _ticket(mode.lower(), previous["eventId"], previous["receipt"])
+                except (KeyError, TypeError) as exc:
+                    raise ValueError("Expected a previous event ID and receipt") from exc
             else:
+                if not isinstance(previous, Handle):
+                    raise ValueError("Expected a queue handle")
                 p["prev"] = previous.ticket(self._handle_owner, "block")
             owner = self._receipt(p["prev"]["r"])
             if owner not in candidates:
@@ -175,8 +180,7 @@ class Legacy:
                 candidates = (owner, *(i for i in candidates if i != owner))
         ok = False
         for i in candidates:
-            prefix = f"{i:02x}"
-            p["tokens"] = [prefix + str(uuid4())[2:] for _ in range(limit if mode == "t" else 1)]
+            p["tokens"] = _seeds(i, limit if mode == "t" else 1)
             started = asyncio.get_running_loop().time()
             ack, rows, *clock = await self._local(i, "l:get", p)
             if p.pop("prev", None):
@@ -298,6 +302,8 @@ class Legacy:
         return await self._settle_legacy(list(unique.values()))
 
     async def _settle_block(self, block, index=None, error=None, failures=None):
+        if not isinstance(block, Handle):
+            raise ValueError("Expected a queue handle")
         await self.start()
         token = block.ticket(self._handle_owner, "block")
         p = dict(block=token)

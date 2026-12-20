@@ -374,6 +374,13 @@ func (q *DistributedClient) legacyClaim(ctx context.Context, lane int64, mode st
 			p["prev"] = prev
 		}
 		m, e := q.nodes[ix].run(ctx, "l:get", p, legacyIndexes)
+		// A quota refill retries only the claim after settling prev.
+		if prev != nil && p["prev"] == nil {
+			ack, prev = true, nil
+		}
+		if e == errAssignmentLost {
+			continue
+		}
 		if e != nil {
 			return ack, nil, e
 		}

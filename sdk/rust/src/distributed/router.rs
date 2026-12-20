@@ -174,9 +174,13 @@ pub(super) fn eval(
     hash: &OnceLock<String>,
     keys: &[&str],
     argv: &[Vec<u8>],
+    poll: bool,
 ) -> Result<Reply> {
     let sha = hash.get_or_init(|| format!("{:x}", Sha1::digest(script)));
     for (cmd, code) in [("EVALSHA", sha.as_str()), ("EVAL", script)] {
+        if poll && q.placement.as_ref().is_some_and(Placement::lost) {
+            return Ok(Reply::Int(-4));
+        }
         match command(
             q,
             redis::cmd(cmd)
@@ -197,9 +201,17 @@ pub(super) fn eval(
 pub(crate) struct Placement {
     pub index: usize,
     pub layout: String,
+    pub(super) assignments: Option<Assignments>,
     topology: Weak<Topology>,
 }
 impl Placement {
+    pub(crate) fn lost(&self) -> bool {
+        self.assignments.as_ref().is_some_and(|a| {
+            let a = a.lock().unwrap();
+            a.1.is_some_and(|deadline| Instant::now() >= deadline)
+                || !a.0.contains(&(self.index as u8))
+        })
+    }
     pub(crate) fn recover(&self) -> Result<()> {
         self.topology.upgrade().ok_or("Closed")?.plan(None)?;
         Ok(())
@@ -325,6 +337,7 @@ impl Topology {
                 multi.then(|| Placement {
                     index: i,
                     layout: t.layout.clone(),
+                    assignments: None,
                     topology: Arc::downgrade(&t),
                 }),
             );
@@ -340,7 +353,7 @@ impl Topology {
             if p.index != i {
                 p.index = i;
                 let placement = q.placement.take();
-                q.partial = None;
+                q.partial.clear();
                 q.configure(&self.labels[i], q.dispatch, placement);
             }
         }
@@ -458,6 +471,7 @@ impl Topology {
                 &HASH,
                 &[&key],
                 &argv,
+                false,
             )?)?;
             let status = bytes(take(&mut out, 0))?;
             let state = bytes(take(&mut out, 1))?;
@@ -499,11 +513,13 @@ impl Topology {
                     .map(|s| format!("{{tammar:{}}}:{s}", self.labels[i]))
                     .collect();
                 let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-                argv.push(match eval(q, PARTITIONED, &STEP, &keys, &[op, args])? {
-                    Reply::Int(n) => n.to_string().into_bytes(),
-                    Reply::BulkString(s) => s,
-                    _ => return Err(INVALID.into()),
-                });
+                argv.push(
+                    match eval(q, PARTITIONED, &STEP, &keys, &[op, args], false)? {
+                        Reply::Int(n) => n.to_string().into_bytes(),
+                        Reply::BulkString(s) => s,
+                        _ => return Err(INVALID.into()),
+                    },
+                );
             }
         }
         Err("Shard revision did not converge".into())
@@ -573,6 +589,7 @@ impl Member {
                 lease.to_string().into_bytes(),
                 width.to_string().into_bytes(),
             ],
+            false,
         )?)?;
         std::str::from_utf8(&data)?
             .split(',')

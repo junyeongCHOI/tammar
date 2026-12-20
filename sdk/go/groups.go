@@ -22,7 +22,7 @@ func filters(values []string) ([]string, error) {
 	}
 	copyOf := append([]string{}, values...)
 	for _, s := range copyOf {
-		if len(s) > 128 || s != "*" && !eventType.MatchString(strings.TrimSuffix(s, ".*")) {
+		if len(s) > 128 || s != "*" && !validEventType(strings.TrimSuffix(s, ".*")) {
 			return nil, errInvalid
 		}
 	}

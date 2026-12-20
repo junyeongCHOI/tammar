@@ -5,11 +5,12 @@ import asyncio
 from base64 import urlsafe_b64encode
 from dataclasses import dataclass, field
 from hashlib import sha256
+from struct import pack_into
 from typing import Sequence
 from uuid import uuid4
 
 from ._codec import MAX_BYTES, SUFFIX, Codec, DeadLetter, Delivery, FanoutBlock, FanoutEvent
-from ._protocol import KIND, UUID, Engine, flag, lane_id, name, number, subscriber
+from ._protocol import KIND, UUID, Engine, ack_count, flag, lane_id, name, number, subscriber
 
 __all__ = ["Queue", "Event", "Delivery", "DeadLetter", "FanoutBlock", "FanoutEvent"]
 _MAX_TIME = 49_999_999_999_999
@@ -48,25 +49,50 @@ def _digest(prefix, event):
     return h.digest()
 
 
+def _item(event, signature, body, index):
+    at = event.scheduled_at_ms
+    return [event.event_id, signature.decode(), event.type, False if at is None else at,
+            index, False, body is not event.payload]
+
+
 def _digest_seed(prefix, at):
     return sha256(prefix + (b"false|" if at is None else f"{at}|".encode()))
 
 
-def _hash_payload(seed, payload):
-    h = seed.copy()
-    h.update(payload)
-    return h.digest()
+def _digests(prefix, events, uniform):
+    # Reuse the hashed lane/type/time prefix without concatenating payloads.
+    digests = []
+    if uniform:
+        seed = _digest_seed(prefix, events[0].scheduled_at_ms)
+        for event in events:
+            h = seed.copy()
+            h.update(event.payload)
+            digests.append(h.digest())
+    else:
+        seeds = {}
+        for event in events:
+            due = event.scheduled_at_ms
+            seed = seeds.get(due)
+            if seed is None:
+                h = _digest_seed(prefix, due)
+                if len(seeds) < 64:
+                    seeds[due] = h.copy()
+            else:
+                h = seed.copy()
+            h.update(event.payload)
+            digests.append(h.digest())
+    return b"".join(digests)
 
 
 def _tokens(ids, compact=False):
-    number(len(ids), 1, 1000)
-    if len(ids) == 1:
+    count = number(len(ids), 1, 1000)
+    if count == 1:
         return [_uuid(ids[0])]
     if not compact:
         return list(dict.fromkeys(map(_uuid, ids)))
     # Only compact complete prefixes. Sparse receipts need individual checks.
     runs, roots, i = [], set(), 0
-    while i < len(ids):
+    while i < count:
         token = _uuid(ids[i])
         if token[14] != "8":
             return list(dict.fromkeys(map(_uuid, ids)))
@@ -74,17 +100,21 @@ def _tokens(ids, compact=False):
         if not token.endswith("00") or root in roots:
             return list(dict.fromkeys(map(_uuid, ids)))
         roots.add(root)
-        n = 1
-        while n < 64 and i + n < len(ids) and ids[i + n] == root + SUFFIX[n]:
+        n, end = 1, min(count - i, 64)
+        while n < end and ids[i + n] == root + SUFFIX[n]:
             n += 1
         runs.append(f"{root}#{n}")
         i += n
     return runs
 
 
+def _packed_turn(ids, limit):
+    return limit > 1 and len(ids) <= 96 and all(token[34] == "#" for token in ids)
+
+
 def _schedule(params, times, bodies):
     # Each 24-bit word combines the due-time delta and the original frame slot.
-    low, high, chunks = [], [], []
+    low, high, words = [], [], []
     start = 0
     for _, count in params["frames"]:
         frame = times[start:start + count]
@@ -95,10 +125,13 @@ def _schedule(params, times, bodies):
             return
         low.append(first)
         high.append(last)
-        words = sorted(((at - first) << 6) | i for i, at in enumerate(frame))
-        chunks.extend(word.to_bytes(3, "big") for word in words)
+        words.extend(sorted([((at - first) << 6) | i for i, at in enumerate(frame)]))
     params.update(mins=low, maxes=high)
-    bodies.append(b"".join(chunks))
+    # Pack all words in C, then remove the known zero high byte of each.
+    vector = bytearray(4 * len(words))
+    pack_into(f">{len(words)}I", vector, 0, *words)
+    del vector[::4]
+    bodies.append(bytes(vector))
 
 
 def _ttl(value):
@@ -110,6 +143,14 @@ class _Cohort:
     keys: dict = field(default_factory=dict)
     count: int = 0
     flush: asyncio.Handle | None = None
+
+
+@dataclass(slots=True)
+class _Batch:
+    timer: asyncio.Handle
+    events: list[Event] = field(default_factory=list)
+    futures: dict[str, asyncio.Future] = field(default_factory=dict)
+    size: int = 0
 
 
 class Queue(Engine):
@@ -131,6 +172,7 @@ class Queue(Engine):
         self._items, self._size, self._wait = 512, 1 << 20, 0
         self._width, self._fanout = 1, None
         self._adaptive = False
+        self._early_flush = False
         self._targets = {}
         self._closing = False
 
@@ -157,7 +199,7 @@ class Queue(Engine):
             raise TypeError("Expected an Event")
         route, ttl = lane_id(lane), _ttl(ttl_ms)
         if not self._auto:
-            return bool((await self._publish(route, (event,), ttl))[0])
+            return await self._publish_one(route, event, ttl)
         size = len(event.payload)
         if size > self._codec.limit:
             raise ValueError("Oversized payload")
@@ -170,19 +212,20 @@ class Queue(Engine):
         if distributed:
             key += (self._event_shard(event),)
         batch = self._pending.get(key)
-        if batch and event.event_id in batch[0]:
+        if batch and event.event_id in batch.futures:
             self._flush(key)
             batch = None
         if not batch:
             timer = (loop.call_later(self._wait, self._flush, key) if self._wait else
                      loop.call_soon(self._flush, key))
-            self._pending[key] = batch = [{}, 0, timer]
+            self._pending[key] = batch = _Batch(timer)
         future = loop.create_future()
-        batch[0][event.event_id] = (event, future)
-        batch[1] += size
+        batch.events.append(event)
+        batch.futures[event.event_id] = future
+        batch.size += size
         self._count += 1
         self._bytes += size
-        if distributed and not self._adaptive and not self._fanout:
+        if distributed and not self._fanout and (not self._adaptive or self._early_flush):
             # A full route can be ready even when its shards each hold a partial batch.
             cohort = self._cohorts.get(cohort_key)
             if cohort is None:
@@ -192,9 +235,17 @@ class Queue(Engine):
             if cohort.count >= self._items and cohort.flush is None and len(cohort.keys) > 1:
                 cohort.flush = loop.call_soon(self._flush_cohort, cohort_key)
         target = self._targets.get(key[-1], self._items) if self._adaptive else self._items
-        if len(batch[0]) >= target or batch[1] >= self._size:
+        if len(batch.events) >= target or batch.size >= self._size:
             self._flush(key)
+        elif self._early_flush and (self._count == 1 or len(batch.events) == self._items):
+            loop.call_soon(self._flush_ready, key, batch)
         return await future
+
+    def _flush_ready(self, key, batch):
+        # Give concurrent submissions this loop turn to fill a larger window.
+        # Neither a lone sender nor a full burst needs to wait for the timer.
+        if self._pending.get(key) is batch and (self._count == 1 or len(batch.events) >= self._items):
+            self._flush(key)
 
     def _flush_cohort(self, key):
         for part in tuple(self._cohorts[key].keys):
@@ -206,7 +257,7 @@ class Queue(Engine):
             if len(key) == 5 and self._cohorts:
                 cohort_key = key[:-1]
                 cohort = self._cohorts[cohort_key]
-                cohort.count -= len(batch[0])
+                cohort.count -= len(batch.events)
                 del cohort.keys[key]
                 if not cohort.keys:
                     del self._cohorts[cohort_key]
@@ -215,30 +266,31 @@ class Queue(Engine):
             if self._adaptive:
                 shard = key[-1]
                 target = self._targets.get(shard, self._items)
-                if len(batch[0]) >= target:
+                if len(batch.events) >= target:
                     self._targets[shard] = min(1000, target * 2)
-                elif len(batch[0]) * 2 < target:
+                elif len(batch.events) * 2 < target:
                     self._targets[shard] = max(self._items, target // 2)
-            batch[2].cancel()
-            task = asyncio.create_task(self._send_batch(key, batch[0], batch[1]))
+            batch.timer.cancel()
+            task = asyncio.create_task(self._send_batch(key, batch))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-    async def _send_batch(self, key, batch, size):
+    async def _send_batch(self, key, batch):
         try:
-            events = [e for e, _ in batch.values()]
             async with self._writers:
-                mask = await self._publish(key[0], events, key[1])
-            for (_, future), result in zip(batch.values(), mask, strict=True):
+                mask = await self._publish(key[0], batch.events, key[1], grouped=True)
+            if not isinstance(mask, list) or len(mask) != len(batch.events):
+                raise RuntimeError("Invalid publish reply length")
+            for future, result in zip(batch.futures.values(), mask):
                 if not future.done():
                     future.set_result(bool(result))
         except Exception as exc:
-            for _, future in batch.values():
+            for future in batch.futures.values():
                 if not future.done():
                     future.set_exception(exc)
         finally:
-            self._bytes -= size
-            self._count -= len(batch)
+            self._bytes -= batch.size
+            self._count -= len(batch.events)
 
     async def publish_events(self, lane: int, events: Sequence[Event], *, ttl_ms=None) -> int:
         if self._closing:
@@ -270,14 +322,24 @@ class Queue(Engine):
             self._count -= len(events)
             self._bytes -= size
 
-    async def _publish(self, lane, events, ttl, *, check=False):
+    async def _publish_one(self, lane, event, ttl, wire=None, signature=None):
+        if self._pack and self._fanout:
+            return bool((await self._publish(lane, (event,), ttl))[0])
+        if wire is None:
+            wire = self._codec.encode(event.payload)
+            signature = urlsafe_b64encode(_digest(f"{lane}|{event.type}|".encode(), event))[:-1]
+        params = dict(lane=lane, ttl=ttl, grace=self._grace)
+        result = await self._publish_items(params, (event,), [_item(event, signature, wire, 1)], (wire,))
+        return bool(result[0])
+
+    async def _publish(self, lane, events, ttl, *, check=False, grouped=False):
         params = dict(lane=lane, ttl=ttl, grace=self._grace)
         kind = events[0].type
-        homogeneous = len(events) == 1 or all(e.type == kind for e in events)
+        homogeneous = grouped or len(events) == 1 or all(e.type == kind for e in events)
         if check:
             params["validateOnly"] = True
             if homogeneous:
-                raw = b"".join(e._binary for e in events)
+                raw = b"".join([e._binary for e in events])
                 result = await self._run("e:pack", dict(params, vector=len(events), kind=kind, unique=True), raw)
                 if result == 1:
                     return [1] * len(events)
@@ -287,16 +349,18 @@ class Queue(Engine):
                 return [2 - packed] * len(events)
         items, bodies = [], []
         for i, event in enumerate(events, 1):
-            at = event.scheduled_at_ms
             digest = _digest(f"{lane}|{event.type}|".encode(), event)
             body = event.payload if check else self._codec.encode(event.payload)
             if not check:
                 bodies.append(body)
-            items.append([event.event_id, urlsafe_b64encode(digest)[:-1].decode(),
-                          event.type, False if at is None else at, i, False, body is not event.payload])
+            items.append(_item(event, urlsafe_b64encode(digest)[:-1], body, i))
+        return await self._publish_items(params, events, items, bodies)
+
+    async def _publish_items(self, params, events, items, bodies):
         params["items"] = items
         # A live packed ID can lack a digest. Verify its bytes, then recheck ownership in Lua.
-        for _ in range(len(events) + 1):
+        verified = 0
+        while True:
             reply = await self._run("e:publish", params, *bodies)
             if reply[0] != -2:
                 return reply
@@ -308,7 +372,9 @@ class Queue(Engine):
                     items[idx - 1][7:] = [key.decode()]
             if len(reply) == 3 and reply[2] == 0:
                 return [0] * len(events)
-        raise RuntimeError("Unstable frame ownership")
+            verified += 1
+            if verified > len(events):
+                raise RuntimeError("Unstable frame ownership")
 
     async def _packed(self, params, events, kind):
         count = len(events)
@@ -319,7 +385,7 @@ class Queue(Engine):
             events = sorted(events, key=lambda e: e.scheduled_at_ms is not None)
             times = [e.scheduled_at_ms or 0 for e in events]
         at = False if immediate else times[0]
-        frames, bodies = [], [b"".join(e._binary for e in events)]
+        frames, bodies = [], [b"".join([e._binary for e in events])]
         p = dict(params, vector=count, kind=kind, at=at, frames=frames, unique=True)
         i = 0
         while i < count:
@@ -334,31 +400,12 @@ class Queue(Engine):
             i += n
             if mixed and i == immediate:
                 p["immediateFrames"] = len(frames)
+        uniform = immediate == count or (not immediate and times.count(at) == count)
         if self._grace:
             prefix = f"{params['lane']}|{kind}|".encode()
-            if immediate == count:
-                seed = prefix + b"false|"
-                if all(len(e.payload) <= 2048 for e in events):
-                    bodies.append(b"".join(sha256(seed + e.payload).digest() for e in events))
-                else:
-                    h = sha256(seed)
-                    bodies.append(b"".join(_hash_payload(h, e.payload) for e in events))
-            else:
-                seeds = {}
-                digests = []
-                for event in events:
-                    due = event.scheduled_at_ms
-                    seed = seeds.get(due)
-                    if seed is None:
-                        if len(seeds) >= 64:
-                            digests.append(_digest(prefix, event))
-                            continue
-                        seeds[due] = seed = _digest_seed(prefix, due)
-                    digests.append(_hash_payload(seed, event.payload))
-                bodies.append(b"".join(digests))
-                del digests, seeds
+            bodies.append(_digests(prefix, events, uniform))
             p["digestVector"] = True
-        if mixed or (not immediate and times.count(at) != count):
+        if not uniform:
             _schedule(p, times, bodies)
         return await self._run("e:pack", p, *bodies)
 
@@ -378,7 +425,7 @@ class Queue(Engine):
                      seed=str(uuid4()), decode=True)
         if worker is not None:
             claim["worker"] = name(worker)
-        cache = self._codec.snapshot(route["lane"], scheduled) if limit < 64 else None
+        cache = self._codec.snapshot(route["lane"], scheduled) if self._codec.partial else None
         if cache:
             claim["cache"] = list(cache)
         expected = len(previous)
@@ -386,19 +433,19 @@ class Queue(Engine):
         if expected == 1 and limit == 1:
             claim["previous"] = _uuid(previous[0].receipt)
             rows = await self._run("e:claim", claim)
-            return (0, []) if rows is None else (1, self._codec.rows(rows, cache=cache))
+            return (0, []) if rows is None else (1, self._codec.rows(rows, cache=cache, limit=limit))
         if expected:
             ids = _tokens([row.receipt for row in previous], True)
-            if limit > 64 and len(ids) <= 96 and all(token[34] == "#" for token in ids):
+            if _packed_turn(ids, limit):
                 rows = await self._run("e:claim", dict(claim, ids=ids, expected=expected))
                 if isinstance(rows, list):
-                    return expected, self._codec.rows(rows)
+                    return expected, self._codec.rows(rows, cache=cache, limit=limit)
                 if rows != -4:
-                    return rows, []
-            ack = await self._run("e:ack", dict(route, ids=ids, turn=True))
+                    return ack_count(rows, expected), []
+            ack = ack_count(await self._run("e:ack", dict(route, ids=ids, turn=True)), expected)
             if ack != expected:
                 return ack, []
-        return expected, self._codec.rows(await self._run("e:claim", claim), cache=cache)
+        return expected, self._codec.rows(await self._run("e:claim", claim), cache=cache, limit=limit)
 
     async def consume_fanout_blocks(self, lane: int, groups: Sequence[str], limit=512, *,
                                     scheduled=False, worker=None) -> list[FanoutBlock] | None:
@@ -410,10 +457,7 @@ class Queue(Engine):
                       scheduled=flag(scheduled), seed=str(uuid4()))
         if worker is not None:
             params["worker"] = name(worker)
-        cache = None
-        if limit < 64 or self._codec.partial:
-            cache = self._codec.snapshot(params["lane"], scheduled, joint=True)
-            params["cache"] = list(cache)
+        cache = self._codec.fanout_cache(params)
         rows = await self._run("e:joint", params)
         return None if rows == -4 else list(self._codec.fanout(rows, groups, cache))
 

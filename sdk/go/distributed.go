@@ -78,6 +78,7 @@ type DistributedClient struct {
 	archive                                    retention
 	batch                                      publisher
 	single                                     singleReadHint
+	singleGroups                               string
 	buffers                                    sync.Map
 	admission                                  sync.Mutex
 	pending, used, maxPending, maxPendingBytes int
@@ -203,6 +204,9 @@ func OpenDistributed(ctx context.Context, o DistributedOptions) (*DistributedCli
 	}
 	bg, cancel := context.WithCancel(context.Background())
 	q := &DistributedClient{opts: o, done: make(chan struct{}), stop: cancel, slots: make(chan struct{}, o.MaxInflight)}
+	if len(o.FanoutGroups) != 0 {
+		q.singleGroups = "," + string(canonical(o.FanoutGroups))
+	}
 	success := false
 	defer func() {
 		if !success {

@@ -57,7 +57,8 @@ impl DistributedQueue {
         let mut failed: HashMap<String, Vec<Uuid>> = HashMap::new();
         let mut error = None;
         let ack = |ids: &mut Vec<Uuid>| -> Result<()> {
-            if !ids.is_empty() && self.settle(lane, group, ids.iter().copied(), None)? != ids.len()
+            if !ids.is_empty()
+                && self.settle(lane, group, ids.iter().copied(), Settlement::Ack)? != ids.len()
             {
                 return Err("One or more ACKs were rejected".into());
             }
@@ -90,7 +91,7 @@ impl DistributedQueue {
         let acked = ack(&mut ok);
         for (reason, ids) in failed {
             let n = ids.len();
-            if self.settle(lane, group, ids.into_iter(), Some(&reason))? != n {
+            if self.settle(lane, group, ids.into_iter(), Settlement::Fail(&reason))? != n {
                 return Err("One or more failures were rejected".into());
             }
         }

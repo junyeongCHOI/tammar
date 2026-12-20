@@ -60,18 +60,28 @@ type header struct {
 }
 
 func singleHeader(raw []byte, id message) (header, error) {
-	var h header
-	var err error
-	h.ID, err = id.ToString()
+	key, err := id.ToString()
 	if err != nil {
-		return h, err
+		return header{}, err
 	}
-	h.Attempt = 1
-	fields := []any{nil, &h.Kind, &h.At, &h.Ex, &h.Enc, nil, &h.Receipt, &h.Due}
+	// Decode only the single-event fields. The worker is an optional ninth
+	// element, so leave space for it without growing the slice on each read.
+	var s struct {
+		kind, receipt string
+		at, ex, due   optional
+		enc           bool
+	}
+	fields := []any{nil, &s.kind, &s.at, &s.ex, &s.enc, nil, &s.receipt, &s.due, nil}
 	if json.Unmarshal(raw, &fields) != nil || len(fields) < 8 {
-		return h, errReply
+		return header{}, errReply
 	}
-	return h, nil
+	return header{ID: key, Attempt: 1, Kind: s.kind, At: s.at, Ex: s.ex, Enc: s.enc, Receipt: s.receipt, Due: s.due}, nil
+}
+
+func objectHeader(raw []byte) (header, error) {
+	var h header
+	err := json.Unmarshal(raw, &h)
+	return h, err
 }
 
 func singleBody(data message, encoded bool, budget *int) ([]byte, error) {
@@ -86,16 +96,71 @@ type partialFrame struct {
 	key           string
 	vector, clock []byte
 	bodies        [][]byte
+	size          int
 }
 
-func (q *Client) deliveries(reply message, limit int, dead bool, cache *partialFrame) ([]Delivery, error) {
+// Immutable snapshots let overlapping requests decode exactly the frames
+// advertised to Valkey, even if another reader evicts one in the meantime.
+type partialFrames struct {
+	keys   [4]string
+	frames [4]*partialFrame
+	count  int
+}
+
+func (c *partialFrames) find(key string) *partialFrame {
+	if c != nil {
+		for i, k := range c.keys[:c.count] {
+			if k == key {
+				return c.frames[i]
+			}
+		}
+	}
+	return nil
+}
+
+func (q *Client) updateFrame(frame *partialFrame, remove bool) {
+	for {
+		old := q.partial.Load()
+		if remove && old.find(frame.key) != frame {
+			return
+		}
+		if remove && old.count == 1 {
+			if q.partial.CompareAndSwap(old, nil) {
+				return
+			}
+			continue
+		}
+		next := &partialFrames{}
+		remaining := 256 << 10
+		add := func(f *partialFrame) {
+			next.keys[next.count], next.frames[next.count] = f.key, f
+			next.count++
+			remaining -= f.size
+		}
+		if !remove {
+			add(frame)
+		}
+		if old != nil {
+			for _, f := range old.frames[:old.count] {
+				if next.count < len(next.frames) && f.key != frame.key && f.size <= remaining {
+					add(f)
+				}
+			}
+		}
+		if q.partial.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+func (q *Client) deliveries(reply message, limit int, dead bool, cache *partialFrames) ([]Delivery, error) {
 	rows, err := reply.ToArray()
 	if err != nil {
 		return nil, err
 	}
 	return q.decodeRows(rows, limit, dead, cache)
 }
-func (q *Client) decodeRows(rows []message, limit int, dead bool, cache *partialFrame) ([]Delivery, error) {
+func (q *Client) decodeRows(rows []message, limit int, dead bool, cache *partialFrames) ([]Delivery, error) {
 	if len(rows) > limit {
 		return nil, errReply
 	}
@@ -119,7 +184,7 @@ func (q *Client) decodeRows(rows []message, limit int, dead bool, cache *partial
 		if !dead && len(row) > 2 && !row[2].IsNil() {
 			h, err = singleHeader(raw, row[2])
 		} else {
-			err = json.Unmarshal(raw, &h)
+			h, err = objectHeader(raw)
 		}
 		if err != nil || h.Kind == "" {
 			return nil, errReply
@@ -164,7 +229,7 @@ func (q *Client) decodeRows(rows []message, limit int, dead bool, cache *partial
 				if frames[h.Body] != nil {
 					return nil, errReply
 				}
-				frames[h.Body], err = unpack(row[1], &budget)
+				frames[h.Body], err = unpack(row[1], &budget, true)
 				if err != nil {
 					return nil, err
 				}
@@ -208,8 +273,9 @@ var suffix = func() (s [64]string) {
 	return
 }()
 
-func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, expired map[int]Delivery, limit int, cache *partialFrame) ([]Delivery, error) {
+func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, expired map[int]Delivery, limit int, cache *partialFrames) ([]Delivery, error) {
 	var vector, clock []byte
+	var cached *partialFrame
 	var ranks, individual []message
 	var bodies [][]byte
 	var err error
@@ -230,10 +296,11 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 			return nil, errReply
 		}
 		if len(row) == 1 {
-			if cache == nil || h.Frame != cache.key || h.Separate {
+			cached = cache.find(h.Frame)
+			if cached == nil || h.Separate {
 				return nil, errReply
 			}
-			vector, clock, bodies = cache.vector, cache.clock, cache.bodies
+			vector, clock, bodies = cached.vector, cached.clock, cached.bodies
 		} else if len(row) > 3 && !row[3].IsNil() {
 			vector, err = row[3].AsBytes()
 		} else {
@@ -274,7 +341,7 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 	} else {
 		before := *budget
 		if bodies == nil {
-			bodies, err = unpack(row[1], budget)
+			bodies, err = unpack(row[1], budget, count < n)
 		} else if count == n {
 			return nil, errReply
 		}
@@ -283,9 +350,9 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 		}
 		if h.Frame != "" && count < n && expired == nil {
 			if len(row) > 1 && start+count < n && before-*budget <= 256<<10 {
-				q.partial.Store(&partialFrame{h.Frame, vector, clock, bodies})
+				q.updateFrame(&partialFrame{h.Frame, vector, clock, bodies, before - *budget}, false)
 			} else if len(row) == 1 && start+count == n {
-				q.partial.CompareAndSwap(cache, nil)
+				q.updateFrame(cached, true)
 			}
 		}
 	}
@@ -351,7 +418,7 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 			}
 		} else {
 			d.Payload = bodies[pos]
-			if count < n {
+			if count < n && (expired != nil || count == 1) {
 				d.Payload = bytes.Clone(d.Payload)
 			}
 		}
@@ -368,6 +435,27 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 			copy(receipt[34:], suffix[i])
 			d.Attempt, d.Receipt, d.AckDueAt = 1, valkey.BinaryString(receipt), due
 			out = append(out, d)
+		}
+	}
+	if expired == nil && !h.Separate && count > 1 && count < n {
+		// Return writable slices detached from the cached frame. Cap each
+		// slice at its own length so appends cannot overwrite the next body.
+		page := out[len(out)-count:]
+		// A long-lived small body must not pin a large sibling. Keep each
+		// shared allocation within Go's small object size class.
+		for len(page) > 0 {
+			n, size := 1, len(page[0].Payload)
+			for n < len(page) && size+len(page[n].Payload) <= 32<<10 {
+				size += len(page[n].Payload)
+				n++
+			}
+			storage := make([]byte, size)
+			for i := range page[:n] {
+				length := copy(storage, page[i].Payload)
+				page[i].Payload = storage[:length:length]
+				storage = storage[length:]
+			}
+			page = page[n:]
 		}
 	}
 	return out, nil

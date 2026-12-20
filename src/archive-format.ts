@@ -14,6 +14,7 @@ const maxHeaderBytes = 64 * 1024;
 const chunkBytes = 64 * 1024;
 const referenceWindow = 8192;
 export const defaultMaxPageBytes = 64 * 1024 * 1024 + 2 * maxHeaderBytes + 32;
+export class ArchivePageLimitError extends RangeError {}
 
 type StreamRecord = ArchiveRecord | ArchiveStreamRecord;
 type RecordHeader = Omit<ArchiveRecord, 'payload'> & { payloadRef?: number };
@@ -39,16 +40,31 @@ export function archiveSource(value: unknown): ArchiveSource {
   return { kind, namespace, queue, ...(group !== undefined && { group }), ...(shard !== undefined && { shard }) };
 }
 
-export function archiveHeader(value: unknown): Buffer {
-  const json = JSON.stringify(value, (_key, item: unknown) => {
+function headerText(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
     if (item === null || typeof item !== 'object' || Array.isArray(item)) return item;
+    const keys = Object.keys(item);
+    if (Object.getPrototypeOf(item) === Object.prototype) {
+      let i = 1;
+      while (i < keys.length && keys[i - 1] <= keys[i]) i++;
+      if (i >= keys.length) return item;
+    }
     const sorted = Object.create(null) as Record<string, unknown>;
-    for (const key of Object.keys(item).sort()) sorted[key] = (item as Record<string, unknown>)[key];
+    for (const key of keys.sort()) sorted[key] = (item as Record<string, unknown>)[key];
     return sorted;
   });
-  const bytes = Buffer.from(json);
-  if (bytes.length > maxHeaderBytes) throw new RangeError('Archive header exceeds 64 KiB');
+}
+
+function headerSize(json: string): number {
+  const bytes = Buffer.byteLength(json);
+  if (bytes > maxHeaderBytes) throw new RangeError('Archive header exceeds 64 KiB');
   return bytes;
+}
+
+export function archiveHeader(value: unknown): Buffer {
+  const json = headerText(value);
+  headerSize(json);
+  return Buffer.from(json);
 }
 
 function checkSource(first: ArchiveSource, source: ArchiveSource, index: number): void {
@@ -83,6 +99,7 @@ function* bytesOf(bytes: Uint8Array): Generator<Buffer> {
 async function* payloadBytes(record: StreamRecord, length: number, signal?: AbortSignal): AsyncGenerator<Buffer> {
   const { payload } = record;
   if (payload instanceof Uint8Array) {
+    if (payload.byteLength !== length) throw new RangeError('Archive payload changed during encoding');
     yield* bytesOf(payload);
     return;
   }
@@ -194,23 +211,73 @@ async function* encodeBundle(page: ArchiveStreamPage, first: ArchiveSource, dire
   }
 }
 
+// Framing, JSON and short payloads otherwise each require a separate gzip write.
+// Hold at most one output chunk, and pass complete large chunks through directly.
 export async function* encodePage(page: ArchiveStreamPage, source: ArchiveSource, format: Buffer, header: Buffer,
   directory: string, maxPageBytes: number, signal?: AbortSignal): AsyncGenerator<Buffer> {
-  const headerLength = Buffer.allocUnsafe(4);
-  headerLength.writeUInt32BE(header.length);
-  yield format;
-  yield headerLength;
-  yield header;
-  if (format === bundleMagic) {
-    yield* encodeBundle(page, source, directory, maxPageBytes, signal);
-    return;
+  const capacity = Math.min(maxPageBytes, chunkBytes);
+  let pending: Buffer | undefined;
+  let used = 0, total = 0;
+  function count(bytes: number) {
+    total += bytes;
+    if (total > maxPageBytes) throw new RangeError(`Archive stream exceeds ${maxPageBytes} bytes`);
   }
-  for await (const record of page.records) {
+  function* write(chunk: Buffer) {
+    count(chunk.length);
+    if (pending && used + chunk.length > capacity) {
+      yield pending.subarray(0, used);
+      pending = undefined;
+      used = 0;
+    }
+    if (chunk.length >= capacity) yield chunk;
+    else {
+      pending ??= Buffer.allocUnsafe(capacity);
+      used += chunk.copy(pending, used);
+    }
+  }
+
+  async function* spill(record: StreamRecord, row: string, length: number) {
+    for (const chunk of recordHeader(Buffer.from(row), length)) yield* write(chunk);
+    for await (const chunk of payloadBytes(record, length, signal)) yield* write(chunk);
+  }
+
+  function append(record: StreamRecord) {
     signal?.throwIfAborted();
     const length = payloadSize(record, maxPageBytes);
-    yield* recordHeader(archiveHeader({ id: record.id, metadata: record.metadata }), length);
-    yield* payloadBytes(record, length, signal);
+    const row = headerText({ id: record.id, metadata: record.metadata });
+    const bytes = headerSize(row);
+    const size = 8 + bytes + length;
+    const { payload } = record;
+    if (!pending || used + size > capacity || !(payload instanceof Uint8Array)) return spill(record, row, length);
+    if (payload.byteLength !== length) throw new RangeError('Archive payload changed during encoding');
+    count(size);
+    pending.writeUInt32BE(bytes, used);
+    pending.writeUInt32BE(length, used + 4);
+    pending.write(row, used + 8, bytes);
+    pending.set(payload, used + 8 + bytes);
+    used += size;
   }
+
+  const headerLength = Buffer.allocUnsafe(4);
+  headerLength.writeUInt32BE(header.length);
+  yield* write(format);
+  yield* write(headerLength);
+  yield* write(header);
+  if (format === bundleMagic) {
+    for await (const chunk of encodeBundle(page, source, directory, maxPageBytes, signal)) yield* write(chunk);
+  } else if (Symbol.asyncIterator in page.records) {
+    for await (const record of page.records) {
+      const extra = append(record);
+      if (extra) yield* extra;
+    }
+  } else {
+    // In-memory retention pages need no promises or header buffers per row.
+    for (const record of page.records) {
+      const extra = append(record);
+      if (extra) yield* extra;
+    }
+  }
+  if (pending) yield pending.subarray(0, used);
 }
 
 export interface ArchiveReadPage {
@@ -231,9 +298,22 @@ const utf8 = new TextDecoder('utf-8', { fatal: true });
  */
 export async function readArchivePage(compressed: Uint8Array, maxPageBytes = defaultMaxPageBytes)
   : Promise<ArchiveReadPage> {
+  return decodeArchivePage(compressed, maxPageBytes, true);
+}
+
+// Internal restore only reads the payloads and can retain views of the decoded page.
+export async function decodeArchivePage(compressed: Uint8Array, maxPageBytes = defaultMaxPageBytes, copy = false)
+  : Promise<ArchiveReadPage> {
   validatePageLimit(maxPageBytes);
-  if (compressed.byteLength > 2 * maxPageBytes + 64) throw new RangeError('Compressed archive exceeds page limits');
-  const data = await unzip(compressed, { maxOutputLength: maxPageBytes });
+  if (compressed.byteLength > 2 * maxPageBytes + 64) throw new ArchivePageLimitError('Compressed archive exceeds page limits');
+  let data: Buffer;
+  try {
+    data = await unzip(compressed, { maxOutputLength: maxPageBytes });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE')
+      throw new ArchivePageLimitError(`Archive exceeds maxPageBytes (${maxPageBytes})`, { cause: error });
+    throw error;
+  }
   const magic = data.subarray(0, pageMagic.length);
   const version = magic.equals(pageMagic) ? 1 : magic.equals(bundleMagic) ? 2 : undefined;
   if (!version || data.length < magic.length + 4) throw new Error('Invalid archive format');
@@ -280,7 +360,7 @@ export async function readArchivePage(compressed: Uint8Array, maxPageBytes = def
               payload = data.subarray(original.start, original.end);
             }
           }
-          const result: ArchiveRecord = { id: row.id, payload: Buffer.from(payload),
+          const result: ArchiveRecord = { id: row.id, payload: copy ? Buffer.from(payload) : payload,
             ...(row.metadata !== undefined && { metadata: row.metadata }) };
           yield recordSource ? { ...result, source: archiveSource(recordSource) } : result;
           offset = end;

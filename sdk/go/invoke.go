@@ -215,10 +215,10 @@ func (q *DistributedClient) invoke(ctx context.Context, op string, args ...any) 
 			action = "e:discard"
 		}
 		if id, ok := a[2].(string); ok {
-			x, e := q.settle(ctx, lane, g, action, []string{id}, "")
+			x, e := q.settle(ctx, lane, g, action, []string{id}, "", false)
 			return x == 1, e
 		}
-		return q.settle(ctx, lane, g, action, sliceOf[string](a[2]), "")
+		return q.settle(ctx, lane, g, action, sliceOf[string](a[2]), "", false)
 	case "deadLetters":
 		limit := n(2, 100)
 		var rows []Delivery
@@ -242,8 +242,27 @@ func (q *DistributedClient) invoke(ctx context.Context, op string, args ...any) 
 	}
 	return q.operation(ctx, op, a)
 }
+
+// Object fields keep their concrete types even when the timestamps are absent.
+var absentTime any = time.Time{}
+
+func deliveryTime(t time.Time) any {
+	if t == (time.Time{}) {
+		return absentTime
+	}
+	return t
+}
+
 func deliveryObject(d Delivery) Object {
-	return Object{"eventId": d.ID, "type": d.Type, "payload": d.Payload, "receipt": d.Receipt, "attempt": float64(d.Attempt), "ackDueAt": d.AckDueAt, "scheduledAt": d.ScheduledAt, "expiresAt": d.ExpiresAt, "failedAt": d.FailedAt, "worker": d.Worker, "reason": d.Reason}
+	var attempt any = float64(1)
+	if d.Attempt != 1 {
+		attempt = float64(d.Attempt)
+	}
+	return Object{
+		"eventId": d.ID, "type": d.Type, "payload": d.Payload, "receipt": d.Receipt, "attempt": attempt,
+		"ackDueAt": d.AckDueAt, "scheduledAt": deliveryTime(d.ScheduledAt), "expiresAt": deliveryTime(d.ExpiresAt),
+		"failedAt": deliveryTime(d.FailedAt), "worker": d.Worker, "reason": d.Reason,
+	}
 }
 func (q *DistributedClient) discard(ctx context.Context, op string, args ...any) error {
 	_, err := q.invoke(ctx, op, args...)

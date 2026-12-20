@@ -1,8 +1,12 @@
 import { native } from './native.js';
+import { FRAME_HEADER_BYTES, FRAME_OVERHEAD, type PayloadCodec } from './codec.js';
+import type { FramePool } from './frame-pool.js';
+import { digits } from './wire.js';
 
 // Each frame is a length-prefixed array of binary payloads.
 const HEADER = 20;
 const BYTEA = 17;
+export const FRAME_LIMIT = 16 * 1024 * 1024;
 
 export function writeArrayHeader(data: Buffer, count: number): void {
   data.writeInt32BE(1, 0);
@@ -12,7 +16,7 @@ export function writeArrayHeader(data: Buffer, count: number): void {
   data.writeInt32BE(1, 16);
 }
 
-function encodeRange(values: readonly Buffer[], start: number, end: number, storage?: Buffer, offset = 0): Buffer {
+function encodeRange(values: readonly Buffer[], start: number, end: number, storage?: Buffer, offset = 0, command = false): Buffer {
   let size = 0;
   for (let i = start; i < end; i++) {
     const value = values[i];
@@ -22,6 +26,8 @@ function encodeRange(values: readonly Buffer[], start: number, end: number, stor
   const count = end - start;
   size += HEADER + count * 4;
   if (size > 0x3fffffff) throw new RangeError('Message array is too large');
+  // CRLF after the preceding argument, then $length and CRLF before this one.
+  if (command) offset += 5 + digits(size + FRAME_OVERHEAD);
   const data = storage ? storage.subarray(offset, offset + size) : Buffer.allocUnsafe(size);
   writeArrayHeader(data, count);
   let pos = HEADER;
@@ -75,12 +81,15 @@ export function normalizedUuid(value: string): string {
   return checkUuid(value) & 16 ? value.toLowerCase() : value;
 }
 
+// Bun has a higher per-call cost at the Node-API boundary.
+const NATIVE_PACK_MIN = process.versions.bun ? 128 : 8;
+
 /** Compact UUIDs for the queue wire format. The logical IDs remain unchanged. */
 export function packIds(ids: readonly string[]): Buffer {
   if (!Array.isArray(ids) || !ids.length || ids.length > 1000)
     throw new RangeError('Expected 1..1000 UUIDs');
   // Avoid native argument and allocation overhead for short ID lists.
-  if (native && ids.length > 16) return native.packMany.apply(undefined, ids);
+  if (native && ids.length >= NATIVE_PACK_MIN) return native.packMany.apply(undefined, ids);
   const count = ids.length;
   const bytes = Buffer.allocUnsafe(count * 16);
   for (let i = 0, dst = 0; i < count; i++) {
@@ -197,22 +206,61 @@ export function readId(body: Buffer, offset = 0): string {
   );
 }
 
+// Count the header and length words. A single oversized body must advance
+// to take the separate-body path at commit.
+function frameEnd(values: Buffer[], start: number, end: number) {
+  let bytes = HEADER + 4 + values[start].length;
+  for (let i = start + 1; i < end; i++) {
+    bytes += 4 + values[i].length;
+    if (bytes > FRAME_LIMIT) return i;
+  }
+  return end;
+}
+
+// Leave room for the command prefix, UUIDs, optional signatures and schedule.
+// Oversized metadata and compressed frames use the ordinary serializer.
+function commandSpace(count: number, size: number) {
+  if (count <= 256 || size < 65536) return 0;
+  const extra = 2048 + 51 * count + 12 * Math.ceil(count / 64) + 32;
+  return size + extra <= 1048576 ? extra : 0;
+}
+
+export function reserveFrames(pool: FramePool, count: number, bytes: number) {
+  const size = bytes + 4 * count + (HEADER + FRAME_OVERHEAD) * Math.ceil(count / 64);
+  if (size >= 4096 && size <= 1048576) return pool.allocate(size + commandSpace(count, size));
+}
+
 /** Build independent compression frames without an intermediate payload copy. */
-export function bodyFrames(values: Buffer[]): Buffer[] {
+export function bodyFrames(values: Buffer[], envelopes?: Buffer): Buffer[] {
   const frames: Buffer[] = [];
   let size = HEADER + values.length * 4;
   for (const value of values) size += value.length;
   if (size > 0x3fffffff) throw new RangeError('Message array is too large');
-  const slab = size <= 1048576 ? Buffer.allocUnsafe(size + HEADER * (Math.ceil(values.length / 64) - 1)) : undefined;
-  let offset = 0;
+  const slab = envelopes ?? (size <= 1048576 ? Buffer.allocUnsafe(size + HEADER * (Math.ceil(values.length / 64) - 1)) : undefined);
+  const reserved = size - HEADER + (HEADER + FRAME_OVERHEAD) * Math.ceil(values.length / 64);
+  const extra = envelopes && commandSpace(values.length, reserved);
+  const command = !!extra && envelopes!.length >= reserved + extra;
+  let offset = command ? 2048 + 16 * values.length + FRAME_HEADER_BYTES : envelopes ? FRAME_HEADER_BYTES : 0;
   for (let i = 0; i < values.length; ) {
-    const end = values.length - i === 65 ? i + 63 : Math.min(i + 64, values.length);
-    const frame = encodeRange(values, i, end, slab, offset);
+    let end = values.length - i === 65 ? i + 63 : Math.min(i + 64, values.length);
+    if (size > FRAME_LIMIT) end = frameEnd(values, i, end);
+    const frame = encodeRange(values, i, end, slab, offset, command);
     frames.push(frame);
-    offset += frame.length;
+    if (slab) offset = frame.byteOffset - slab.byteOffset + frame.length + (envelopes ? FRAME_OVERHEAD : 0);
     i = end;
   }
   return frames;
+}
+
+/** Split a private, already assembled frame. Keep its first range in place. */
+export function splitLargeFrame(data: Buffer): Buffer[] {
+  if (data.length <= FRAME_LIMIT) return [data];
+  const values = unpackBodies(data);
+  if (values.some(body => body.length + HEADER + 4 > FRAME_LIMIT)) return [data];
+  const end = frameEnd(values, 0, values.length);
+  const cut = values[end].byteOffset - data.byteOffset - 4;
+  writeArrayHeader(data, end);
+  return [data.subarray(0, cut), ...bodyFrames(values.slice(end))];
 }
 
 function bodyCount(data: Buffer, framed: boolean) {
@@ -235,6 +283,38 @@ function bodyEnd(data: Buffer, pos: number) {
 // A raw frame can share a socket read with unrelated replies.
 function ownFrame(data: Buffer) {
   return data.length === data.buffer.byteLength ? data : copyRange(data, 0, data.length);
+}
+
+// Each slot starts as a validated (start, end) pair and becomes a Buffer
+// on first access. A 16 MiB frame fits exactly within JS integer precision.
+export function blockFrame(data: Buffer, count: number, limits: PayloadCodec, hint: { eager: number }) {
+  if (data.length > FRAME_LIMIT || bodyCount(data, true) !== count) throw new Error('Invalid packet ID count');
+  data = ownFrame(data);
+  const slots = new Array<number | Buffer>(count);
+  const stride = data.length + 1;
+  let pos = HEADER;
+  for (let i = 0; i < count; i++) {
+    const end = bodyEnd(data, pos);
+    if (data.length > limits.max) limits.checkLength(end - pos - 4);
+    slots[i] = (pos + 4) * stride + end;
+    pos = end;
+  }
+  if (pos !== data.length) throw new Error('Trailing bytes in array');
+  return { data, slots, hint, read: 0 };
+}
+
+// Full ordinary claims can construct each event as its body is decoded.
+export function readFrame(data: Buffer, count: number, limits: PayloadCodec, visit: (body: Buffer, i: number) => void) {
+  if (bodyCount(data, true) !== count) throw new Error('Invalid packet ID count');
+  data = ownFrame(data);
+  let pos = HEADER;
+  for (let i = 0; i < count; i++) {
+    const end = bodyEnd(data, pos);
+    if (data.length > limits.max) limits.checkLength(end - pos - 4);
+    visit(data.subarray(pos + 4, end), i);
+    pos = end;
+  }
+  if (pos !== data.length) throw new Error('Trailing bytes in array');
 }
 
 /** Return views into a single validated frame. */
@@ -272,11 +352,14 @@ function indexBodies(data: Buffer, offsets: Uint32Array | number[]) {
 }
 
 // Snapshot all boundaries before exposing any writable view of the frame.
-export function indexFrame(data: Buffer, count: number) {
+export function indexFrame(data: Buffer, count: number, limits?: PayloadCodec) {
   if (bodyCount(data, true) !== count) throw new Error('Invalid fanout frame');
   const offsets = new Array<number>(count + 1);
   data = ownFrame(data);
   indexBodies(data, offsets);
+  if (limits && data.length > limits.max) {
+    for (let i = 0; i < count; i++) limits.checkLength(offsets[i + 1] - offsets[i] - 4);
+  }
   return { data, offsets };
 }
 

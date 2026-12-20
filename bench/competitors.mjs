@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
-import { closeSync, openSync, readSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
+import { fixtureId } from './fixtures.mjs'
 
 const { LIBRARY, MODE, SCHED, ROLE, NS, SHARDS, WIDTH, ROUNDS, SIZE, N } = process.env
 const bull = LIBRARY === 'bullmq'
@@ -14,40 +15,40 @@ const name = NS + '-job'
 
 function load() {
   const stride = 16 + size
-  const raw = Buffer.allocUnsafe(stride * (width + count * rounds))
-  const fd = openSync('/input/jobs0.bin', 'r')
-  try {
-    assert.equal(readSync(fd, raw), raw.length)
-  } finally {
-    closeSync(fd)
-  }
-  const jobs = []
+  const total = width + count * rounds
+  const raw = readFileSync('/input/jobs0.bin')
+  assert.equal(raw.length, stride * total)
+  const jobs = new Array(total)
+  const ids = sub ? new Map() : undefined
   for (let i = 0; i < raw.length; i += stride) {
-    const hex = raw.toString('hex', i, i + 16)
-    const id = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
+    const id = fixtureId(raw, i)
     const data = raw.toString('latin1', i + 16, i + stride)
     assert(/^[ -~]+$/.test(data), 'Expected printable ASCII')
-    jobs.push({ id, data })
+    const index = i / stride
+    if (sub) {
+      ids.set(id, index)
+      jobs[index] = data
+    } else {
+      jobs[index] = bull
+        ? { name: 'job', data, opts: { jobId: id, attempts: 1, removeOnComplete: true } }
+        : { id, data }
+    }
   }
-  return jobs
+  if (sub) assert.equal(ids.size, total)
+  return { jobs, ids }
 }
 
-const jobs = load()
-const ids = new Map()
-const state = new Uint8Array(jobs.length)
-const gates = Array.from({ length: rounds + 1 }, (_, i) => ({
+const { jobs, ids } = load()
+const state = sub ? new Uint8Array(jobs.length) : undefined
+const gates = sub ? Array.from({ length: rounds + 1 }, (_, i) => ({
   ...Promise.withResolvers(), remaining: i ? count : width
-}))
-if (sub) {
-  jobs.forEach(({ id }, i) => ids.set(id, i))
-  assert.equal(ids.size, jobs.length)
-}
+})) : undefined
 
 async function handle(job) {
   const i = ids.get(job.id)
   assert.equal(state[i], 0, 'Unexpected or duplicate delivery')
   if (bull) assert.equal(job.name, 'job')
-  assert.equal(job.data, jobs[i].data)
+  assert.equal(job.data, jobs[i])
   state[i] = 1
 }
 
@@ -94,16 +95,14 @@ async function setup() {
 async function publish(batch) {
   let saved
   if (bull) {
-    saved = await queue.addBulk(batch.map(({ id, data }) => ({
-      name: 'job', data, opts: { jobId: id, attempts: 1, removeOnComplete: true }
-    })))
+    saved = await queue.addBulk(batch)
   } else {
     saved = batch.map(({ id, data }) => queue.createJob(data).setId(id).retries(0))
     const errors = await queue.saveAll(saved)
     if (errors.size) throw errors.values().next().value
   }
   assert.equal(saved.length, batch.length)
-  for (let i = 0; i < saved.length; i++) assert.equal(saved[i].id, batch[i].id)
+  for (let i = 0; i < saved.length; i++) assert.equal(saved[i].id, bull ? batch[i].opts.jobId : batch[i].id)
 }
 
 const input = createInterface({ input: process.stdin })

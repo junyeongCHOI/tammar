@@ -5,7 +5,33 @@ const bulk = (s: string) => '$' + Buffer.byteLength(s) + CRLF + s + CRLF;
 export function template(sha: string, keys: string[], op: string) {
   const fields = [sha, String(keys.length), ...keys, op];
   const encoded = CRLF + bulk('evalsha') + fields.map(bulk).join('');
-  return { fields, slot: undefined as number | undefined, encoded, bytes: Buffer.byteLength(encoded) };
+  return { fields, slot: undefined as number | undefined, encoded, prefix: Buffer.from(encoded) };
+}
+
+// RESP integers are decimal ASCII. The command buffer already has room for
+// the digits, so avoid constructing one temporary string per binary argument.
+export function digits(value: number) {
+  if (value < 1000) return value < 10 ? 1 : value < 100 ? 2 : 3;
+  if (value < 1000000) return value < 10000 ? 4 : value < 100000 ? 5 : 6;
+  return String(value).length;
+}
+
+function writeDecimal(buffer: Buffer, pos: number, value: number) {
+  const end = pos + digits(value);
+  let i = end;
+  do {
+    buffer[--i] = 48 + value % 10;
+    value = Math.floor(value / 10);
+  } while (i > pos);
+  return end;
+}
+
+export function writeLength(buffer: Buffer, pos: number, value: number) {
+  buffer[pos++] = 36; // $
+  pos = writeDecimal(buffer, pos, value);
+  buffer[pos++] = 13;
+  buffer[pos++] = 10;
+  return pos;
 }
 
 type TimedCommand = TemplateCommand<{ slot?: number }>;
@@ -36,6 +62,11 @@ export class CommandDeadlines {
     else this.last = cmd.before;
     cmd.expires = 0;
     cmd.before = cmd.after = undefined;
+    // All commands here use the same timeout. A pending wakeup is never
+    // later than the next command's deadline. Let it recheck the list.
+  }
+
+  close(): void {
     if (!this.first && this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -84,31 +115,49 @@ export class EventCommand extends TemplateCommand<ReturnType<typeof template>> {
   constructor(
     header: ReturnType<typeof template>,
     private readonly json: string,
-    private readonly bodies: Buffer[]
+    private readonly bodies: Buffer[],
+    private readonly storage?: Buffer
   ) {
     // Already flat strings and buffers. Preserve keys for cluster routing.
     super(header);
-    this.args = bodies.length ? [...header.fields, json, ...bodies] : header.fields.concat(json);
+    this.args = [...header.fields, json, ...bodies];
   }
 
   override toWritable(): string | Buffer {
-    const count = '*' + (this.args.length + 1);
+    const count = this.args.length + 1;
     const frames = this.bodies;
-    if (!frames.length) return count + this.header.encoded + bulk(this.json);
+    if (!frames.length) return '*' + count + this.header.encoded + bulk(this.json);
     // Count variable UTF-8 bytes once. The key prefix is identical across requests.
     const length = Buffer.byteLength(this.json);
-    const field = '$' + length + CRLF;
-    const head = count + this.header.encoded + field + this.json + CRLF;
-    let size = count.length + this.header.bytes + field.length + length + 2;
-    for (const frame of frames) size += 5 + String(frame.length).length + frame.length;
-    const buffer = Buffer.allocUnsafe(size);
-    let offset = buffer.write(head);
+    const prefix = this.header.prefix;
+    let size = 1 + digits(count) + prefix.length + 5 + digits(length) + length;
+    // Only write into a private publication slab if every resident argument
+    // is already at its exact wire offset. Check all bounds before writing.
+    const slab = this.storage;
+    let start: number | undefined;
     for (const frame of frames) {
-      offset += buffer.write('$' + frame.length + CRLF, offset, 'ascii');
-      buffer.set(frame, offset);
+      const header = 3 + digits(frame.length);
+      if (slab && frame.buffer === slab.buffer) {
+        const at = frame.byteOffset - slab.byteOffset - size - header;
+        start = start === undefined || at === start ? at : -1;
+      }
+      size += header + frame.length + 2;
+    }
+    const buffer = slab && start !== undefined && start >= 0 && start + size <= slab.length
+      ? slab.subarray(start, start + size) : Buffer.allocUnsafe(size);
+    buffer[0] = 42; // *
+    let offset = writeDecimal(buffer, 1, count);
+    buffer.set(prefix, offset);
+    offset = writeLength(buffer, offset + prefix.length, length);
+    offset += buffer.write(this.json, offset);
+    buffer[offset++] = 13;
+    buffer[offset++] = 10;
+    for (const frame of frames) {
+      offset = writeLength(buffer, offset, frame.length);
+      if (frame.buffer !== buffer.buffer || frame.byteOffset !== buffer.byteOffset + offset) buffer.set(frame, offset);
       offset += frame.length;
-      buffer.writeUInt16BE(0x0d0a, offset);
-      offset += 2;
+      buffer[offset++] = 13;
+      buffer[offset++] = 10;
     }
     if (offset !== size) throw new Error('Invalid frame length');
     return buffer;

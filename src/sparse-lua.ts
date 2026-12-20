@@ -490,9 +490,27 @@ end
 -- positions completed by every group. Reused IDs outside this lease stay intact.
 local function planRange(f,v,a)
     local first,last=a.first,a.first+a.n-1
-    if not a.due or f.grace~=0 or overlaps(v,first,last) then return false end
+    if not a.due or a.due<=now or overlaps(v,first,last) then return false end
     local lo=first<=32 and rangeMask(first,math.min(last,32)) or 0
     local hi=last>32 and rangeMask(math.max(1,first-32),last-32) or 0
+    if f.grace>0 then
+        -- A single subscriber owns every receipt in this range. Preflight the
+        -- digest vector and preserve retire()'s individual replay records.
+        local gid=next(f.groups)
+        if not rawIds or not f.bin or f.separate or f.patch or f.expired or v.special
+            or next(f.groups,gid) or not f.ref or string.byte(f.ref)~=35 then return false end
+        local fields,history={},{}
+        local deadline=now+f.grace
+        for j=1,a.n do
+            local slot=pos(f,first+j-1)
+            local field,id=packetField(f,slot),packetId(f,slot)
+            local token=ticket(a.root,j)
+            fields[4*j-3]=field; fields[4*j-2]=packetDigest(f.ref,field,slot,f)..token
+            fields[4*j-1]='t:'..token; fields[4*j]='+'..row(gid,id)
+            history[2*j-1]=deadline; history[2*j]=id
+        end
+        return {f=f,v=v,a=a,lo=lo,hi=hi,release=true,fields=fields,history=history}
+    end
     if f.patch then return not v.special and {f=f,v=v,a=a,lo=lo,hi=hi} end
     local doneLo,doneHi=lo,hi
     for _,other in pairs(f.groups) do
@@ -513,15 +531,20 @@ end
 local function ackRange(gid,plan,batch)
     local f,v,a,lo,hi=plan.f,plan.v,plan.a,plan.lo,plan.hi
     if plan.release then
-        local first=a.first
-        local fields,bodies={},f.separate and {}
-        for j=1,a.n do
-            local i=pos(f,first+j-1)
-            fields[j]=packetField(f,i)
-            if bodies then bodies[j]=packetId(f,i) end
+        if plan.history then
+            call('HSET',S,unpack(plan.fields))
+            call('ZADD',H,unpack(plan.history))
+        else
+            local first=a.first
+            local fields,bodies={},f.separate and {}
+            for j=1,a.n do
+                local i=pos(f,first+j-1)
+                fields[j]=packetField(f,i)
+                if bodies then bodies[j]=packetId(f,i) end
+            end
+            call('HDEL',S,unpack(fields))
+            if bodies then call('HDEL',B,unpack(bodies)) end
         end
-        call('HDEL',S,unpack(fields))
-        if bodies then call('HDEL',B,unpack(bodies)) end
         f.lo=bit.bor(f.lo or 0,lo); f.hi=bit.bor(f.hi or 0,hi)
         f.left=f.left-a.n
         if f.left>0 then pruneParts(f) end

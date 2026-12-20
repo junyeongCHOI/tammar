@@ -30,6 +30,14 @@ export class UnknownOutcomeError extends Error {
 
 class BeforeDispatchError extends Error {}
 
+// Internal only. No command was sent, so the router can settle on the old owner.
+export const assignmentLost = Symbol('assignmentLost');
+
+export function pollsShard(op: string) {
+  return op === 'e:dispatch' || op === 'e:joint' || op === 'e:ready' ||
+    op === 'e:pages' || op === 'e:claim' || op === 'l:get';
+}
+
 export function warnIdle() {
   process.emitWarning('Tammar background operation failed. Configure onIdleError for details.', { code: 'TAMMAR_IDLE' });
 }
@@ -177,13 +185,62 @@ export interface ConnectionOptions {
 // Keep this order in sync with the Lua KEYS bindings.
 const eventKeys = ['state', 'bodies', 'history', 'timers', 'groups', 'subscriptions', 'ready', 'dead'];
 const fixed = [...eventKeys, 'groupTimers', 'legacy', 'legacyTimers', 'legacyBodies', 'legacyHistory', 'members'];
+const deadlineNames = ['state', 'history', 'timers', 'groups', 'groupTimers', 'legacyTimers', 'legacyHistory', 'single'];
+
+const clock = String.raw`
+local stamp=call('TIME')
+local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
+`;
+
+// Keep the full scripts' m:due entry point for existing clients. The JS
+// timer can start on a cold server without loading a whole delivery script.
+const checkDeadlines = String.raw`
+local s,h,t,g,gt,lt,lr,f=unpack(KEYS)
+if expected and call('HGET',g,'#gate')~=expected then return 7 end
+local layout=call('HGET',s,'#bin')
+local single=call('HGET',f,'p')
+local events=(layout and layout~='2') or (single and now>=(tonumber(call('HGET',f,'end')) or 0))
+local ok=redis.acl_check_cmd
+local function due(key) return call('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)[1] end
+-- Missing indexes must not mask a range-read permission error.
+local function allowed(k) return ok('ZRANGEBYSCORE',k,0,1) end
+local function idle(...)
+    return ok('EXISTS',...) and call('EXISTS',...)==0 and allowed(gt) and allowed(lt) and allowed(lr)
+end
+-- With event state, check its timers directly (often nonempty with future deadlines).
+if not layout and idle(t,h,gt,lt,lr) and allowed(t) and allowed(h) then return events and 1 or 0 end
+events=events or due(t) or due(h)
+if layout and idle(gt,lt,lr) then return events and 1 or 0 end
+return (events and 1 or 0)+(due(gt) and 2 or 0)+((due(lt) or due(lr)) and 4 or 0)
+`;
+const deadlineText = `local call=redis.call
+local expected=ARGV[2]~='' and ARGV[2]
+${clock}${checkDeadlines}`;
+const deadlineScript = { text: deadlineText, sha: createHash('sha1').update(deadlineText).digest('hex') };
 
 const common = String.raw`
 local op,p=ARGV[1],cjson.decode(ARGV[2])
 local call,encode,decode=redis.call,cjson.encode,cjson.decode
-local stamp=call('TIME')
-local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
+${clock}
+if op=='m:due' then
+    local expected=p.layout
+    ${checkDeadlines}
+end
 local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
+-- Background ticks with empty indexes need no budget or delivery helpers.
+-- A pending shard edit still runs the normal coordination and recovery path.
+local dueTimers,dueHistory
+if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.blocked
+    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
+    if op=='g:maintain' then
+        dueTimers=call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,p.background and 16 or 1)
+        if #dueTimers==0 then return nil end
+    else
+        dueTimers=call('ZRANGEBYSCORE',LT,'-inf',now,'LIMIT',0,p.limit)
+        dueHistory=call('ZRANGEBYSCORE',LR,'-inf',now,'LIMIT',0,p.limit)
+        if #dueTimers==0 and #dueHistory==0 then return 0 end
+    end
+end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
 local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
@@ -528,6 +585,7 @@ export class Engine {
   private priming?: { route: string; pending: Promise<number> };
   private readonly oneHeaders = Array.from({ length: oneScripts.length }, () => new Map<string, ReturnType<typeof singleTemplate>>());
   private readonly eventKeys: string[];
+  private readonly deadlineKeys: string[];
   private readonly controlKeys: string[];
   private readonly prefix: string;
   private readonly client: BinaryClient;
@@ -536,6 +594,7 @@ export class Engine {
   private readonly autoBatch: boolean;
   private readonly writes?: PackedWrites;
   private claims?: PendingClaim[];
+  private emptyClaim = false;
   private acks?: PendingAck[];
   private jointAcks?: JointBatch;
   private batchGate?: Promise<void>;
@@ -598,6 +657,7 @@ export class Engine {
     this.fifo = [this.prefix + 'single', this.prefix + 'fifo'];
     this.suffix = options.readyFanout ? [this.prefix + 'dueLanes', ...this.fifo] : this.fifo;
     this.keys = fixed.map((k) => this.prefix + k);
+    this.deadlineKeys = deadlineNames.map(k => this.prefix + k);
     this.controlKeys = this.keys.concat(this.suffix);
     this.eventKeys = this.keys.slice(0, eventKeys.length).concat(this.suffix);
     const open = () => {
@@ -629,7 +689,7 @@ export class Engine {
       await c.ping().catch((e) => failed(c, e));
     }));
     const servers = this.client instanceof Cluster ? this.client.nodes('master') : [this.client];
-    const scripts = this.placement ? [...partitioned, ...oneScripts] : [events, legacy, ...oneScripts];
+    const scripts = [...(this.placement ? partitioned : [events, legacy]), ...oneScripts, deadlineScript];
     await Promise.all(servers.map(async (c) => {
       const exists = await c.script('EXISTS', ...scripts.map((s) => s.sha))
         .catch((e) => failed(c, e)) as number[];
@@ -773,6 +833,8 @@ export class Engine {
     const client = this.client;
     if (!online(client)) await connected(client, this.timeout);
     if (this.closed) throw new Error('Queue closed');
+    // The ordinary turn path can settle a previous receipt without polling.
+    if (mode && this.placement?.owns?.() === false) return -4;
     if (client instanceof Redis) {
       if (client.stream?.destroyed) throw new BeforeDispatchError('Valkey connection closed before dispatch');
       combineWrites(client);
@@ -785,6 +847,7 @@ export class Engine {
       } catch (e) {
         if (!(e instanceof Error) || !e.message.startsWith('NOSCRIPT ')) throw e;
         this.deadlines.delete(command);
+        if (mode && this.placement?.owns?.() === false) return -4;
         return await client.evalBuffer(oneScripts[mode].text, Number(command.args[1]), ...command.args.slice(2) as (string | Buffer)[]) as number | Buffer;
       }
     } catch (e) {
@@ -890,16 +953,23 @@ export class Engine {
     this.claims = undefined;
     const first = items[0].data;
     const split = items.length > 1 && first.split;
-    const plan = !split && items.length > 1 && claimPlan(items);
+    const plan = !split && items.length > 1 && first.limit <= 64 && claimPlan(items);
+    // The hint changes scheduling only. Every batch still probes Valkey, and
+    // neither a delivery nor a receipt can be returned to two callers.
+    const probe = this.emptyClaim && !split && !plan && items.length > 1 &&
+      items.every(({ data }) => data.lane === first.lane && data.name === first.name &&
+        data.scheduled === first.scheduled && data.limit === first.limit &&
+        data.worker === first.worker && data.leaseClock === first.leaseClock);
     const active = () => this.placement?.owns?.() !== false;
-    const separate = () => {
+    const separate = (start = 0) => {
       const owned = active();
-      for (const x of items) {
+      for (let i = start; i < items.length; i++) {
+        const x = items[i];
         const data = owned ? x.data : x.data.previous && { ...x.data, limit: 0 };
         x.result.resolve(data ? this.request('e:claim', data) : []);
       }
     };
-    if (!split && !plan && !this.batchGate) return separate();
+    if (!split && !plan && !probe && !this.batchGate) return separate();
     this.inOrder(async () => {
       try {
         if (split && active()) {
@@ -937,7 +1007,19 @@ export class Engine {
             return;
           }
         }
-        separate();
+        if (probe && active()) {
+          try {
+            const reply = await this.request('e:claim', { ...first, probe: true });
+            // A normal [] can mean a bounded sweep stopped before the next live
+            // job. Only a verified empty index with no due timers is shareable.
+            if (reply === -11) {
+              for (const x of items) x.result.resolve([]);
+              return;
+            }
+            items[0].result.resolve(reply);
+          } catch (err) { items[0].result.reject(err); }
+          separate(1);
+        } else separate();
         await Promise.allSettled(items.map(x => x.result.promise));
       } catch (err) {
         const error = err instanceof UnknownOutcomeError ? new UnknownOutcomeError('e:claim', err.cause) : err;
@@ -1081,6 +1163,16 @@ export class Engine {
     void gate.then(() => { if (this.batchGate === gate) this.batchGate = undefined; });
   }
 
+  // Bits 1, 2 and 4 select consumer, group and legacy work respectively.
+  // A failed read-only check must never prevent the independent sweeps.
+  async maintenanceDue(): Promise<number> {
+    try {
+      const mask = await this.run('m:due', {});
+      if (Number.isInteger(mask) && mask >= 0 && mask <= 7) return mask;
+    } catch { /* Full sweeps report individual errors. */ }
+    return 7;
+  }
+
   run(op: string, params: object, bodies: Buffer[] = [], indexes: string[] = []): Promise<any> {
     if (this.closed) return Promise.reject(new Error('Queue closed'));
     if (op !== 'e:pack') this.writes?.flush();
@@ -1089,9 +1181,9 @@ export class Engine {
     if (this.jointAcks && op !== 'e:jointAck') this.flushJointAcks();
     if (this.autoBatch && op === 'e:claim') {
       const data = params as Claim;
-      if (data.decode && !data.cold && !data.rebalanced &&
+      if (data.decode && !data.cold && !data.rebalanced && !('ids' in params) &&
           ((data.limit === 1 && data.split && (!data.previous || data.previous[14] === '8')) ||
-           (data.limit > 1 && data.limit <= 64 && !data.previous)))
+           (data.limit > 1 && (data.limit <= 64 || this.emptyClaim) && !data.previous)))
         return this.enqueueClaim(data);
     }
     if (this.claims) this.flushClaims();
@@ -1129,8 +1221,10 @@ export class Engine {
   }
 
   private lostClaim(op: string, params: object) {
-    const read = (op === 'e:joint' && 'coalesced' in params) || (op === 'e:claim' && !(params as Claim).previous);
-    return read && this.placement?.owns?.() === false;
+    if (!this.placement?.owns || !pollsShard(op) || ('limit' in params && params.limit === 0) ||
+        this.placement.owns()) return;
+    // Split a combined request first. Its individual turns may each carry an ACK.
+    return 'coalesced' in params || 'whole' in params ? -4 : assignmentLost;
   }
 
   private flight?: FrameFlight;
@@ -1163,24 +1257,27 @@ export class Engine {
       return this.observations.get(params.key);
     }
     this.observations?.flush();
-    if (this.liveRoute && op !== 'e:ack' && op !== 'e:prime' && op !== 'e:renew') this.liveRoute = undefined;
+    const checking = op === 'm:due';
+    if (this.liveRoute && !checking && op !== 'e:ack' && op !== 'e:prime' && op !== 'e:renew') this.liveRoute = undefined;
     const isLegacy = op.startsWith('l:');
-    const script = this.placement ? partitioned[isLegacy ? 1 : 0] : isLegacy ? legacy : events;
-    const keys = indexes.length
+    const script = checking ? deadlineScript : this.placement ? partitioned[isLegacy ? 1 : 0] : isLegacy ? legacy : events;
+    const keys = checking ? this.deadlineKeys : indexes.length
       ? this.keys.concat(indexes.map((k) => this.prefix + k), this.suffix)
       : op.startsWith('e:') && op !== 'e:stats'
         ? this.eventKeys
         : this.controlKeys;
     const publishing = op === 'e:publish' || op === 'e:pack' || op === 'l:put' || op === 'e:restore';
     const extension = publishing ? this.publishExtension : this.extension;
+    let storage: Buffer | undefined;
     if (op === 'e:pack') {
       if ('pending' in params) sealBody(params as Packet, bodies);
       if ('schedule' in params && !Buffer.isBuffer(params.schedule)) throw new Error('Invalid schedule');
       // Preflight and write share the sealed shard's UUID vector.
-      const { ids, packedIds, schedule, signatures, ...metadata } = params as Packet & {
+      const { ids, packedIds, schedule, signatures, envelopes, ...metadata } = params as Packet & {
         vector?: number; unique?: boolean; digestVector?: boolean;
       };
       if (!this.placement && packedIds !== undefined) throw new Error('Unexpected ID vector');
+      storage = envelopes;
       const raw = packedIds === undefined ? packIds(ids) : packedIds;
       if (!Buffer.isBuffer(raw) || !Array.isArray(ids) || !ids.length || ids.length > 1000 || raw.length !== ids.length * 16)
         throw new Error('Invalid ID vector');
@@ -1203,8 +1300,8 @@ export class Engine {
       if (++flight.issued === 64) this.flight = undefined;
       flight.pending++;
     }
-    const json = JSON.stringify(flight ? { ...params, flight: flight.id } : params);
-    const data = !extension ? json : json.length === 2 ? '{' + extension.slice(1) + '}' : json.slice(0, -1) + extension + '}';
+    const json = checking ? this.placement?.layout ?? '' : JSON.stringify(flight ? { ...params, flight: flight.id } : params);
+    const data = checking || !extension ? json : json.length === 2 ? '{' + extension.slice(1) + '}' : json.slice(0, -1) + extension + '}';
     // Logical shards sharing one endpoint also share its connection rotation.
     const cursor = this.writer.cursor;
     const auto = publishing ? this.pipelines?.[cursor] : undefined;
@@ -1219,7 +1316,10 @@ export class Engine {
         if (deadline && performance.now() >= deadline) throw new BeforeDispatchError('Publisher timed out before dispatch');
         await connected(client, this.timeout);
       }
-      if (this.placement && this.lostClaim(op, params)) return op === 'e:joint' ? -4 : [];
+      if (this.placement?.owns) {
+        const lost = this.lostClaim(op, params);
+        if (lost !== undefined) return lost;
+      }
       if (deadline && performance.now() >= deadline) throw new BeforeDispatchError('Publisher timed out before dispatch');
       // A timed-out socket can still report ready until its close event.
       if (client instanceof Redis && client.stream?.destroyed)
@@ -1233,10 +1333,10 @@ export class Engine {
         if (leaseClock) dispatched = performance.now();
         if ((keys === this.eventKeys && (publishing || op === 'e:claim' || op === 'e:ack' || op === 'e:joint' || op === 'e:jointAck' ||
             op === 'e:dispatch' || op === 'e:pages' || op === 'e:acks' || op === 'e:ready')) ||
-            (keys === this.controlKeys && (op.startsWith('g:') || op.startsWith('m:')))) {
+            keys === this.deadlineKeys || (keys === this.controlKeys && (op.startsWith('g:') || op.startsWith('m:')))) {
           let header = this.templates.get(op);
           if (!header) this.templates.set(op, header = template(script.sha, keys, op));
-          const command = new EventCommand(header, data, bodies);
+          const command = new EventCommand(header, data, bodies, storage);
           command.deadlines = this.deadlines;
           try {
             return await client.sendCommand(command);
@@ -1248,7 +1348,8 @@ export class Engine {
       } catch (err) {
         // Only a cache miss proves that the operation never ran.
         if (!(err instanceof Error) || !err.message.startsWith('NOSCRIPT ')) throw err;
-        if (this.lostClaim(op, params)) return op === 'e:joint' ? -4 : [];
+        const lost = this.lostClaim(op, params);
+        if (lost !== undefined) return lost;
         if (leaseClock) dispatched = performance.now();
         return client.evalBuffer(script.text, keys.length, ...keys, op, data, ...bodies);
       }
@@ -1263,6 +1364,7 @@ export class Engine {
     this.inflight.add(received);
     try {
       const reply = await received;
+      if (claim && claim.limit > 1) this.emptyClaim = reply === -11 || (Array.isArray(reply) && !reply.length);
       if (leaseClock && Array.isArray(reply) && reply.length) {
         const server = reply[reply.length - 1];
         if (!Number.isSafeInteger(server)) throw new Error('Invalid claim clock');
@@ -1292,6 +1394,7 @@ export class Engine {
     this.observations?.flush();
     this.closed = true;
     await Promise.allSettled(this.inflight);
+    this.deadlines.close();
     this.client.disconnect();
     for (const client of this.producers) client.disconnect();
   }

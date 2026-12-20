@@ -11,14 +11,16 @@ struct Route {
 struct Item {
     id: Uuid,
     at: Option<i64>,
-    body: Vec<u8>,
+    end: usize,
 }
 struct Window {
     first: Uuid,
+    copied: Option<(usize, Option<i64>)>,
     items: Vec<Item>,
+    data: Vec<u8>,
     bytes: usize,
     full: bool,
-    completion: Option<CompletionSender>,
+    completion: CompletionSender,
 }
 #[derive(Default)]
 struct Bucket {
@@ -30,22 +32,21 @@ impl Bucket {
         // Compatible events can fill the logical batch across several shard windows.
         for (_, window) in &mut self.windows {
             window.full = true;
+            window.completion.0.wake.notify_one();
         }
         self.items = 0;
     }
 }
+// A result is written once. Readers can inspect the same mask concurrently
+// without serializing all woken publishers on a second mutex.
 #[derive(Default)]
 struct Completion {
-    result: Mutex<Option<(Vec<bool>, Option<String>)>>,
-    ready: Condvar,
+    wake: Condvar,
+    result: OnceLock<(Vec<bool>, Option<String>)>,
 }
 impl Completion {
     fn wait(&self, index: usize) -> Result<bool> {
-        let result = self
-            .ready
-            .wait_while(self.result.lock().unwrap(), |r| r.is_none())
-            .unwrap();
-        let (mask, error) = result.as_ref().unwrap();
+        let (mask, error) = self.result.wait();
         mask.get(index)
             .copied()
             .ok_or_else(|| error.clone().unwrap_or_else(|| INVALID.to_owned()).into())
@@ -55,19 +56,17 @@ impl Completion {
 struct CompletionSender(Arc<Completion>);
 impl CompletionSender {
     fn finish(&self, mask: Vec<bool>, error: Option<String>) {
-        *self.0.result.lock().unwrap() = Some((mask, error));
-        self.0.ready.notify_all();
+        let _ = self.0.result.set((mask, error));
+        self.0.wake.notify_one();
     }
 }
 impl Drop for CompletionSender {
     fn drop(&mut self) {
-        let mut result = self.0.result.lock().unwrap();
-        if result.is_none() && Arc::strong_count(&self.0) > 1 {
-            *result = Some((
+        if self.0.result.get().is_none() && Arc::strong_count(&self.0) > 1 {
+            self.finish(
                 Vec::new(),
                 Some("Publisher stopped with unknown outcome".into()),
-            ));
-            self.0.ready.notify_all();
+            );
         }
     }
 }
@@ -77,11 +76,12 @@ struct State {
     items: usize,
     bytes: usize,
     flush: usize,
+    recent: Option<Arc<Route>>,
     buckets: HashMap<Arc<Route>, Bucket>,
 }
 pub(super) struct Batcher {
     state: Mutex<State>,
-    changed: Condvar,
+    drained: Condvar,
     max_items: usize,
     max_bytes: usize,
     items: usize,
@@ -98,7 +98,7 @@ impl Drop for Guard<'_> {
         state.items -= self.1;
         state.bytes -= self.2;
         if state.items == 0 && state.flush > 0 {
-            self.0.changed.notify_all();
+            self.0.drained.notify_all();
         }
     }
 }
@@ -182,7 +182,7 @@ impl Batcher {
         };
         Ok(Self {
             state: Mutex::new(State::default()),
-            changed: Condvar::new(),
+            drained: Condvar::new(),
             max_items: cap("maxPending", 16384)?,
             max_bytes: cap("maxPendingBytes", MAX_BATCH)?,
             items: bounded(a, "maxItems", 64, 1, 1000)?,
@@ -196,6 +196,9 @@ impl Batcher {
         })
     }
     pub fn reserve(&self, n: usize, bytes: usize) -> Result<Guard<'_>> {
+        self.admit(n, bytes).map(|(guard, _)| guard)
+    }
+    fn admit(&self, n: usize, bytes: usize) -> Result<(Guard<'_>, MutexGuard<'_, State>)> {
         let mut s = self.state.lock().unwrap();
         if s.closed {
             return Err("Queue closed".into());
@@ -205,15 +208,21 @@ impl Batcher {
         }
         s.items += n;
         s.bytes += bytes;
-        Ok(Guard(self, n, bytes))
+        Ok((Guard(self, n, bytes), s))
     }
     pub fn flush(&self, close: bool) {
         let mut s = self.state.lock().unwrap();
         s.closed |= close;
         s.flush += 1;
-        self.changed.notify_all();
+        // Only a flush needs to wake every leader. A full window should
+        // leave unrelated lanes asleep until their own batch is ready.
+        for bucket in s.buckets.values() {
+            for (_, window) in &bucket.windows {
+                window.completion.0.wake.notify_one();
+            }
+        }
         while s.items > 0 {
-            s = self.changed.wait(s).unwrap();
+            s = self.drained.wait(s).unwrap();
         }
         s.flush -= 1;
     }
@@ -224,7 +233,7 @@ impl Batcher {
         e: Event<'_>,
         ttl: Option<u64>,
     ) -> Result<bool> {
-        let _guard = self.reserve(1, e.payload.len())?;
+        let (_guard, mut state) = self.admit(1, e.payload.len())?;
         if !check_kind(e.kind)
             || ttl.is_some_and(|v| v == 0 || v > MAX_MS)
             || e.scheduled_at_ms.is_some_and(|v| v.unsigned_abs() > MAX_MS)
@@ -233,23 +242,36 @@ impl Batcher {
             return Err("Invalid event".into());
         }
         if !self.enabled || self.items == 1 || e.payload.len() + 24 > self.bytes {
+            drop(state);
             return q.direct(l, e, ttl);
         }
-        let mut state = self.state.lock().unwrap();
         // A synchronous caller cannot add a second item while waiting for this call.
         if self.adaptive && state.items == 1 && q.0.t.opts["autoBatch"].is_null() {
             drop(state);
             return q.direct(l, e, ttl);
         }
         let shard = owner(e.id, q.n());
-        let key = Arc::new(Route {
-            lane: l,
-            kind: e.kind.to_string(),
-            scheduled: e.scheduled_at_ms.is_some(),
-            ttl,
-        });
+        let scheduled = e.scheduled_at_ms.is_some();
+        let key = match &state.recent {
+            Some(k)
+                if k.lane == l && k.scheduled == scheduled && k.ttl == ttl && k.kind == e.kind =>
+            {
+                k.clone()
+            }
+            _ => {
+                let key = Arc::new(Route {
+                    lane: l,
+                    kind: e.kind.to_string(),
+                    scheduled,
+                    ttl,
+                });
+                state.recent = Some(key.clone());
+                key
+            }
+        };
         let charge = e.payload.len() + 4;
         let bucket = state.buckets.entry(key.clone()).or_default();
+        let single = bucket.windows.len() == 1;
         if let Some((_, w)) = bucket.windows.iter_mut().find(|(i, _)| *i == shard) {
             if w.full
                 || w.first == e.id
@@ -259,60 +281,96 @@ impl Batcher {
                 if !w.full {
                     w.full = true;
                     bucket.items -= w.items.len() + 1;
-                    self.changed.notify_all();
+                    w.completion.0.wake.notify_one();
                 }
                 drop(state);
                 return q.direct(l, e, ttl);
             }
+            // The final caller can send a full window immediately, without
+            // waking and rescheduling the publisher waiting on its deadline.
+            if single && bucket.items + 1 == self.items && w.copied.is_some() {
+                let window = state.buckets.remove(&key).unwrap().windows.pop().unwrap().1;
+                drop(state);
+                return window.publish(q, shard, l, e, ttl, true);
+            }
             let index = w.items.len() + 1;
-            let completion = w
-                .completion
-                .get_or_insert_with(CompletionSender::default)
-                .0
-                .clone();
+            let completion = w.completion.0.clone();
+            if w.items.is_empty() {
+                let anticipated = self.items.min(64) - 1;
+                w.items.reserve(anticipated);
+                w.data.reserve(
+                    (anticipated * e.payload.len())
+                        .min(self.bytes)
+                        .min((16 << 10) - w.data.len()),
+                );
+            }
+            w.data.extend_from_slice(e.payload);
             w.items.push(Item {
                 id: e.id,
                 at: e.scheduled_at_ms,
-                body: e.payload.to_vec(),
+                end: w.data.len(),
             });
             w.bytes += charge;
             bucket.items += 1;
             if bucket.items >= self.items {
                 bucket.seal();
-                self.changed.notify_all();
             } else if w.bytes >= self.bytes {
                 w.full = true;
                 bucket.items -= w.items.len() + 1;
-                self.changed.notify_all();
+                w.completion.0.wake.notify_one();
             }
             drop(state);
             return completion.wait(index);
         }
         let until = Instant::now() + self.wait;
+        // Borrow a large first payload from its caller. Copy a small one
+        // so the last publisher can send it even while the first is asleep.
+        let mut data = Vec::new();
+        let copied = (e.payload.len() <= 4096).then(|| {
+            let predicted = self.items.min(64) * e.payload.len();
+            if predicted <= 4096 {
+                data.reserve(predicted);
+            }
+            data.extend_from_slice(e.payload);
+            (data.len(), e.scheduled_at_ms)
+        });
+        let ready = Arc::new(Completion::default());
         bucket.windows.push((
             shard,
             Window {
                 first: e.id,
+                copied,
                 items: Vec::new(),
+                data,
                 bytes: charge + 20,
                 full: false,
-                completion: None,
+                completion: CompletionSender(ready.clone()),
             },
         ));
         bucket.items += 1;
         if bucket.items >= self.items {
             bucket.seal();
-            self.changed.notify_all();
         }
         loop {
-            let bucket = &state.buckets[&key];
-            let (_, w) = bucket.windows.iter().find(|(i, _)| *i == shard).unwrap();
+            // The route may already contain a newer window. Never detach it
+            // or consume its completion when the previous timer wakes.
+            let window = state.buckets.get(&key).and_then(|bucket| {
+                bucket
+                    .windows
+                    .iter()
+                    .find(|(i, w)| *i == shard && Arc::ptr_eq(&w.completion.0, &ready))
+            });
+            let Some((_, w)) = window else {
+                drop(state);
+                return ready.wait(0);
+            };
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() || state.flush > 0 || w.full {
                 break;
             }
-            state = self.changed.wait_timeout(state, left).unwrap().0;
+            state = ready.wake.wait_timeout(state, left).unwrap().0;
         }
+        drop(ready);
         let bucket = state.buckets.get_mut(&key).unwrap();
         let index = bucket
             .windows
@@ -330,26 +388,179 @@ impl Batcher {
         if window.items.is_empty() {
             return q.direct(l, e, ttl);
         }
-        let mut rows = Vec::with_capacity(window.items.len() + 1);
-        rows.push(e);
-        for item in &window.items {
+        window.publish(q, shard, l, e, ttl, false)
+    }
+}
+
+impl Window {
+    fn publish(
+        self,
+        q: &DistributedQueue,
+        shard: usize,
+        lane: i64,
+        event: Event<'_>,
+        ttl: Option<u64>,
+        last: bool,
+    ) -> Result<bool> {
+        let mut rows = Vec::with_capacity(self.items.len() + 1 + usize::from(last));
+        let mut start = 0;
+        if let Some((end, at)) = self.copied {
+            rows.push(Event {
+                id: self.first,
+                kind: event.kind,
+                payload: &self.data[..end],
+                scheduled_at_ms: at,
+            });
+            start = end;
+        } else {
+            rows.push(event);
+        }
+        for item in &self.items {
             rows.push(Event {
                 id: item.id,
-                kind: e.kind,
-                payload: &item.body,
+                kind: event.kind,
+                payload: &self.data[start..item.end],
                 scheduled_at_ms: item.at,
             });
+            start = item.end;
         }
+        if last {
+            rows.push(event);
+        }
+        let own = if last { rows.len() - 1 } else { 0 };
         let mut mask = Vec::with_capacity(rows.len());
         let result = q
             .node(shard)
-            .and_then(|mut conn| conn.publish_mask(l, &rows, ttl, Some(&mut mask), true));
-        let first = mask.first().copied();
-        window
-            .completion
-            .unwrap()
+            .and_then(|mut conn| conn.publish_mask(lane, &rows, ttl, Some(&mut mask), true));
+        let added = mask.get(own).copied();
+        self.completion
             .finish(mask, result.as_ref().err().map(ToString::to_string));
         result?;
-        first.ok_or_else(|| INVALID.into())
+        added.ok_or_else(|| INVALID.into())
     }
+}
+
+#[test]
+fn full_window_preserves_order_results_and_capacity() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let q = DistributedQueue::open(json!({
+        "shards":[url], "namespace":format!("full{}", Uuid::new_v4().simple()),
+        "maintenanceIntervalMs":0, "autoBatch":{"maxItems":2,"maxWaitMs":5000,"maxPending":2}
+    }))?;
+    q.create_consumer_group(1, "g", &ConsumerOptions::default())?;
+    let wait_for = |n| {
+        let start = Instant::now();
+        while q.0.auto.state.lock().unwrap().items != n {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for size in [0, 32, 65536] {
+        let payload = vec![42; size];
+        let first = Event::new(Uuid::new_v4(), "job", &payload);
+        let next = Event::new(Uuid::new_v4(), "job", b"replay");
+        assert_eq!(q.publish_events(1, &[next], None)?, 1);
+        let locked = q.node(0)?;
+        thread::scope(|scope| -> Result<()> {
+            let a = scope.spawn(|| q.publish_event(1, first, None));
+            wait_for(1);
+            let b = scope.spawn(|| q.publish_event(1, next, None));
+            wait_for(2);
+            assert!(q.publish_event(1, first, None).is_err());
+            drop(locked);
+            assert!(a.join().unwrap()?);
+            assert!(!b.join().unwrap()?);
+            Ok(())
+        })?;
+        q.flush()?;
+        let rows = q.consume_events(1, "g", 2, false)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, next.id);
+        assert_eq!(rows[1].id, first.id);
+        assert_eq!(rows[1].payload.as_ref(), first.payload);
+        assert_eq!(q.ack_events(1, "g", &rows)?, 2);
+    }
+    q.close()
+}
+
+#[test]
+fn failed_window_does_not_wake_the_next_batch_on_the_same_route() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let q = DistributedQueue::open(json!({
+        "shards":[url], "namespace":format!("later{}", Uuid::new_v4().simple()),
+        "maintenanceIntervalMs":0, "autoBatch":{"maxItems":2,"maxWaitMs":5000}
+    }))?;
+    q.create_consumer_group(1, "g", &ConsumerOptions::default())?;
+    let make = || Event::new(Uuid::new_v4(), "job", b"body");
+    let mut conflict = make();
+    assert_eq!(q.publish_events(1, &[conflict], None)?, 1);
+    conflict.payload = b"conflict";
+    let wait_for = |items, routes| {
+        let start = Instant::now();
+        loop {
+            let state = q.0.auto.state.lock().unwrap();
+            if state.items == items && state.buckets.len() == routes {
+                return;
+            }
+            drop(state);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let locked = q.node(0)?;
+    thread::scope(|scope| -> Result<()> {
+        let a = scope.spawn(|| q.publish_event(1, conflict, None));
+        wait_for(1, 1);
+        let b = scope.spawn(|| q.publish_event(1, make(), None));
+        wait_for(2, 0);
+        let c = scope.spawn(|| q.publish_event(1, make(), None));
+        wait_for(3, 1);
+        drop(locked);
+        assert!(a.join().unwrap().is_err());
+        assert!(b.join().unwrap().is_err());
+        wait_for(1, 1);
+        assert!(q.publish_event(1, make(), None)?);
+        assert!(c.join().unwrap()?);
+        Ok(())
+    })?;
+    assert_eq!(q.consume_events(1, "g", 4, false)?.len(), 3);
+    q.close()
+}
+
+#[test]
+fn flush_wakes_unrelated_windows() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let q = DistributedQueue::open(json!({
+        "shards":[url], "namespace":format!("flush{}", Uuid::new_v4().simple()),
+        "maintenanceIntervalMs":0, "autoBatch":{"maxItems":16,"maxWaitMs":5000}
+    }))?;
+    for lane in 1..=3 {
+        q.create_consumer_group(lane, "g", &ConsumerOptions::default())?;
+    }
+    thread::scope(|scope| {
+        for lane in 1..=3 {
+            let q = &q;
+            scope.spawn(move || {
+                let job = Event::new(Uuid::new_v4(), "job", b"pending");
+                assert!(q.publish_event(lane, job, None).unwrap());
+            });
+        }
+        let start = Instant::now();
+        while q.0.auto.state.lock().unwrap().buckets.len() != 3 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+        q.flush().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+    });
+    for lane in 1..=3 {
+        assert_eq!(q.consume_events(lane, "g", 1, false)?.len(), 1);
+    }
+    q.close()
 }

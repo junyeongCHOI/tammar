@@ -3,15 +3,23 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 const OFFER: &str = include_str!("../../../internal/protocol/offer.lua");
 const TURN: &str = include_str!("../../../internal/protocol/turn.lua");
 const FANOUT: &str = include_str!("../../../internal/protocol/fanout.lua");
-fn run(q: &mut Queue, mode: usize, mut args: Vec<Vec<u8>>) -> Result<Reply> {
+fn run(q: &mut Queue, mode: usize, args: &mut [Vec<u8>; 5]) -> Result<Reply> {
     static HASH: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
     let names = ["single", "fifo", "groups"].map(|s| format!("{}{s}", q.prefix));
-    let mut keys = vec![names[0].as_str(), names[1].as_str()];
+    let keys = names.each_ref().map(String::as_str);
+    let extra = usize::from(q.placement.is_some());
     if let Some(p) = &q.placement {
-        args.push(p.layout.as_bytes().to_vec());
-        keys.push(&names[2]);
+        args[4].clear();
+        args[4].extend_from_slice(p.layout.as_bytes());
     }
-    router::eval(q, [OFFER, TURN, FANOUT][mode], &HASH[mode], &keys, &args)
+    router::eval(
+        q,
+        [OFFER, TURN, FANOUT][mode],
+        &HASH[mode],
+        &keys[..2 + extra],
+        &args[..4 + extra],
+        mode != 0,
+    )
 }
 fn unpack(q: &mut Queue, row: Vec<u8>, receipt: Uuid, scheduled: bool) -> Result<Delivery> {
     let n = *row.get(85).ok_or(INVALID)? as usize;
@@ -67,7 +75,7 @@ impl DistributedQueue {
             || ttl.is_some_and(|t| t == 0 || t >= 1_000_000_000_000)
             || e.scheduled_at_ms
                 .is_some_and(|t| !(1_000_000_000_000..9_000_000_000_000).contains(&t))
-            || e.payload.len() > MAX_FRAME
+            || e.payload.len() > q.codec.max
             || !check_kind(e.kind)
         {
             return Ok(None);
@@ -79,7 +87,12 @@ impl DistributedQueue {
         };
         let body = wire.as_deref().unwrap_or(e.payload);
         if body.len() > 4096 {
-            return Ok(None);
+            // A fanout route may still need packet framing. Otherwise keep
+            // the result of the compression attempt, including a raw payload.
+            if q.fanout && q.pack {
+                return Ok(None);
+            }
+            return q.publish_prepared(lane, e, ttl, wire).map(Some);
         }
         let l = lane.to_string();
         let scheduled = e.scheduled_at_ms.is_some();
@@ -93,36 +106,82 @@ impl DistributedQueue {
             descriptor.as_array_mut().unwrap().push(groups.clone());
         }
         let route = format!("{}{descriptor}", if scheduled { "S" } else { "I" });
-        let id = e.id.to_string();
         let sig = URL_SAFE_NO_PAD.encode(publish::sign(&l, &e));
         let mut data = Vec::with_capacity(51 + e.kind.len() + body.len());
         if let Some(at) = e.scheduled_at_ms {
             data.extend_from_slice(at.to_string().as_bytes())
         }
-        data.extend_from_slice(id.as_bytes());
+        data.extend_from_slice(e.id.hyphenated().encode_lower(&mut [0; 36]).as_bytes());
         data.push(if wire.is_some() { b'1' } else { b'0' });
         data.push(e.kind.len() as u8);
         data.extend_from_slice(e.kind.as_bytes());
         data.extend_from_slice(body);
-        let send = |q: &mut Queue| {
-            run(
-                q,
-                0,
-                vec![
-                    route.as_bytes().to_vec(),
-                    id.as_bytes().to_vec(),
-                    sig.as_bytes().to_vec(),
-                    data.clone(),
-                ],
-            )
-        };
-        let mut r = send(q)?;
-        if r==Reply::Int(-1)&&q.call("e:prime",json!({"route":route,"at":e.scheduled_at_ms.map_or(Value::Bool(false),Value::from)}),&[])?==Reply::Int(1){r=send(q)?}
+        let mut args = [
+            route.into_bytes(),
+            Vec::new(),
+            sig.into_bytes(),
+            data,
+            Vec::new(),
+        ];
+        let mut r = run(q, 0, &mut args)?;
+        if r == Reply::Int(-1) {
+            let route = std::str::from_utf8(&args[0])?;
+            let at = e.scheduled_at_ms.map_or(Value::Bool(false), Value::from);
+            if q.call("e:prime", json!({"route":route,"at":at}), &[])? == Reply::Int(1) {
+                r = run(q, 0, &mut args)?;
+            }
+        }
         match r {
             Reply::Int(-1 | -2) => Ok(None),
             Reply::Int(n) if n >= 0 => Ok(Some(n > 0)),
             _ => Err(INVALID.into()),
         }
+    }
+    pub(super) fn turn_single(
+        &self,
+        lane: i64,
+        group: &str,
+        previous: Uuid,
+        read: ReadOptions<'_>,
+    ) -> Result<(usize, Vec<Delivery>)> {
+        check_name(group)?;
+        let settle = || self.settle(lane, group, std::iter::once(previous), Settlement::Turn);
+        if !self.fast() || previous.get_version_num() != 4 {
+            if settle()? != 1 {
+                return Ok((0, vec![]));
+            }
+            return Ok((1, self.consume_with(lane, group, 1, read)?));
+        }
+        // Preserve polling order. A turn may only claim on the receipt's
+        // shard if this worker is eligible and that shard is next.
+        let order = self.poll_order(read.read_shard, Some(read.scheduled))?;
+        let owner = previous.as_bytes()[0] as usize % self.n();
+        if order.first() == Some(&(owner as u8)) {
+            let (status, row) = {
+                let mut node = self.node(owner)?;
+                let mut buf = [0; 36];
+                let token = previous.hyphenated().encode_lower(&mut buf);
+                self.compact_claim(&mut node, lane, &[group], read, token)?
+            };
+            match (status, row) {
+                (1, Some((event, _))) => return Ok((1, vec![event])),
+                (0, None) => {
+                    // The ACK succeeded. Only other shards can still have work.
+                    let (rows, _) = self.claim_ordered(lane, group, 1, read, false, &order[1..])?;
+                    return Ok((1, rows));
+                }
+                (-2, None) => return Ok((0, vec![])),
+                (-1 | -3 | -4, None) => {} // Nothing was settled.
+                _ => return Err(INVALID.into()),
+            }
+        }
+        if settle()? != 1 {
+            return Ok((0, vec![]));
+        }
+        Ok((
+            1,
+            self.claim_ordered(lane, group, 1, read, false, &order)?.0,
+        ))
     }
     pub(super) fn compact_claim(
         &self,
@@ -143,23 +202,26 @@ impl DistributedQueue {
         if !worker.is_empty() {
             check_name(worker)?;
         }
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(groups.len());
+        let mut next = Vec::with_capacity(36 * groups.len());
         for _ in groups {
             let mut b = *Uuid::new_v4().as_bytes();
             if let Some(p) = &q.placement {
                 b[0] = p.index as u8;
             }
-            ids.push(Uuid::from_bytes(b));
+            let id = Uuid::from_bytes(b);
+            next.extend_from_slice(id.hyphenated().encode_lower(&mut [0; 36]).as_bytes());
+            ids.push(id);
         }
-        let next = ids.iter().map(Uuid::to_string).collect::<String>();
         let mut result = run(
             q,
             if multi { 2 } else { 1 },
-            vec![
+            &mut [
                 who.as_bytes().to_vec(),
                 previous.as_bytes().to_vec(),
-                next.into_bytes(),
+                next,
                 worker.as_bytes().to_vec(),
+                Vec::new(),
             ],
         )?;
         if multi && matches!(result, Reply::Int(-1 | -4)) {

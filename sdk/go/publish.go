@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,7 +17,21 @@ import (
 
 const maxMS = 49999999999999
 
-var eventType = regexp.MustCompile(`^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$`)
+func validEventType(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' {
+			continue
+		}
+		if c != '.' || i == 0 || i == len(s)-1 || s[i-1] == '.' {
+			return false
+		}
+	}
+	return true
+}
 
 type Event struct {
 	ID, Type    string
@@ -34,7 +47,10 @@ func stamp(t time.Time) any {
 }
 
 func signatures(lane string, events []Event) []byte {
-	digests := make([]byte, 0, len(events)*sha256.Size)
+	return appendSignatures(make([]byte, 0, len(events)*sha256.Size), lane, events)
+}
+
+func appendSignatures(digests []byte, lane string, events []Event) []byte {
 	h := sha256.New()
 	var prefix [192]byte
 	for i := range events {
@@ -58,10 +74,10 @@ func signatures(lane string, events []Event) []byte {
 
 // PublishEvents returns the number of new events. A positive TTL starts at delivery eligibility.
 func (q *Client) PublishEvents(ctx context.Context, lane int64, events []Event, ttlMS int64) (int, error) {
-	return q.publish(ctx, lane, events, ttlMS, nil)
+	return q.publish(ctx, lane, events, ttlMS, nil, nil)
 }
-func (q *Client) publish(ctx context.Context, lane int64, events []Event, ttlMS int64, mask []bool) (int, error) {
-	batch, err := q.preparePublication(events, ttlMS)
+func (q *Client) publish(ctx context.Context, lane int64, events []Event, ttlMS int64, mask []bool, ids []byte) (int, error) {
+	batch, err := q.prepareWithIDs(events, ttlMS, ids)
 	if err != nil {
 		return 0, err
 	}
@@ -77,11 +93,15 @@ type publication struct {
 }
 
 func (q *Client) preparePublication(events []Event, ttlMS int64) (publication, error) {
+	return q.prepareWithIDs(events, ttlMS, nil)
+}
+
+// An auto window has already parsed each UUID and split at duplicates.
+func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (publication, error) {
 	n := len(events)
 	if !validCount(n) || ttlMS < 0 || ttlMS > maxMS {
 		return publication{}, errors.New("tammar: invalid count or TTL")
 	}
-	ids := make([]byte, n*16)
 	// Store one-based positions; compare all 128 bits on a collision.
 	var seen [2048]uint16
 	total := 0
@@ -92,31 +112,43 @@ func (q *Client) preparePublication(events []Event, ttlMS int64) (publication, e
 			pack = false
 		}
 	}
+	parsed := ids != nil
+	if parsed && len(ids) != n*16 {
+		return publication{}, errInvalid
+	}
+	if !parsed && (n > 1 || pack) {
+		ids = make([]byte, n*16)
+	}
 	immediate := 0
 	first := &events[0]
+	bodyLimit := q.bodyLimit()
 	for i := range events {
 		e := &events[i]
-		id, err := uuid.Parse(e.ID)
-		if err != nil || len(e.ID) != 36 {
-			return publication{}, errors.New("tammar: expected UUID")
-		}
-		if n > 1 {
-			key := int(be.Uint16(id[:])^be.Uint16(id[14:])) & 2047
-			for seen[key] != 0 {
-				k := 16 * (int(seen[key]) - 1)
-				if uuid.UUID(ids[k:k+16]) == id {
-					return publication{}, errors.New("tammar: repeated ID in batch")
-				}
-				key = (key + 1) & 2047
+		if !parsed {
+			id, err := uuid.Parse(e.ID)
+			if err != nil || len(e.ID) != 36 {
+				return publication{}, errors.New("tammar: expected UUID")
 			}
-			seen[key] = uint16(i + 1)
+			if n > 1 {
+				key := int(be.Uint16(id[:])^be.Uint16(id[14:])) & 2047
+				for seen[key] != 0 {
+					k := 16 * (int(seen[key]) - 1)
+					if uuid.UUID(ids[k:k+16]) == id {
+						return publication{}, errors.New("tammar: repeated ID in batch")
+					}
+					key = (key + 1) & 2047
+				}
+				seen[key] = uint16(i + 1)
+			}
+			if ids != nil {
+				copy(ids[16*i:], id[:])
+			}
 		}
-		copy(ids[16*i:], id[:])
 		total += len(e.Payload)
-		if len(e.Payload) > q.bodyLimit() || total > pageBytes {
+		if len(e.Payload) > bodyLimit || total > pageBytes {
 			return publication{}, errors.New("tammar: payload limit exceeded")
 		}
-		if (i == 0 || e.Type != first.Type) && (len(e.Type) > 128 || !eventType.MatchString(e.Type)) {
+		if (i == 0 || e.Type != first.Type) && !validEventType(e.Type) {
 			return publication{}, errors.New("tammar: invalid event type")
 		}
 		if e.ScheduledAt.IsZero() {
@@ -127,7 +159,7 @@ func (q *Client) preparePublication(events []Event, ttlMS int64) (publication, e
 			}
 			mixed = mixed || first.ScheduledAt.UnixMilli() != e.ScheduledAt.UnixMilli()
 		}
-		pack = pack && first.Type == e.Type
+		pack = pack && first.Type == e.Type && len(e.Payload) <= maxBytes-24
 	}
 	return publication{events, ids, pack, mixed, immediate}, nil
 }
@@ -158,7 +190,7 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 		if immediate == n {
 			immediate = 0
 		}
-		if immediate > 0 {
+		if immediate > 0 && slices.ContainsFunc(events[:immediate], func(e Event) bool { return !e.ScheduledAt.IsZero() }) {
 			// Keep each delivery mode in input order, with a frame boundary between them.
 			ordered, vector := make([]Event, n), make([]byte, n*16)
 			front, back := 0, immediate
@@ -188,17 +220,28 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 			return accepted, err
 		}
 	}
-	if digest == nil {
-		digest = signatures(route, events)
+	raw := digest
+	if raw == nil {
+		if n == 1 {
+			var single [sha256.Size]byte
+			raw = appendSignatures(single[:0], route, events)
+		} else {
+			raw = signatures(route, events)
+		}
 	}
 	items := make([][]any, n)
+	// Signatures are immutable and only used for this publication's metadata.
+	width := base64.RawURLEncoding.EncodedLen(sha256.Size)
+	encoded := make([]byte, n*width)
 	var bodies []string
 	if !preflight {
 		bodies = make([]string, n)
 	}
 	for i := range events {
 		e := &events[i]
-		sig := base64.RawURLEncoding.EncodeToString(digest[32*i : 32*i+32])
+		slot := encoded[i*width : (i+1)*width]
+		base64.RawURLEncoding.Encode(slot, raw[i*sha256.Size:(i+1)*sha256.Size])
+		sig := valkey.BinaryString(slot)
 		var wire []byte
 		if !preflight {
 			wire = q.envelope(e.Payload, nil)
@@ -259,7 +302,7 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 // A negative result asks the caller to verify individual signatures and replayed frames.
 func (q *Client) publishPacked(ctx context.Context, lane string, events []Event, ttl any, ids, digest []byte, mixed bool, immediate int) (int, error) {
 	n := len(events)
-	frames := make([][2]any, 0, (n+63)/64)
+	frames := make([][2]any, 0, (immediate+63)/64+(n-immediate+63)/64)
 	args := make([]string, 1, 3+cap(frames))
 	args[0] = valkey.BinaryString(ids)
 	immediateFrames := 0
@@ -273,13 +316,13 @@ func (q *Client) publishPacked(ctx context.Context, lane string, events []Event,
 		if left == 65 {
 			size = 63
 		}
-		wire := q.encodeFrame(events[i : i+size])
+		wire, count := q.encodeFrame(events[i : i+size])
 		if wire == nil {
 			return -1, nil
 		}
-		frames = append(frames, [2]any{uuid.NewString(), size})
+		frames = append(frames, [2]any{uuid.NewString(), count})
 		args = append(args, valkey.BinaryString(wire))
-		i += size
+		i += count
 	}
 	p := params{"lane": lane, "kind": events[0].Type, "ttl": ttl, "at": stamp(events[0].ScheduledAt), "vector": n, "unique": true, "frames": frames}
 	if q.distributed != nil && q.distributed.opts.Extra["fanoutCoalesceMs"] != nil {
@@ -372,7 +415,7 @@ func verifyReplay(probes message, events []Event, items [][]any) error {
 		if err != nil {
 			return err
 		}
-		bodies, err := unpack(f[1], &budget)
+		bodies, err := unpack(f[1], &budget, true)
 		if err != nil {
 			return err
 		}

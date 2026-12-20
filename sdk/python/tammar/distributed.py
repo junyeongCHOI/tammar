@@ -10,14 +10,14 @@ from uuid import uuid4
 
 import orjson
 
-from . import _uuid, Event
-from ._protocol import Engine, flag, lane_id, name, number, subscriber, _key, _rate, _route
+from . import _packed_turn, _uuid, Event
+from ._protocol import Engine, ack_count, flag, lane_id, name, number, subscriber, _key, _rate, _route
 from ._archive import Archive
 from ._pages import Pages, event_dict
 from ._legacy import Legacy, milliseconds
 from ._persistence import Persistence, forget_pages, persistence_options, restore_pages
 from ._single import Single
-from ._router import Router, scatter
+from ._router import Router, _seed, scatter
 from ._workers import _call, poll, process
 
 _HANDLER = ContextVar("tammar_handler", default=None)
@@ -130,38 +130,84 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
     close = aclose
 
     async def _claim(self, lane, group, limit, scheduled=False, worker=None, read_shard=None, timed=False):
+        _, rows, clock = await self._turn_claim(lane, group, limit, scheduled=scheduled, worker=worker,
+                                                read_shard=read_shard, timed=timed)
+        return rows, clock
+
+    async def _turn_claim(self, lane, group, limit, tokens=(), expected=0, *, scheduled=False, worker=None,
+                          read_shard=None, timed=False, _probe=False):
         await self.start()
-        args = dict(subscriber(lane, group), limit=number(limit, 1, 1000), scheduled=flag(scheduled), decode=True)
+        route = subscriber(lane, group)
+        args = dict(route, limit=number(limit, 1, 1000), scheduled=flag(scheduled), decode=True)
         if timed:
             args["leaseClock"] = True
         if worker is not None:
             args["worker"] = name(worker)
-        cache = self._codec.snapshot(args["lane"], scheduled) if limit < 64 else None
+        cache = self._codec.snapshot(args["lane"], scheduled) if self._codec.partial else None
         if cache:
             args["cache"] = list(cache)
-        suffix = str(uuid4())[2:]
         preferred = self._hinted_shard(args["lane"], scheduled) if limit == 1 and read_shard is None else None
-        for i in self._cycle(read_shard, preferred=preferred):
-            args["seed"] = f"{i:02x}" + suffix
+        active = self._cycle(read_shard, preferred=preferred)
+        if tokens:
+            # Settle in the first claim only if it is already targeting the receipt owner.
+            same = active and all(self._receipt(t) == active[0] for t in tokens)
+            if same and expected == limit == len(tokens) == 1 and tokens[0][34] != "#":
+                args["previous"] = tokens[0]
+            elif same and _packed_turn(tokens, limit):
+                args.update(ids=tokens, expected=expected)
+            else:
+                # A turn requires live receipts even if the next poll targets a different shard.
+                count = ack_count(await self._run("e:ack", dict(route, ids=tokens, turn=True)), expected)
+                if count != expected:
+                    return count, [], None
+                tokens = ()
+        if _probe:
+            args["cold"] = "turn" if tokens else "probe"
+        suffix = str(uuid4())[2:] if len(active) > 1 else None
+        for i in active:
+            args["seed"] = f"{i:02x}" + suffix if suffix else _seed(i)
             if timed:
                 start = asyncio.get_running_loop().time()
             rows = await self._local(i, "e:claim", args)
+            if _probe and rows == -1:
+                # The server found a compact queue before settling any receipt.
+                return 0, None, None
+            if tokens:
+                # Later probes must never submit an ACK again.
+                single = args.pop("previous", None)
+                args.pop("ids", None)
+                args.pop("expected", None)
+                if rows is None and single:
+                    return 0, [], None
+                if not single and rows == -4:
+                    # The combined operation declined a range without settling it.
+                    count = ack_count(await self._run("e:ack", dict(route, ids=tokens, turn=True)), expected)
+                    if count != expected:
+                        return count, [], None
+                    rows = await self._local(i, "e:claim", args)
+                elif not single and not isinstance(rows, list):
+                    return ack_count(rows, expected), [], None
+                tokens = ()
+            if not isinstance(rows, list):
+                raise RuntimeError("Invalid claim reply")
             if rows:
+                if timed and (len(rows) < 2 or type(rows[-1]) is not int or rows[-1] < 0):
+                    raise RuntimeError("Invalid claim clock")
                 clock = start - rows.pop() / 1000 if timed else None
-                return self._codec.rows(rows, cache=cache), clock
-        return [], None
+                return expected, self._codec.rows(rows, cache=cache, limit=limit), clock
+        return expected, [], None
 
     async def consume_events(self, lane, group, limit=1, *, scheduled=False, worker=None, read_shard=None):
+        # Keep the same strict integer check as number(): True and 1.0 also compare equal to 1.
+        if self._fast and type(limit) is int and limit == 1 and read_shard is None:
+            _, event, fallback = await self._single(lane, group, None, scheduled, worker)
+            if not fallback:
+                return [event] if event is not None else []
         return (await self._claim(lane, group, limit, scheduled, worker, read_shard))[0]
 
     async def consume_event(self, lane, group, **options):
         if set(options) - {"worker", "read_shard", "scheduled"}:
             raise TypeError("Unexpected event read option")
-        if self._fast and options.get("read_shard") is None:
-            _, event, fallback = await self._single(lane, group, None, options.get("scheduled", False),
-                                                     options.get("worker"))
-            if not fallback:
-                return event
         rows = await self.consume_events(lane, group, 1, **options)
         return rows[0] if rows else None
 

@@ -8,9 +8,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strconv"
@@ -33,13 +36,13 @@ const (
 
 var bg = context.Background()
 
-func container(t *testing.T) {
+func container(t testing.TB) {
 	if os.Getenv("TAMMAR_TEST_CONTAINER") != "1" {
 		t.Skip("set TAMMAR_TEST_CONTAINER=1")
 	}
 }
 
-func check(t *testing.T, e error) {
+func check(t testing.TB, e error) {
 	t.Helper()
 	if e != nil {
 		t.Fatal(e)
@@ -58,7 +61,7 @@ func job(at time.Time) Event {
 	return Event{ID: uuid.NewString(), Type: "job", Payload: b, ScheduledAt: at}
 }
 
-func open(t *testing.T, name string, store PersistenceStore, edit func(*DistributedOptions)) *DistributedClient {
+func open(t testing.TB, name string, store PersistenceStore, edit func(*DistributedOptions)) *DistributedClient {
 	t.Helper()
 	zero := 0
 	o := DistributedOptions{URL: testURL, Namespace: name, MaintenanceIntervalMS: &zero}
@@ -102,23 +105,46 @@ func wipe(t *testing.T, c valkey.Client, name string) {
 
 func drain(t *testing.T, q *DistributedClient, lane int64, group string) []Delivery {
 	t.Helper()
+	return drainWithLimit(t, q, lane, group, 1)
+}
+
+// drainPacked checks every restored delivery with one claim and ACK per batch.
+func drainPacked(t *testing.T, q *DistributedClient, group string) []Delivery {
+	t.Helper()
+	return drainWithLimit(t, q, 1, group, 64)
+}
+
+func drainWithLimit(t *testing.T, q *DistributedClient, lane int64, group string, limit int) []Delivery {
+	t.Helper()
 	var seen []Delivery
 	for _, scheduled := range []bool{false, true} {
 		for {
-			d, e := q.ConsumeEvent(bg, lane, group, ReadOptions{Scheduled: scheduled})
+			rows, e := q.ConsumeEvents(bg, lane, group, limit, ReadOptions{Scheduled: scheduled})
 			check(t, e)
-			if d == nil {
+			if len(rows) == 0 {
 				break
 			}
-			seen = append(seen, *d)
-			ok, e := q.AckEvent(bg, lane, group, d.Receipt)
-			check(t, e)
-			if !ok {
-				t.Fatal("ack failed")
-			}
+			ackBatch(t, q, lane, group, rows)
+			seen = append(seen, rows...)
 		}
 	}
 	return seen
+}
+
+func ackBatch(t *testing.T, q *DistributedClient, lane int64, group string, rows []Delivery) {
+	t.Helper()
+	if len(rows) == 0 {
+		return
+	}
+	receipts := make([]string, len(rows))
+	for i, row := range rows {
+		receipts[i] = row.Receipt
+	}
+	n, e := q.AckEvents(bg, lane, group, receipts)
+	check(t, e)
+	if n != len(rows) {
+		t.Fatalf("acknowledged %d of %d deliveries", n, len(rows))
+	}
 }
 
 func ids[T Event | Delivery](rows []T) []string {
@@ -1078,16 +1104,27 @@ func TestPersistenceScanMovesPastDrainedWindow(t *testing.T) {
 		check(t, e)
 		bases = append(bases, [2]string{fmt.Sprint(gid) + "|", g})
 	}
-	_, e := q.PublishEvent(bg, 1, job(time.Time{}), 0)
+	first := job(time.Time{})
+	_, e := q.PublishEvent(bg, 1, first, 0)
 	check(t, e)
 	time.Sleep(40 * time.Millisecond)
 	check(t, q.MaintainPersistence(bg, false))
 	// Only the subscription whose base sorts last keeps a waiting job.
-	slices.SortFunc(bases, func(a, b [2]string) int { return strings.Compare(a[0], b[0]) })
-	_, e = q.PublishEvent(bg, 1, job(time.Time{}), 0)
+	last := slices.MaxFunc(bases, func(a, b [2]string) int { return strings.Compare(a[0], b[0]) })
+	second := job(time.Time{})
+	_, e = q.PublishEvent(bg, 1, second, 0)
 	check(t, e)
-	for _, b := range bases[:599] {
-		drain(t, q, 1, b[1])
+	want := ids([]Event{first, second})
+	for _, b := range bases {
+		if b == last {
+			continue
+		}
+		rows, e := q.ConsumeEvents(bg, 1, b[1], 3, ReadOptions{})
+		check(t, e)
+		if got := ids(rows); !slices.Equal(got, want) {
+			t.Fatalf("subscription %s got IDs %v, want %v", b[1], got, want)
+		}
+		ackBatch(t, q, 1, b[1], rows)
 	}
 	time.Sleep(40 * time.Millisecond)
 	check(t, q.MaintainPersistence(bg, false))
@@ -1104,6 +1141,155 @@ func s3Env(t *testing.T) *s3.Client {
 		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
 			return aws.Credentials{AccessKeyID: "test", SecretAccessKey: "test"}, nil
 		})})
+}
+
+func deleteTestStore(t *testing.T, handle http.HandlerFunc) *S3PersistenceStore {
+	t.Helper()
+	server := httptest.NewServer(handle)
+	t.Cleanup(server.Close)
+	client := s3.New(s3.Options{Region: "us-east-1", BaseEndpoint: aws.String(server.URL),
+		UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, RetryMaxAttempts: 1})
+	store, err := NewS3PersistenceStore(client, "gopersist", "test/")
+	check(t, err)
+	return store
+}
+
+func TestS3PersistenceDeleteBatches(t *testing.T) {
+	var batches [][]string
+	var mu sync.Mutex
+	store := deleteTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == "DELETE" {
+			batches = append(batches, []string{strings.TrimPrefix(r.URL.Path, "/gopersist/")})
+			w.WriteHeader(204)
+			return
+		}
+		var body struct {
+			Quiet bool
+			Keys  []string `xml:"Object>Key"`
+		}
+		if r.Method != "POST" || !r.URL.Query().Has("delete") || xml.NewDecoder(r.Body).Decode(&body) != nil || !body.Quiet {
+			t.Error("invalid DeleteObjects request")
+			w.WriteHeader(400)
+			return
+		}
+		batches = append(batches, body.Keys)
+		io.WriteString(w, "<DeleteResult/>")
+	})
+	s := &shardPersist{w: &persistWorker{s: &persistSettings{store: store}}}
+	keys := make([]string, 1002)
+	for i := range keys {
+		keys[i] = "a&b/" + strconv.Itoa(i)
+	}
+	for _, n := range []int{0, 1, 1001, 1002} {
+		check(t, s.remove(bg, keys[:n]))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(batches) != 5 {
+		t.Fatalf("got %d requests, want 5", len(batches))
+	}
+	for i, want := range [][]string{keys[:1], keys[:1000], keys[1000:1001], keys[:1000], keys[1000:]} {
+		if len(batches[i]) != len(want) {
+			t.Fatalf("request %d: got %d keys, want %d", i, len(batches[i]), len(want))
+		}
+		for j, key := range want {
+			if batches[i][j] != "test/"+key {
+				t.Fatalf("unexpected key %q", batches[i][j])
+			}
+		}
+	}
+}
+
+func TestS3PersistenceDeleteFallback(t *testing.T) {
+	for _, status := range []int{405, 501, 403} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var multi, single atomic.Int32
+			store := deleteTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "DELETE" {
+					single.Add(1)
+					w.WriteHeader(204)
+					return
+				}
+				if multi.Add(1) == 1 && status == 501 {
+					io.WriteString(w, "<DeleteResult/>")
+					return
+				}
+				w.WriteHeader(status)
+			})
+			s := &shardPersist{w: &persistWorker{s: &persistSettings{store: store}}}
+			keys := []string{"a", "b", "c"}
+			want := int32(1)
+			if status == 501 {
+				// A successful first batch must not be retried in the fallback.
+				for i := range 1000 {
+					keys = append(keys, strconv.Itoa(i))
+				}
+				want++
+			}
+			err := s.remove(bg, keys)
+			if multi.Load() != want {
+				t.Fatalf("got %d multi-delete requests", multi.Load())
+			}
+			if status == 403 {
+				if statusCode(err) != 403 || single.Load() != 0 {
+					t.Fatalf("unexpected fallback: %v, singles %d", err, single.Load())
+				}
+			} else if err != nil || single.Load() != 3 {
+				t.Fatalf("missing fallback: %v, singles %d", err, single.Load())
+			}
+		})
+	}
+}
+
+func TestS3PersistenceDeletePreservesNonXMLKeys(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	store := deleteTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(204)
+	})
+	store.prefix = "a\x01/"
+	s := &shardPersist{w: &persistWorker{s: &persistSettings{store: store}}}
+	check(t, s.remove(bg, []string{"a", "b"}))
+	mu.Lock()
+	defer mu.Unlock()
+	slices.Sort(paths)
+	same(t, paths, []string{"/gopersist/a\x01/a", "/gopersist/a\x01/b"})
+}
+
+func TestS3PersistenceRetriesPartialDelete(t *testing.T) {
+	container(t)
+	var attempts atomic.Int32
+	store := deleteTestStore(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "GET":
+			io.WriteString(w, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+		case "POST":
+			if attempts.Add(1) == 1 {
+				io.WriteString(w, "<DeleteResult><Error><Code>AccessDenied</Code><Key>test/b</Key></Error></DeleteResult>")
+				return
+			}
+			io.WriteString(w, "<DeleteResult/>")
+		default:
+			w.WriteHeader(204)
+		}
+	})
+	q := manual(t, namespace(), store, 20, nil)
+	persist(t, q, false)
+	shard := q.persistence.shards[0]
+	shard.objects = map[uint32]string{1: "a", 2: "b"}
+	err := q.MaintainPersistence(bg, true)
+	if err == nil || !strings.Contains(err.Error(), "AccessDenied") || len(shard.objects) != 2 {
+		t.Fatalf("lost a partial failure: %v, objects %v", err, shard.objects)
+	}
+	persist(t, q, true)
+	if len(shard.objects) > 0 || attempts.Load() != 2 {
+		t.Fatal("failed batch was not retried")
+	}
 }
 
 func TestS3PersistenceStore(t *testing.T) {
@@ -1123,9 +1309,9 @@ func TestS3PersistenceStore(t *testing.T) {
 	if b, e := store.Get(bg, "missing"); b != nil || e != nil {
 		t.Fatal("missing object:", b, e)
 	}
-	for _, k := range append(keys, "missing") {
-		check(t, store.Delete(bg, k))
-	}
+	shard := &shardPersist{w: &persistWorker{s: &persistSettings{store: store}}}
+	check(t, shard.remove(bg, append(keys, "missing")))
+	check(t, store.Delete(bg, "missing"))
 	if keys, _ = store.List(bg, "x/"); len(keys) != 0 {
 		t.Fatal(keys)
 	}
@@ -1203,12 +1389,13 @@ return n`).Numkeys(0).Arg("{tammar:"+name+"*}:*").Build()).AsInt64()
 
 func jobs(n, size int) []Event {
 	out := make([]Event, n)
+	if size == 0 {
+		size = 48
+	}
 	for i := range out {
-		out[i] = job(time.Time{})
-		if size > 0 {
-			out[i].Payload = make([]byte, size)
-			rand.Read(out[i].Payload)
-		}
+		payload := make([]byte, size)
+		rand.Read(payload)
+		out[i] = Event{ID: uuid.NewString(), Type: "job", Payload: payload}
 	}
 	return out
 }
@@ -1227,13 +1414,9 @@ func consume(t *testing.T, q *DistributedClient, group string, n int) map[string
 	t.Helper()
 	rows, e := q.ConsumeEvents(bg, 1, group, n, ReadOptions{})
 	check(t, e)
-	read := map[string]bool{}
+	ackBatch(t, q, 1, group, rows)
+	read := make(map[string]bool, len(rows))
 	for _, d := range rows {
-		ok, e := q.AckEvent(bg, 1, group, d.Receipt)
-		check(t, e)
-		if !ok {
-			t.Fatal("ack failed")
-		}
 		read[d.ID] = true
 	}
 	return read
@@ -1314,13 +1497,13 @@ func TestPersistenceInterruptedPackedRecovery(t *testing.T) {
 	if e := peer.MaintainPersistence(bg, false); e == nil || !strings.Contains(e.Error(), "TAMMAR.LOST") {
 		t.Fatal("expected the lost restore:", e)
 	}
-	seen := drain(t, peer, 1, "a")
+	seen := drainPacked(t, peer, "a")
 	if len(seen) != 1000 {
 		t.Fatal("first batch:", len(seen))
 	}
 	peer.nodes[0].db = db
 	persist(t, peer, false)
-	same(t, ids(append(seen, drain(t, peer, 1, "a")...)), ids(batch))
+	same(t, ids(append(seen, drainPacked(t, peer, "a")...)), ids(batch))
 }
 
 // twoEpochs saves the same frames in two epochs, then loses the namespace.
@@ -1402,8 +1585,9 @@ func TestPersistencePacketAcrossObjects(t *testing.T) {
 	wipe(t, c, name)
 	peer := open(t, name, store, nil)
 	persist(t, peer, false)
-	same(t, ids(drain(t, peer, 1, "a")), ids(batch))
-	same(t, ids(drain(t, peer, 1, "b")), ids(batch))
+	want := ids(batch)
+	same(t, ids(drainPacked(t, peer, "a")), want)
+	same(t, ids(drainPacked(t, peer, "b")), want)
 }
 
 func TestPersistenceInterruptedBetweenObjects(t *testing.T) {
@@ -1437,14 +1621,14 @@ func TestPersistenceInterruptedBetweenObjects(t *testing.T) {
 	if e := peer.MaintainPersistence(bg, false); e == nil || !strings.Contains(e.Error(), "TAMMAR.LOST") {
 		t.Fatal("expected the lost progress read:", e)
 	}
-	a, b := drain(t, peer, 1, "a"), drain(t, peer, 1, "b")
+	a, b := drainPacked(t, peer, "a"), drainPacked(t, peer, "b")
 	if len(b) == 0 {
 		t.Fatal("the first object restored nothing for b")
 	}
 	peer.nodes[0].db = db
 	persist(t, peer, false)
-	same(t, ids(append(a, drain(t, peer, 1, "a")...)), ids(without(batch, read)))
-	same(t, ids(append(b, drain(t, peer, 1, "b")...)), ids(batch))
+	same(t, ids(append(a, drainPacked(t, peer, "a")...)), ids(without(batch, read)))
+	same(t, ids(append(b, drainPacked(t, peer, "b")...)), ids(batch))
 }
 
 func TestPersistenceShardedPackets(t *testing.T) {
@@ -1468,6 +1652,6 @@ func TestPersistenceShardedPackets(t *testing.T) {
 	peer := open(t, name, store, shards)
 	persist(t, peer, false)
 	packed(t, c, name, before)
-	same(t, ids(drain(t, peer, 1, "a")), ids(batch))
-	same(t, ids(drain(t, peer, 1, "b")), ids(without(batch, read)))
+	same(t, ids(drainPacked(t, peer, "a")), ids(batch))
+	same(t, ids(drainPacked(t, peer, "b")), ids(without(batch, read)))
 }

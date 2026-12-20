@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { CommandDeadlines } from './wire.js';
 import { checkNamespace, endpoint as parseEndpoint } from './endpoint.js';
 import { createRequire } from 'node:module';
-import { Engine, GroupReads, checkGroupRows, type ConnectionOptions } from './engine.js';
+import { Engine, GroupReads, assignmentLost, checkGroupRows, pollsShard, type ConnectionOptions } from './engine.js';
 import { fanoutTicket, type FanoutRoute } from './fanout.js';
 import { EVENT_PAGE_BYTES } from './events.js';
 import { Assignment, validateAssignment } from './assignment.js';
@@ -264,18 +264,18 @@ export class ShardRouter extends ShardData {
     }
     for (;;) {
       // Ownership can change while waiting for a fence or borrowed quota. ACKs remain routable.
-      if (this.assignment && (op === 'e:dispatch' || op === 'e:joint' || op === 'e:ready' ||
-          op === 'e:pages' || op === 'e:claim' || op === 'l:get') && !this.active.includes(shard)) {
+      if (this.assignment && pollsShard(op) && !this.active.includes(shard)) {
         if ((op === 'e:claim' && params.previous) || (op === 'l:get' && params.prev)) {
           params = { ...params, limit: 0 };
         } else {
           if (op === 'l:get') return [previous ? 1 : 0, []];
-          if (op === 'e:pages' && params.ids) return -4;
+          if ((op === 'e:pages' || op === 'e:claim') && params.ids) return -4;
           if (params.pages) return this.local(shard, 'e:jointAck', { groups: params.groups, pages: params.pages });
           return [];
         }
       }
       const result = await this.nodes[shard].run(op, params, bodies, indexes);
+      if (result === assignmentLost) continue;
       if (result === -8) {
         await (this.control.barrier ?? (this.recovery ??= this.recover('retry').finally(() => { this.recovery = undefined; })));
         continue;
@@ -284,6 +284,8 @@ export class ShardRouter extends ShardData {
         // A peer started a refill on this shard. The preceding ACK is already durable.
         await this.control.waitForRefill(shard);
         params = { ...params, rebalanced: true, previous: undefined };
+        delete params.ids;
+        delete params.expected;
         continue;
       }
       if (result !== -7) {
@@ -294,6 +296,7 @@ export class ShardRouter extends ShardData {
       transferred = true;
       // The script already accepted the preceding ACK before checking limits.
       params = { ...params, rebalanced: true, previous: undefined, prev: undefined, pages: undefined, expected: undefined };
+      if (op === 'e:claim') delete params.ids;
       const groups = op === 'e:joint' ? params.groups : undefined;
       // A single fanout can cost more than an entire transfer quantum.
       for (let pass = 0; pass < (groups?.length ?? 1); pass++) {
@@ -318,15 +321,15 @@ export class ShardRouter extends ShardData {
     this.observations.flush();
     this.writes?.flush();
     const shards = this.assignment ? this.active : this.nodes.map((_, i) => i);
-    const tasks: Promise<unknown>[] = [];
-    for (const index of shards) {
-      tasks.push(
-        this.sweepAssigned(index, shards),
-        this.local(index, 'g:maintain', { limit: 256, background: true }),
-        this.local(index, 'l:tick', { limit: 1000 }, [], ['legacy:ready', 'legacy:dead']),
-      );
-    }
-    await finishMaintenance(tasks);
+    await finishMaintenance(shards.map(async index => {
+      const due = await this.nodes[index].maintenanceDue();
+      if (this.assignment && shards !== this.active) return;
+      const tasks: Promise<unknown>[] = [];
+      if (due & 1) tasks.push(this.sweepAssigned(index, shards));
+      if (due & 2) tasks.push(this.local(index, 'g:maintain', { limit: 256, background: true }));
+      if (due & 4) tasks.push(this.local(index, 'l:tick', { limit: 1000 }, [], ['legacy:ready', 'legacy:dead']));
+      await finishMaintenance(tasks);
+    }));
   }
 
   private async sweepAssigned(index: number, shards: readonly number[]): Promise<void> {

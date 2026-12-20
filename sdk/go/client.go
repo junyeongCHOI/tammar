@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -47,7 +48,7 @@ type Client struct {
 	events, control   []string
 	grace             int64
 	persist, compress bool
-	partial           atomic.Pointer[partialFrame]
+	partial           atomic.Pointer[partialFrames]
 	distributed       *DistributedClient
 	index             int
 	prefix            string
@@ -132,6 +133,49 @@ func (q *Client) Close() { q.db.Close(); q.partial.Store(nil) }
 type params map[string]any
 type message = valkey.ValkeyMessage
 
+var errAssignmentLost = errors.New("tammar: read shard no longer assigned")
+
+// Check after acquiring a dispatch slot and again if a missing script
+// requires EVAL. A rejected command has not run, so its ACK remains routable.
+type pollingClient struct {
+	valkey.Client
+	node *Client
+	lost bool
+}
+
+func (c *pollingClient) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+	if !slices.Contains(c.node.distributed.assigned(), c.node.index) {
+		c.lost = true
+		return valkey.ValkeyResult{}
+	}
+	return c.Client.Do(ctx, cmd)
+}
+
+func (q *Client) exec(ctx context.Context, program *valkey.Lua, keys, args []string, poll bool) (message, error) {
+	if q.distributed != nil {
+		select {
+		case q.distributed.slots <- struct{}{}:
+			defer func() { <-q.distributed.slots }()
+		case <-ctx.Done():
+			return message{}, ctx.Err()
+		}
+	}
+	var result valkey.ValkeyResult
+	if poll {
+		c := &pollingClient{Client: q.db, node: q}
+		result = program.Exec(ctx, c, keys, args)
+		if c.lost {
+			return message{}, errAssignmentLost
+		}
+	} else {
+		result = program.Exec(ctx, q.db, keys, args)
+	}
+	if err := result.NonValkeyError(); err != nil {
+		return message{}, fmt.Errorf("%w: %w", ErrUnknownOutcome, err)
+	}
+	return result.ToMessage()
+}
+
 func (q *Client) call(ctx context.Context, op string, p params, bodies ...string) (message, error) {
 	if err := ctx.Err(); err != nil {
 		return message{}, err
@@ -185,27 +229,24 @@ func (q *Client) run(ctx context.Context, op string, p params, indexes []string,
 	args := make([]string, 2+len(bodies))
 	args[0] = op
 	copy(args[2:], bodies)
+	poll := false
+	if sharded && q.distributed.opts.WorkerGroup != "" {
+		switch op {
+		case "e:claim", "e:pages", "e:ready", "e:dispatch", "e:joint", "l:get":
+			poll = p["limit"] != 0
+		}
+	}
 	for attempt := 0; attempt < 32; attempt++ {
 		b, err := json.Marshal(p)
 		if err != nil {
 			return message{}, err
 		}
 		args[1] = valkey.BinaryString(b)
-		if q.distributed != nil {
-			select {
-			case q.distributed.slots <- struct{}{}:
-			case <-ctx.Done():
-				return message{}, ctx.Err()
-			}
+		m, err := q.exec(ctx, program, keys, args, poll)
+		if err == errAssignmentLost && (p["previous"] != nil || p["prev"] != nil) {
+			p["limit"], poll = 0, false
+			continue
 		}
-		result := program.Exec(ctx, q.db, keys, args)
-		if q.distributed != nil {
-			<-q.distributed.slots
-		}
-		if err = result.NonValkeyError(); err != nil {
-			return message{}, fmt.Errorf("%w: %w", ErrUnknownOutcome, err)
-		}
-		m, err := result.ToMessage()
 		if !sharded || err != nil || !m.IsInt64() {
 			return m, err
 		}
@@ -259,6 +300,9 @@ func (q *Client) run(ctx context.Context, op string, p params, indexes []string,
 		p["rebalanced"] = true
 		for _, k := range []string{"previous", "prev", "pages", "expected"} {
 			delete(p, k)
+		}
+		if op == "e:claim" {
+			delete(p, "ids")
 		}
 	}
 	return message{}, errors.New("tammar: shard change did not converge")

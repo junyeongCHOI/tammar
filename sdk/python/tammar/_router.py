@@ -5,6 +5,7 @@ import asyncio
 import os
 import secrets
 import warnings
+from collections import defaultdict
 from itertools import islice
 from base64 import urlsafe_b64encode
 from binascii import crc_hqx
@@ -19,7 +20,7 @@ from redis.exceptions import NoScriptError, ResponseError
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from . import Queue, _uuid
-from ._codec import _uuid as format_id
+from ._codec import _uuid as format_id, _uuids
 from ._protocol import _CONTROL, _EVENT, _CHANGE, Engine, number, script, flag
 from ._workers import _call
 
@@ -27,6 +28,8 @@ _EDITS = set("""g:retention g:delete g:deleteQuota g:deleteConsumer g:lane g:quo
     g:create g:rate g:state g:scale g:delay g:fair g:groups g:attach g:detach
     e:create e:pause e:rate e:filters""".split())
 _CLAIMS = {"e:claim", "e:joint", "e:dispatch", "e:ready", "l:get", "e:pages"}
+_VERSION4 = bytes((n & 15) | 64 for n in range(256))
+_VARIANT = bytes((n & 63) | 128 for n in range(256))
 
 
 class RuntimeFailure(RuntimeError):
@@ -90,22 +93,43 @@ def _identity(url):
     return f"{host}:{parsed.port or 6379}"
 
 
+def _random_ids(count):
+    data = bytearray(os.urandom(16 * count))
+    data[6::16] = data[6::16].translate(_VERSION4)
+    data[8::16] = data[8::16].translate(_VARIANT)
+    return data
+
+
+def _seed(index):
+    # Receipt UUIDs reserve the first byte for the owning shard.
+    data = bytearray(os.urandom(16))
+    data[0] = index
+    data[6] = _VERSION4[data[6]]
+    data[8] = _VARIANT[data[8]]
+    return format_id(data)
+
+
+def _seeds(index, count):
+    if count == 1:
+        return [_seed(index)]
+    data = _random_ids(count)
+    data[::16] = bytes([index]) * count
+    return _uuids(data)
+
+
 def ids(index, width, count):
     number(index, 0, number(width, 1, 256) - 1)
-    data = bytearray(os.urandom(16 * number(count, 1, 1000)))
-    out = []
+    data = _random_ids(number(count, 1, 1000))
     mask = width - 1
-    for i in range(0, len(data), 16):
-        data[i + 6] = (data[i + 6] & 15) | 64
-        data[i + 8] = (data[i + 8] & 63) | 128
-        if width & mask:
+    if width & mask:
+        for i in range(0, len(data), 16):
             raw = int.from_bytes(data[i + 12:i + 16], "big")
             suffix = raw - raw % width + index
             data[i + 12:i + 16] = (suffix - width if suffix >= 2**32 else suffix).to_bytes(4, "big")
-        else:
-            data[i + 15] = (data[i + 15] & ~mask) | index
-        out.append(format_id(data[i:i + 16]))
-    return out
+    elif mask:
+        for i in range(15, len(data), 16):
+            data[i] = (data[i] & ~mask) | index
+    return _uuids(data)
 
 
 async def _eval(client, file, keys, *args):
@@ -124,7 +148,7 @@ async def _eval(client, file, keys, *args):
 
 
 class _Node:
-    __slots__ = ("client", "control", "events", "legacy", "retention", "prefix", "extra", "file", "legacy_file")
+    __slots__ = ("client", "control", "events", "compact", "legacy", "retention", "prefix", "extra", "file", "legacy_file")
 
     def __init__(self, client, tag, extra, sharded, dispatch):
         self.client = client
@@ -136,6 +160,7 @@ class _Node:
         self.events, self.control, self.legacy, self.retention = [
             tuple(names[key] for key in (keys + suffix).split())
             for keys in (_EVENT, _CONTROL, legacy, retention)]
+        self.compact = (*self.events[-2:], self.control[4]) if sharded else self.events[-2:]
         self.extra = extra
         self.file = "sharded.lua" if sharded else "events.lua"
         self.legacy_file = "sharded-legacy.lua" if sharded else "legacy.lua"
@@ -204,9 +229,11 @@ class Router(Queue):
         if self._dispatch and not (pack and self._auto and self._fanout):
             raise ValueError("readyFanout requires automatic batching, packing and fanout groups")
         self._fast = flag(c.get("fastSingle", bool(self._fanout)))
+        self._regular_reads = bytearray(width)
         a = auto if isinstance(auto, dict) else {}
         self._items = number(a.get("maxItems", 64), 1, 1000)
         self._adaptive = flag(a.get("adaptive", "maxItems" not in a))
+        self._early_flush = self._adaptive and not self._fanout and "maxWaitMs" not in a
         if isinstance(compression, dict):
             self._codec.configure(compression)
         self._size = number(a.get("maxBytes", self._size), 1, 64 << 20)
@@ -262,7 +289,6 @@ class Router(Queue):
         self._claim_hint = None
         self._hint_budget = 8
         self._publisher = secrets.randbelow(width)
-        self._inflight = asyncio.Semaphore(connections)
         pipeline = c.get("pipelineDepth", "auto")
         if pipeline != "auto":
             depth = number(pipeline, 1, 64)
@@ -335,16 +361,21 @@ class Router(Queue):
 
     async def warmup(self):
         await self.start()
-        await scatter(c.ping() for c in self._pools.values())
+
+        async def send(command, *args):
+            async with self._inflight:
+                return await command(*args)
+
+        await scatter(send(c.ping) for c in self._pools.values())
         scripts = [script(self._nodes[0].file)[0], script(self._nodes[0].legacy_file)[0]]
         if self._fast:
             scripts.extend(script(name)[0] for name in ("offer.lua", "turn.lua", "fanout.lua"))
         if self._sharded:
             scripts.extend((script("membership.lua")[0], script("planner.lua")[0]))
-        await scatter((c.script_load(lua) for c in self._pools.values() for lua in scripts), self._connections)
+        await scatter((send(c.script_load, lua) for c in self._pools.values() for lua in scripts), self._connections)
 
     async def _membership(self, lease):
-        async with self._renewing:
+        async with self._renewing, self._inflight:
             start = monotonic()
             key = self._nodes[0].prefix + "workers:" + urlsafe_b64encode(self._worker.encode()).rstrip(b"=").decode()
             value = await _eval(self.client, "membership.lua", (key, key + ":plan"), self._member, lease, self._width)
@@ -420,10 +451,12 @@ class Router(Queue):
         key = (self._nodes[0].control[4],)
         async def send(index, command, args):
             node = self._nodes[int(index)]
-            return await _eval(node.client, node.file, node.control, command, args)
+            async with self._inflight:
+                return await _eval(node.client, node.file, node.control, command, args)
         async with self._changing:
             while True:
-                response = await _eval(self.client, "planner.lua", key, raw, *replies)
+                async with self._inflight:
+                    response = await _eval(self.client, "planner.lua", key, raw, *replies)
                 if response[0] == b"done":
                     return response[1] if len(response) > 1 else None
                 if response[0] != b"run" or len(response) % 3 != 2:
@@ -435,28 +468,32 @@ class Router(Queue):
                     replies = await scatter((send(*response[j:j + 3]) for j in range(2, len(response), 3)), self._connections)
 
     async def _local(self, index, op, p, *bodies, indexes=()):
-        async with self._inflight:
-            return await self._execute(index, op, p, *bodies, indexes=indexes)
-
-    async def _execute(self, index, op, p, *bodies, indexes=()):
         node = self._nodes[index]
         if not self._sharded:
             if op in _CHANGE:
                 p = dict(p, change=str(uuid4()))
-            return await node.execute(op, p, *bodies, indexes=indexes)
+            async with self._inflight:
+                return await node.execute(op, p, *bodies, indexes=indexes)
         moved = False
         previous = p.get("prev")
         while True:
-            if self._worker and op in _CLAIMS and index not in self._active():
-                if op == "l:get":
-                    if not p.get("prev"):
-                        return [int(bool(previous)), []]
-                    p = dict(p, limit=0)
-                elif op == "e:claim" and p.get("previous"):
-                    p = dict(p, limit=0)
-                else:
-                    return []
-            reply = await node.execute(op, p, *bodies, indexes=indexes)
+            # A planner retry needs its own connection, even with a pool size of one.
+            async with self._inflight:
+                if self._worker and op in _CLAIMS and index not in self._active():
+                    if op == "l:get":
+                        if not p.get("prev"):
+                            return [int(bool(previous)), []]
+                        p = dict(p, limit=0)
+                    elif op == "e:claim" and (p.get("previous") or p.get("ids")):
+                        p = dict(p, limit=0)
+                    elif op == "e:pages" and p.get("ids"):
+                        return -4
+                    elif op == "e:dispatch" and p.get("pages"):
+                        # The lease expired while waiting for a connection. Only settle.
+                        op, p = "e:jointAck", dict(groups=p["groups"], pages=p["pages"])
+                    else:
+                        return []
+                reply = await node.execute(op, p, *bodies, indexes=indexes)
             if reply == -8:
                 await self._change()
                 continue
@@ -464,6 +501,9 @@ class Router(Queue):
                 await asyncio.sleep(.002)
                 p = dict(p, rebalanced=True)
                 p.pop("previous", None)
+                p.pop("cold", None)
+                p.pop("ids", None)
+                p.pop("expected", None)
                 continue
             if reply != -7:
                 if moved and previous:
@@ -475,7 +515,7 @@ class Router(Queue):
                 return -4 if op == "e:joint" else []
             moved = True
             p = dict(p, rebalanced=True)
-            for k in ("previous", "prev", "pages", "expected"):
+            for k in ("previous", "prev", "pages", "expected", "ids", "cold"):
                 p.pop(k, None)
             credit = dict(target=index, chunk=self._chunk, required=p["limit"], lane=p["lane"])
             if "name" in p:
@@ -528,27 +568,28 @@ class Router(Queue):
         if self._width == 1:
             return await self._local(0, op, p)
         items = p[field]
-        first = route(items[0])
-        if all(route(item) == first for item in items):
-            return await self._local(first, op, p)
-        parts = {}
+        if len(items) == 1:
+            return await self._local(route(items[0]), op, p)
+        parts = defaultdict(list)
         for item in items:
-            parts.setdefault(route(item), []).append(item)
+            parts[route(item)].append(item)
+        if len(parts) == 1:
+            return await self._local(next(iter(parts)), op, p)
         return sum(await scatter(self._local(i, op, p | {field: rows}) for i, rows in parts.items()))
 
-    async def _publish(self, lane, events, ttl):
+    async def _publish(self, lane, events, ttl, *, grouped=False):
         publish = super()._publish
-        if self._width == 1 or len(events) == 1:
-            return await publish(lane, events, ttl)
-        parts = {}
+        if grouped or self._width == 1 or len(events) == 1:
+            return await publish(lane, events, ttl, grouped=grouped)
+        parts = defaultdict(list)
         mask = self._shard_mask
         if mask is None:
             for event in events:
                 i = int.from_bytes(event._binary[-4:], "big") % self._width
-                parts.setdefault(i, []).append(event)
+                parts[i].append(event)
         else:
             for event in events:
-                parts.setdefault(event._binary[15] & mask, []).append(event)
+                parts[event._binary[15] & mask].append(event)
         if len(parts) == 1:
             return await publish(lane, events, ttl)
         groups = list(parts.values())
@@ -565,7 +606,7 @@ class Router(Queue):
                      else int.from_bytes(bodies[0][12:16], "big") % self._width)
             return await self._local(index, op, p, *bodies)
         if op == "e:publish":
-            index = self._owner(p["items"][0][0])
+            index = 0 if self._width == 1 else self._owner(p["items"][0][0])
             return await self._local(index, op, p, *bodies)
         if op in ("e:ack", "e:fail", "e:jointAck"):
             return await self._settle(op, p, self._receipt)

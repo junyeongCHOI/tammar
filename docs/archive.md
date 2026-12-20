@@ -42,7 +42,7 @@ For a paused group, the S3 sink combines eligible subscriptions under the same p
 
 The reservation budget limits concurrent archive work. Allow separate headroom for Node, Valkey, connections and buffers. Large raw bodies travel in 2 MiB chunks. Valkey still reads a whole hash field to serve a chunk. Encoded frames require space for decoding. A record that fails a size or integrity check stays in the queue. An explicit limit must fit the complete encoded page.
 
-The default prefix is `tammar/archive/v1/` for both formats. The sink streams gzip into a private temporary file and sends it with a fixed length and SHA-256 checksum. Set `temporaryDirectory` on a volume that can hold the compressed pages and any candidate stream being compared. Each call cleans up after completion or cancellation. A process crash may leave a `tammar-archive-*` directory.
+The default prefix is `tammar/archive/v1/` for both formats. The JavaScript sink keeps the compressed bytes in memory when a synchronous, unbundled page fits in one encoder chunk (up to 64 KiB). For larger pages, streams and bundles it writes gzip to a private temporary file. Both paths send a fixed length and SHA-256 checksum. Set `temporaryDirectory` on a volume that can hold the compressed pages and any candidate stream being compared. Each call cleans up after completion or cancellation. A process crash may leave a `tammar-archive-*` directory.
 
 ## Upload recovery
 
@@ -70,6 +70,7 @@ await queue.resumeConsumerGroup(42, 'metadata', { restore: true })
 
 - Restored jobs keep their IDs and payloads. They go ahead of the jobs that waited through the pause, in archive order. Pages archived after the restore started wait for the next resume, which also restores them when the earlier restore has not finished.
 - Each page applies once, even when a restore is retried with `restoreConsumerGroup(lane, group)`. A page whose object has expired is skipped. A damaged page is reported to `onIdleError` and skipped. Jobs of a lane closed to publishing are skipped.
+- The S3 sink checks the compressed length and SHA-256 against the saved receipt. Restore uses `sink.maxPageBytes` when decompressing each page. If the reader's limit is too small, the restore stops and keeps the receipt for a retry with a larger limit.
 - An event that another subscription still holds in a shared form waits until that subscription finishes it. `restoreConsumerGroup` counts these jobs as `pending`, and retention maintenance retries them every 30 seconds.
 - A restore requires the subscription to be resumed first. A resume without `restore`, or deleting the subscription, drops the list of pages, and the pages stay in the archive.
 - Restored jobs start at attempt zero. Grant `s3:GetObject` on the archive prefix.

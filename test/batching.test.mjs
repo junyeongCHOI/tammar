@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { Admission } from '../dist/admission.js'
 import { AutoBatcher } from '../dist/auto-batch.js'
-import { unpackBodies } from '../dist/arrays.js'
+import { BufferedLane } from '../dist/buffered.js'
+import { BulkBatcher } from '../dist/bulk.js'
+import { FRAME_LIMIT, unpackBodies } from '../dist/arrays.js'
 import { Engine, UnknownOutcomeError } from '../dist/engine.js'
+import { claimedBlock } from '../dist/event-block.js'
+import { Queue } from '../dist/index.js'
 import { shardIndex } from '../dist/shard-data.js'
 
 const hex = n => (n >>> 0).toString(16).padStart(8, '0')
@@ -60,10 +65,168 @@ test('repeated and colliding UUIDs keep independent insert results', async () =>
   }
 })
 
+test('large automatic and multi-shard batches respect both frame limits and keep timestamps aligned', async () => {
+  const part = Buffer.alloc(FRAME_LIMIT / 2 - 14, 5)
+  const options = { maxBytes: FRAME_LIMIT * 2, maxWaitMs: 100 }
+  const assertFrames = batch => {
+    assert.deepEqual(batch.frames?.map(frame => frame.length), [FRAME_LIMIT, 25])
+    assert.deepEqual(batch.frames.flatMap(frame => unpackBodies(frame)), [part, part, Buffer.of(9)])
+    assert.deepEqual(batch.timestamps, [100, 110, 105])
+    assert.deepEqual(batch.ids, [uuid(0), uuid(2), uuid(4)])
+  }
+  const auto = new AutoBatcher(options, async batch => {
+    assertFrames(batch)
+    return [true, false, true]
+  }, true)
+  const rows = [part, part, Buffer.of(9)]
+  const times = [100, 110, 105]
+  const tasks = rows.map((body, i) =>
+    auto.push('event', 1, uuid(i * 2), body, new Date(times[i]), null, 'job'))
+  const [result] = await Promise.all([Promise.all(tasks), auto.close()])
+  assert.deepEqual(result, [true, false, true])
+
+  // There is room for the last body but not the extra frame header.
+  const maxBytes = FRAME_LIMIT - 15
+  const sizes = []
+  const tight = new AutoBatcher({ maxBytes }, async batch => {
+    sizes.push((batch.frames ?? [batch.bodies]).reduce((n, frame) => n + frame.length, -20))
+    return batch.ids.map(() => true)
+  }, true)
+  const requests = rows.map((body, i) => tight.push('event', 1, uuid(i), body, null, null, 'job'))
+  await Promise.all([...requests, tight.close()])
+  assert.deepEqual(sizes, [FRAME_LIMIT - 20, 5])
+
+  // With 65 immediate rows, the last two already share a second frame.
+  // Splitting the first must move the start of the scheduled frames as well.
+  const bodies = [...rows, ...Array.from({ length: 64 }, (_, i) => Buffer.of(i))]
+  const ids = bodies.map((_, i) => uuid(i * 2))
+  const dates = new Array(65).concat(110, 105)
+  const bulk = new BulkBatcher(options, 2, () => assert.fail('unexpected merged call'), async parts => {
+    const batch = parts.get(0)
+    assert.equal(batch.immediateFrames, 3)
+    assert.deepEqual(batch.frames.map(frame => frame.readInt32BE(12)), [2, 61, 2, 2])
+    assert.deepEqual(batch.frames.flatMap(frame => unpackBodies(frame)), bodies)
+    assert.deepEqual(batch.timestamps, dates)
+    assert.deepEqual(batch.ids, ids)
+    assert.deepEqual(unpackBodies(parts.get(1).bodies), [Buffer.of(10)])
+    return bodies.length + 1
+  })
+  const send = bulk.push(1, null, [...ids, uuid(1)], 'job', dates.concat(102),
+    [...bodies, Buffer.of(10)], new Map([[0, ids.map((_, i) => i)], [1, [ids.length]]]))
+  bulk.close()
+  assert.equal(await send, bodies.length + 1)
+})
+
+test('mixed shard conflicts retry each original call with its own immediate and scheduled bodies', async () => {
+  const retries = []
+  const bulk = new BulkBatcher({}, 2, async (batch, checking) => {
+    assert.equal(checking, true)
+    if (new Set(batch.ids).size !== batch.ids.length) throw new Error('ERR duplicate ID in batch')
+    return []
+  }, async parts => {
+    const rows = []
+    for (const batch of parts.values()) {
+      const bodies = (batch.frames ?? [batch.bodies]).flatMap(frame => unpackBodies(frame))
+      batch.ids.forEach((id, i) => rows.push([id, batch.timestamps?.[i], bodies[i][0]]))
+    }
+    retries.push(rows)
+    return retries.length === 1 ? 3 : 2
+  })
+  const push = n => bulk.push(1, null, [uuid(0), uuid(2 * n), uuid(2 * n + 1)], 'job', [0, undefined, n],
+    [Buffer.of(0), Buffer.of(n), Buffer.of(10 + n)], new Map([[0, [0, 1]], [1, [2]]]))
+  const tasks = [push(1), push(2)]
+  bulk.close()
+  assert.deepEqual(await Promise.all(tasks), [3, 2])
+  assert.deepEqual(retries, [1, 2].map(n => [
+    [uuid(2 * n), undefined, n], [uuid(0), 0, 0], [uuid(2 * n + 1), n, 10 + n]
+  ]))
+})
+
+test('closing waits for accepted sends and releases shared capacity only after settlement', async () => {
+  const admission = new Admission({ maxPending: 3, maxPendingBytes: 5 })
+  const finish = Promise.withResolvers()
+  const lane = new BufferedLane({
+    closed: () => false, attach() {}, detach() {},
+    send: () => finish.promise
+  }, {}, admission)
+  const auto = new AutoBatcher({}, async () => [true], true, 1, admission)
+  const push = () => auto.push('event', 1, uuid(0), Buffer.alloc(2), null, null, 'job')
+  const one = lane.enqueue(uuid(1), Buffer.alloc(3))
+  const two = push()
+  assert.throws(push, { code: 'TAMMAR_CAPACITY' })
+  const closing = lane.close()
+  await assert.rejects(lane.enqueue(uuid(2), Buffer.alloc(0)), /closed/)
+  await auto.close()
+  assert.equal(await two, true)
+  assert.throws(() => admission.reserve(1, 3), { code: 'TAMMAR_CAPACITY' })
+  finish.resolve([false])
+  assert.equal(await one, false)
+  await closing
+  admission.reserve(3, 5)
+})
+
 test('a partial batch flushes automatically when no more jobs arrive', async () => {
   const batcher = new AutoBatcher({ maxItems: 64, maxWaitMs: 2 }, async () => [true])
   assert.equal(await batcher.push('event', 1, uuid(1), Buffer.of(1), null, null, 'job'), true)
   await batcher.close()
+})
+
+test('the default adaptive publisher releases a lone event and keeps a synchronous burst together', async () => {
+  const batches = []
+  const batcher = new AutoBatcher({}, async ({ ids }) => {
+    batches.push(ids.slice())
+    return ids.map(() => true)
+  }, true)
+  const push = i => batcher.push('event', 1, uuid(i), Buffer.of(i), null, null, 'job')
+  const one = push(1)
+  await Promise.resolve()
+  assert.deepEqual(batches, [[uuid(1)]])
+  assert.equal(await one, true)
+  const burst = [push(2), push(3), push(4)]
+  await Promise.resolve()
+  assert.equal(batches.length, 1)
+  await batcher.flush()
+  assert.deepEqual(await Promise.all(burst), [true, true, true])
+  assert.deepEqual(batches[1], [uuid(2), uuid(3), uuid(4)])
+  await batcher.close()
+})
+
+test('an explicit wait window can still merge calls across microtasks', async () => {
+  const sizes = []
+  const batcher = new AutoBatcher({ maxWaitMs: 50 }, async ({ ids }) => {
+    sizes.push(ids.length)
+    return ids.map(() => true)
+  }, true)
+  const push = i => batcher.push('event', 1, uuid(i), Buffer.of(i), null, null, 'job')
+  const first = push(1)
+  await Promise.resolve()
+  const second = push(2)
+  await batcher.close()
+  assert.deepEqual(await Promise.all([first, second]), [true, true])
+  assert.deepEqual(sizes, [2])
+})
+
+test('buffered and multi-shard sends release idle callers and respect explicit waits', async () => {
+  for (const options of [{}, { maxWaitMs: 50 }]) {
+    const calls = []
+    const lane = new BufferedLane({
+      closed: () => false, attach() {}, detach() {},
+      async send(ids) { calls.push(ids.length); return ids.map(() => true) }
+    }, options)
+    const bulk = new BulkBatcher(options, 2, () => assert.fail('unexpected merged call'), async parts => {
+      calls.push(parts.size)
+      return parts.size
+    })
+    const one = lane.enqueue(uuid(0), Buffer.of(0))
+    const two = bulk.push(1, null, [uuid(1), uuid(2)], 'job', undefined,
+      [Buffer.of(1), Buffer.of(2)], new Map([[0, [0]], [1, [1]]]))
+    await Promise.resolve()
+    assert.deepEqual(calls, options.maxWaitMs ? [] : [1, 2])
+    await lane.close()
+    bulk.close()
+    assert.deepEqual(await Promise.all([one, two]), [true, 2])
+    assert.deepEqual(calls, [1, 2])
+  }
 })
 
 test('failed writes and malformed replies release capacity without reporting success', async () => {
@@ -108,4 +271,23 @@ test('an uncertain grouped ACK never triggers a second write', async t => {
     for (const row of await result) assert.ok(row.reason instanceof UnknownOutcomeError)
     assert.deepEqual(operations, ['e:acks'])
   }
+})
+
+test('a turn rejects impossible per-lane ACK counts even when their sum matches', async t => {
+  const q = new Queue({ url: 'redis://127.0.0.1:1', maintenanceIntervalMs: 0 })
+  t.after(() => q.close())
+  const routes = [1, 2].map(lane => ({ lane, scheduled: false }))
+  const pages = routes.map(({ lane }) => ({
+    lane, blocks: [claimedBlock(uuid(lane), [Buffer.of(lane)], 'job', 1, null, null, Date.now(), uuid(lane + 2))]
+  }))
+  const operations = []
+  q.engine.run = async (op, args) => {
+    operations.push(op)
+    if (op !== 'e:ack') return []
+    return args.lane === '1' ? 0 : 2
+  }
+  await assert.rejects(q.turnEventPages('g', pages, routes), /committed|outcome/i)
+  assert.deepEqual(operations, ['e:ack', 'e:ack'])
+  await assert.rejects(q.turnEventBlocks(2, 'g', pages[1].blocks, 1), UnknownOutcomeError)
+  assert.deepEqual(operations, ['e:ack', 'e:ack', 'e:ack'])
 })

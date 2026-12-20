@@ -21,6 +21,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
 	"github.com/valkey-io/valkey-go"
 )
@@ -153,6 +154,41 @@ func (s *S3PersistenceStore) Delete(ctx context.Context, key string) error {
 		return nil
 	}
 	return e
+}
+
+// A false result without an error leaves this batch to single-object DELETE.
+func (s *S3PersistenceStore) deleteBatch(ctx context.Context, keys []string) (bool, error) {
+	objects := make([]types.ObjectIdentifier, len(keys))
+	for i, key := range keys {
+		full := s.prefix + key
+		// The SDK's XML encoder replaces unsupported characters and invalid
+		// UTF-8 with U+FFFD. Never send a potentially different object key.
+		for _, r := range full {
+			if r < ' ' || r == '\ufffd' || r == '\ufffe' || r == '\uffff' {
+				return false, nil
+			}
+		}
+		objects[i].Key = &full
+	}
+	end, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := s.client.DeleteObjects(end, &s3.DeleteObjectsInput{
+		Bucket: &s.bucket,
+		Delete: &types.Delete{Objects: objects, Quiet: aws.Bool(true)},
+	})
+	if err != nil {
+		if status := statusCode(err); status == 405 || status == 501 {
+			return false, nil
+		}
+		return false, err
+	}
+	// HTTP 200 can still contain failures. Keep the objects tracked for
+	// the next sweep, just as for a failed individual deletion.
+	if len(out.Errors) > 0 {
+		first := out.Errors[0]
+		return false, fmt.Errorf("tammar: S3 failed to delete %d objects, first key %q: %s", len(out.Errors), aws.ToString(first.Key), aws.ToString(first.Code))
+	}
+	return true, nil
 }
 
 const (
@@ -1889,6 +1925,19 @@ func (s *shardPersist) sweep(ctx context.Context) error {
 }
 
 func (s *shardPersist) remove(ctx context.Context, keys []string) error {
+	if store, ok := s.w.s.store.(*S3PersistenceStore); ok {
+		for len(keys) > 1 {
+			n := min(1000, len(keys))
+			done, err := store.deleteBatch(ctx, keys[:n])
+			if err != nil {
+				return err
+			}
+			if !done {
+				break
+			}
+			keys = keys[n:]
+		}
+	}
 	for i := 0; i < len(keys); i += 16 {
 		part := keys[i:min(i+16, len(keys))]
 		errs := make([]error, len(part))

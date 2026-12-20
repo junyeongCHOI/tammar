@@ -1,7 +1,7 @@
 import { FramePool, type FrameBudget } from './frame-pool.js';
 import type { LaneId } from './lane.js';
-import { finishFrames, mixedTimes, validateMask, type AutoBatchOptions, type Batch } from './auto-batch.js';
-import { unpackBodies, writeArrayHeader } from './arrays.js';
+import { finishFrames, mixedTimes, packedByteLimit, validateMask, type AutoBatchOptions, type Batch } from './auto-batch.js';
+import { unpackBodies } from './arrays.js';
 import { packEventBatch } from './events.js';
 
 type Call = { resolve(n: number): void; reject(error: unknown): void; added: number; failure?: unknown; writes?: Error[] };
@@ -36,11 +36,7 @@ function required(stream: Stream | undefined, n: number, bytes: number) {
 
 function finish(stream: Stream, storage: Buffer[]) {
   storage.push(stream.bodies);
-  if (stream.cuts) finishFrames(stream);
-  else {
-    writeArrayHeader(stream.bodies, stream.ids.length);
-    stream.bodies = stream.bodies.subarray(0, stream.size);
-  }
+  finishFrames(stream);
 }
 
 // Join metadata only. Each mode was written directly into its outgoing frames.
@@ -79,6 +75,7 @@ export class BulkBatcher {
   private readonly dueSizes: Uint32Array;
   private readonly dueCounts: Uint16Array;
   private readonly wait: number;
+  private readonly releaseSingle: boolean;
   private timer?: NodeJS.Timeout;
   private preferred = 0;
   private borrowed = 0;
@@ -92,11 +89,12 @@ export class BulkBatcher {
     this.dueSizes = new Uint32Array(shards);
     this.dueCounts = new Uint16Array(shards);
     this.maxItems = options.maxItems ?? 512;
-    this.maxBytes = options.maxBytes ?? 1048576;
+    this.maxBytes = packedByteLimit(options.maxBytes ?? 1048576, this.maxItems);
     this.maxPending = options.maxPending ?? 16384;
     this.maxPendingBytes = options.maxPendingBytes ?? 67108864;
     this.target = Math.min(Math.ceil(this.maxPending / 2), shards * Math.min(384, this.maxItems));
     this.wait = options.maxWaitMs ?? 2;
+    this.releaseSingle = options.maxWaitMs === undefined && !joint;
     this.pool = pool ?? new FramePool(this.maxBytes, this.maxPendingBytes);
   }
 
@@ -167,6 +165,11 @@ export class BulkBatcher {
         else {
           created.deadline = Math.floor(performance.now()) + this.wait;
           this.timer ??= setTimeout(this.expire, this.wait);
+          // A caller already provided a complete batch. Only wait for more
+          // submissions when another request shares this collection window.
+          if (this.releaseSingle && !this.pending) queueMicrotask(() => {
+            if (created.calls.length === 1 && this.windows.get(key) === created) this.dispatch(created);
+          });
         }
       }
       w = created;

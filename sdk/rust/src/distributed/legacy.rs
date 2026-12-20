@@ -417,7 +417,6 @@ impl DistributedQueue {
         }
         let mut active = self.polling(None)?;
         let prev = &cfg["prev"];
-        let mut settle_only = false;
         if !prev.is_null() {
             p["prev"] = if block {
                 let stored = self.resolve(prev)?;
@@ -437,7 +436,6 @@ impl DistributedQueue {
                 active.rotate_left(k);
             } else {
                 active = vec![shard];
-                settle_only = true;
                 p["limit"] = json!(0);
             }
         }
@@ -446,12 +444,6 @@ impl DistributedQueue {
         let mut data = Vec::new();
         'read: loop {
             for &i in &active {
-                if !settle_only
-                    && self.0.t.opts.get("workerGroup").is_some()
-                    && !self.assigned_shards()?.contains(&i)
-                {
-                    break;
-                }
                 let mut q = self.node(i as usize)?;
                 let tokens = (0..if is_text { count } else { 1 })
                     .map(|_| {

@@ -1,9 +1,14 @@
-import { hash as digest, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import { readArchivePage, type ArchiveSink, type ArchiveSource } from './archive.js';
-import { byteaArray, unpackBodies } from './arrays.js';
+import { ArchiveIntegrityError, readS3Bytes, S3ArchiveSink,
+  type ArchiveReceipt, type ArchiveSink, type ArchiveSource } from './archive.js';
+import { ArchivePageLimitError, decodeArchivePage } from './archive-format.js';
+import { byteaArray, unpackBodies, unpackIds } from './arrays.js';
 import { eventSignature, PayloadCodec } from './codec.js';
 import { consumerArgs } from './events.js';
+import { native } from './native.js';
+import { SHA256_SIZE } from './signatures.js';
 import { records } from './retention-data.js';
 import { owner } from './shard-data.js';
 
@@ -38,6 +43,16 @@ export interface RestoreResult {
 
 const MIB = 1024 * 1024;
 const OBJECT_BYTES = 8 * MIB;
+const SCAN_ENTRIES = 1024;
+const S3_READS = 4;
+const S3_DELETE_LIMIT = 1000;
+// XML 1.0 excludes these characters. Unicode mode accepts paired surrogates.
+const INVALID_XML = /[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/u;
+// List responses already include the size. Retain a hint without keeping a second list of keys.
+const smallObjects = new WeakSet<string[]>();
+function smallObject(size: number | undefined) {
+  return size !== undefined && Number.isSafeInteger(size) && size > 0 && size <= OBJECT_BYTES / S3_READS;
+}
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAGIC = Buffer.from('TAMMAR-PERSIST/1\n');
 const PROGRESS = ['persist:restoring'];
@@ -92,6 +107,28 @@ function absent(error: any) {
   return error?.$metadata?.httpStatusCode === 404 || error?.name === 'NoSuchKey' || error?.name === 'NotFound';
 }
 
+async function deleteIndividually(store: PersistenceStore, keys: readonly string[], signal?: AbortSignal, start = 0) {
+  for (let i = start; i < keys.length; i += 16) {
+    signal?.throwIfAborted();
+    await Promise.all(keys.slice(i, i + 16).map(key => store.delete(key, signal ?? AbortSignal.timeout(30_000))));
+  }
+}
+
+type S3Request = { request: { protocol: string; hostname: string; headers: Record<string, string> } };
+
+// Local HTTP stores can pause between the headers and the small DeleteResult
+// body on a reused connection. Leave HTTPS, remote connections and explicit
+// transport settings alone. An individual DELETE has no response body.
+function localDelete(next: (args: S3Request) => unknown) {
+  return (args: S3Request) => {
+    const { protocol, hostname, headers } = args.request;
+    if (protocol === 'http:' && (hostname === 'localhost' || hostname === '127.0.0.1' ||
+        hostname === '::1' || hostname === '[::1]') &&
+        !Object.keys(headers).some(key => key.toLowerCase() === 'connection')) headers.connection = 'close';
+    return next(args);
+  };
+}
+
 export class S3PersistenceStore implements PersistenceStore {
   private readonly client: S3PersistenceStoreOptions['client'];
   private readonly bucket: string;
@@ -107,16 +144,24 @@ export class S3PersistenceStore implements PersistenceStore {
 
   private async send(name: string, input: object, signal?: AbortSignal): Promise<any> {
     const Command = (await commands())[name];
-    return this.client.send(new Command({ Bucket: this.bucket, ...input }), { abortSignal: signal });
+    const command = new Command({ Bucket: this.bucket, ...input });
+    if (name === 'DeleteObjectsCommand') this.prepareDelete(command);
+    return this.client.send(command, { abortSignal: signal });
+  }
+
+  private prepareDelete(command: object) {
+    const { middlewareStack } = command as { middlewareStack?: { add(fn: typeof localDelete, options: object): void } };
+    middlewareStack?.add(localDelete, { step: 'build', priority: 'low', name: 'tammarLocalDelete' });
   }
 
   async put(key: string, body: Buffer, signal?: AbortSignal) {
     await this.send('PutObjectCommand', { Key: this.prefix + key, Body: body, ContentLength: body.length }, signal);
   }
 
-  async get(key: string, signal?: AbortSignal) {
+  async get(key: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
     try {
-      const { Body } = await this.send('GetObjectCommand', { Key: this.prefix + key }, signal);
+      const { Body, ContentLength } = await this.send('GetObjectCommand', { Key: this.prefix + key }, signal);
+      if (Body instanceof Readable) return await readS3Bytes(Body, ContentLength);
       return await Body.transformToByteArray() as Uint8Array;
     } catch (error) {
       if (absent(error)) return undefined;
@@ -127,17 +172,54 @@ export class S3PersistenceStore implements PersistenceStore {
   async list(prefix: string, signal?: AbortSignal) {
     const keys: string[] = [];
     let token: string | undefined;
+    let small = true;
     do {
       const page = await this.send('ListObjectsV2Command',
         { Prefix: this.prefix + prefix, ContinuationToken: token }, signal);
-      for (const item of page.Contents ?? []) keys.push(item.Key.slice(this.prefix.length));
+      for (const item of page.Contents ?? []) {
+        keys.push(item.Key.slice(this.prefix.length));
+        small &&= smallObject(item.Size);
+      }
       token = page.IsTruncated ? page.NextContinuationToken : undefined;
     } while (token);
+    if (small) smallObjects.add(keys);
     return keys.sort();
   }
 
   async delete(key: string, signal?: AbortSignal) {
     await this.send('DeleteObjectCommand', { Key: this.prefix + key }, signal);
+  }
+
+  async deleteMany(keys: readonly string[], signal?: AbortSignal) {
+    if (this.delete !== S3PersistenceStore.prototype.delete || INVALID_XML.test(this.prefix))
+      return deleteIndividually(this, keys, signal);
+    for (let i = 0; i < keys.length; i += S3_DELETE_LIMIT) {
+      signal?.throwIfAborted();
+      const deadline = signal ?? AbortSignal.timeout(30_000);
+      if (keys.length - i === 1) return this.delete(keys[i], deadline);
+      const end = Math.min(i + S3_DELETE_LIMIT, keys.length);
+      const Objects = [], singles = [];
+      for (let j = i; j < end; j++) {
+        if (INVALID_XML.test(keys[j])) singles.push(keys[j]);
+        else Objects.push({ Key: this.prefix + keys[j] });
+      }
+      if (Objects.length < 2) {
+        await deleteIndividually(this, keys.slice(i, end), signal);
+        continue;
+      }
+      let reply;
+      try {
+        reply = await this.send('DeleteObjectsCommand', { Delete: { Objects, Quiet: true } }, deadline);
+      } catch (error) {
+        const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+        if (status !== 405 && status !== 501) throw error;
+        // Earlier batches are complete. Replay only this batch and the remaining keys.
+        return deleteIndividually(this, keys, signal, i);
+      }
+      // A successful HTTP response may still report failed keys.
+      if (reply.Errors?.length) throw new Error('S3 delete failed: ' + reply.Errors[0].Code);
+      if (singles.length) await deleteIndividually(this, singles, signal);
+    }
   }
 }
 
@@ -199,11 +281,6 @@ function walk(bytes: Buffer, visit: (start: number, end: number, base: number) =
 
 type Source = [lane: string, name: string, row: string, filters: string | false] | null;
 
-function uuid(ids: Buffer, at: number) {
-  const h = ids.toString('hex', at, at + 16);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-}
-
 type Fetch = (keys: string[]) => Promise<(Buffer | null)[]>;
 
 // One object under construction. Each body is fetched once, and a finished job's body is gone.
@@ -217,6 +294,7 @@ class Draft {
   readonly cursors = new Map<string, string>();
   private readonly sources = new Map<string, number>();
   private readonly index = new Map<string, number>();
+  private readonly lists = new Map<number, number>();
   bytes = 0;
 
   private source(gid: string) {
@@ -232,6 +310,7 @@ class Draft {
 
   async add(members: Buffer, lines: Buffer, packs: Buffer[], dues: Buffer[], fetch: Fetch) {
     for (const due of dues) this.dues.push(due);
+    if (!members.length && !lines.length && !packs.length) return;
     const rows = lines.length ? lines.toString().split('\n') : [];
     const wanted = new Set<string>();
     const want = (key: string) => { if (!this.index.has(key)) wanted.add(key); };
@@ -247,12 +326,14 @@ class Draft {
       want(desc[1]);
       frames.push(desc);
     }
-    const keys = [...wanted];
-    for (let i = 0; i < keys.length; i += 1000) {
-      const found = await fetch(keys.slice(i, i + 1000));
+    // The scan already bounds the page to 1024 entries plus the tail of one
+    // 64-job packet. Fetch it in one HMGET, including the final partial packet.
+    if (wanted.size) {
+      const keys = [...wanted];
+      const found = await fetch(keys);
       for (let j = 0; j < found.length; j++) {
         const body = found[j];
-        this.index.set(keys[i + j], body ? this.bodies.push(body) : 0);
+        this.index.set(keys[j], body ? this.bodies.push(body) : 0);
         if (body) this.bytes += body.length;
       }
     }
@@ -260,15 +341,21 @@ class Draft {
       const n = this.index.get(key);
       if (n) this.entry(`[${head},${n},${this.source(gid)}]`);
     }
-    // A frame keeps its raw IDs as one more body. Restore expands it.
+    // Subscribers at the same offset in a frame can reference one raw ID list.
     for (let i = 0; i < frames.length; i++) {
       const [gid, key, old, width, at, ex, enc, ...kind] = frames[i];
       const n = this.index.get(key);
       if (!n) continue;
       const ids = packs[2 * i + 1];
-      const text = `[${n},${this.source(gid)},${this.bodies.push(ids)},${width},${old},${at},${ex},${enc},${kind.join('|')}]`;
+      const suffix = n * 64 + Number(old);
+      let list = this.lists.get(suffix);
+      if (!list || !this.bodies[list - 1].equals(ids)) {
+        this.lists.set(suffix, list = this.bodies.push(ids));
+        this.bytes += ids.length;
+      }
+      const text = `[${n},${this.source(gid)},${list},${width},${old},${at},${ex},${enc},${kind.join('|')}]`;
       this.frames.push(text);
-      this.bytes += ids.length + text.length;
+      this.bytes += text.length;
     }
     if (!members.length) return;
     let last = '', lastStart = 0, lastEnd = 0;
@@ -308,7 +395,7 @@ function decodeObject(bytes: Uint8Array) {
   }
   if (at !== data.length || !Array.isArray(header.sources) || !Array.isArray(header.entries) || !Array.isArray(header.frames))
     throw new Error('Invalid persistence object');
-  return { sources: header.sources as Source[], entries: header.entries as [unknown, number, number][], bodies,
+  return { sources: header.sources as Source[], entries: header.entries as [unknown[], number, number][], bodies,
     frames: header.frames as [number, number, number, number, number, number | false, number | false, boolean, string][] };
 }
 
@@ -364,7 +451,8 @@ export async function restoreItems(ctx: RestoreContext, shard: number, lane: str
       let bytes = 0;
       for (; first < indexes.length && args.length < 256 && bytes < 4 * MIB; first++) {
         const item = items[indexes[first]];
-        const raw = Buffer.from(item.payload.buffer, item.payload.byteOffset, item.payload.byteLength);
+        const raw = Buffer.isBuffer(item.payload) ? item.payload :
+          Buffer.from(item.payload.buffer, item.payload.byteOffset, item.payload.byteLength);
         const wire = ctx.encoder?.encode(raw) ?? raw;
         args.push([item.id, eventSignature(lane + '|' + item.type + '|' + item.at + '|', raw), item.type,
           item.at, item.expires, wire !== raw, item.targets, local ? item.slot ?? false : false]);
@@ -408,19 +496,17 @@ async function ensureSubscriptions(run: Run, sources: Source[], ensured: Set<str
 
 // Decode a saved object into items per lane. Throws when any part is damaged.
 interface Pack {
-  lane: string; name: string; body: number; raw: Buffer; parts: Buffer[]; first: number; ids: string[];
+  lane: string; name: string; body: number; raw: Buffer; plain: Buffer; parts: Buffer[]; first: number; ids: string[];
   at: number | false; ex: number | false; kind: string; slot: number;
 }
 
 function objectItems(namespace: string, decoder: PayloadCodec | undefined, bytes: Uint8Array) {
   const { sources, entries, bodies, frames } = decodeObject(bytes);
   const archived: ArchiveSource[] = sources.map(s => ({ kind: 'group', namespace, queue: s?.[0] ?? '', group: s?.[1] ?? '' }));
-  const preview: [Buffer, [Buffer, number, number][], Buffer[]] = [Buffer.alloc(0),
-    entries.map(([header, index, source]) => [Buffer.from(JSON.stringify(header)), index, source]), bodies];
   const frame = new PayloadCodec();
   const lanes = new Map<string, { names: string[]; items: RestoreItem[] }>();
   let slot = 0;
-  for (const record of records({ sources: archived }, preview as any, frame, decoder ?? frame)) {
+  for (const record of records({ sources: archived }, [null, entries, bodies], frame, decoder ?? frame)) {
     const source = record.source!;
     const m = record.metadata ?? {};
     if (!UUID.test(record.id)) throw new Error('Invalid job ID');
@@ -435,22 +521,34 @@ function objectItems(namespace: string, decoder: PayloadCodec | undefined, bytes
     slot++;
   }
   // Frames stay packed. Each holds the unread suffix of one subscription's packet.
-  const packs: Pack[] = [], parts = new Map<number, Buffer[]>();
+  const packs: Pack[] = [], parts = new Map<number, { plain: Buffer; parts: Buffer[] }>();
+  const lists = new Map<Buffer, string[]>();
   for (const [body, source, list, w, first, at, ex, , kind] of frames) {
     const ids = bodies[list - 1], raw = bodies[body - 1];
     const n = ids && (w === 16 || w === 36) ? ids.length / w : 0;
-    if (!raw || !Number.isInteger(n) || n < 1) throw new Error('Invalid persistence object');
-    let all = parts.get(body);
-    if (!all) parts.set(body, all = unpackBodies(frame.decodeFrame(raw), true));
-    if (!Number.isInteger(first) || first + n !== all.length || typeof kind !== 'string') throw new Error('Invalid persistence object');
-    const list2: string[] = [];
-    for (let k = 0; k < n; k++) {
-      const id = w === 16 ? uuid(ids, k * w) : ids.toString('latin1', k * w, k * w + w);
-      if (!UUID.test(id)) throw new Error('Invalid job ID');
-      list2.push(id);
+    if (!raw || !Number.isInteger(n) || n < 1 || !Number.isInteger(first) || first < 0 || first + n > 64)
+      throw new Error('Invalid persistence object');
+    let decoded = parts.get(body);
+    if (!decoded) {
+      const plain = frame.decodeFrame(raw);
+      // Only restore sees these views, and already holds the complete object.
+      parts.set(body, decoded = { plain, parts: unpackBodies(plain) });
+    }
+    if (first + n !== decoded.parts.length || typeof kind !== 'string')
+      throw new Error('Invalid persistence object');
+    let list2 = lists.get(ids);
+    if (!list2 || list2.length !== n) {
+      const text = w === 16 ? unpackIds(ids) : ids.toString('latin1');
+      list2 = [];
+      for (let k = 0; k < n; k++) {
+        const id = text.slice(k * 36, k * 36 + 36);
+        if (w === 36 && !UUID.test(id)) throw new Error('Invalid job ID');
+        list2.push(id);
+      }
+      lists.set(ids, list2);
     }
     const s = sources[source - 1];
-    if (s) packs.push({ lane: s[0], name: s[1], body, raw, parts: all, first, ids: list2, at, ex, kind, slot });
+    if (s) packs.push({ lane: s[0], name: s[1], body, raw, plain: decoded.plain, parts: decoded.parts, first, ids: list2, at, ex, kind, slot });
     slot += n;
   }
   return { sources, lanes, packs, size: slot };
@@ -506,7 +604,7 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
     }
     // Every saved suffix must be the tail of the longest one.
     const same = packed.every(p => p.lane === head.lane && p.kind === head.kind && p.at === head.at && p.ex === head.ex &&
-      p.ids.every((id, k) => id === head.ids[p.first - head.first + k]));
+      (p.ids === head.ids || p.ids.every((id, k) => id === head.ids[p.first - head.first + k])));
     const owned = ctx.shardCount < 2 || head.ids.every(id => owner(id, ctx.shardCount) === shard);
     const firsts = [...new Set(planned.targets.values())].sort((a, b) => a - b);
     for (let i = 0; i < firsts.length; i++) {
@@ -541,11 +639,28 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
       }
       const { lane, kind, at } = batch[0].pack;
       // A partly read packet gets a new frame holding only its unread payloads.
-      const bodies = batch.map(({ pack, from, to }) => from === 0 && to === pack.parts.length
-        ? pack.raw : (sealer ??= new PayloadCodec()).rawFrame(byteaArray(pack.parts.slice(from, to))));
-      const prefix = Buffer.from(lane + '|' + kind + '|' + at + '|');
-      const signatures = ctx.grace ? Buffer.concat(batch.flatMap(({ pack, from, to }) => pack.parts.slice(from, to)
-        .map(part => digest('sha256', Buffer.concat([prefix, part]), 'buffer')))) : undefined;
+      const frames: Buffer[] = [];
+      const bodies = batch.map(({ pack, from, to }) => {
+        const whole = from === 0 && to === pack.parts.length;
+        const frame = whole ? pack.plain : byteaArray(pack.parts.slice(from, to));
+        frames.push(frame);
+        return whole ? pack.raw : (sealer ??= new PayloadCodec()).rawFrame(frame);
+      });
+      let signatures: Buffer | undefined;
+      if (ctx.grace) {
+        const prefix = Buffer.from(lane + '|' + kind + '|' + at + '|');
+        if (native?.sha256Frames && prefix.length <= 192)
+          signatures = native.sha256Frames(ids, true, prefix, ...frames);
+        else {
+          const seed = createHash('sha256').update(prefix);
+          signatures = Buffer.allocUnsafe(ids * SHA256_SIZE);
+          let offset = 0;
+          for (const { pack, from, to } of batch) for (let j = from; j < to; j++) {
+            seed.copy().update(pack.parts[j]).digest().copy(signatures, offset);
+            offset += SHA256_SIZE;
+          }
+        }
+      }
       const pages = new Map<string, number[]>([[page.key, []]]);
       for (const { marks } of batch) {
         for (const [object, start, count] of marks) {
@@ -589,6 +704,26 @@ export async function forgetPages(ctx: RestoreContext, shard: number, lane: stri
   await ctx.run('p:pages', { shard, id, forget: true }, [], ['archived:' + id, 'restoring:' + id, 'restores']);
 }
 
+// Only the built-in S3 sink opts into concurrent reads. Restore still commits
+// in receipt order, including when a later response fails before an earlier one.
+async function* readPages(sink: ArchiveSink, pages: Buffer[]) {
+  for (let i = 0; i < pages.length;) {
+    const batch: { page: string; receipt: ArchiveReceipt }[] = [];
+    while (i < pages.length && batch.length < S3_READS) {
+      const page = pages[i].toString();
+      const receipt = JSON.parse(page) as ArchiveReceipt;
+      const small = sink instanceof S3ArchiveSink && smallObject(receipt.length);
+      if (!small && batch.length) break;
+      batch.push({ page, receipt });
+      i++;
+      if (!small) break;
+    }
+    const reads = await Promise.allSettled(batch.map(async ({ receipt }) =>
+      sink.readPage!(receipt, AbortSignal.timeout(60_000))));
+    for (let j = 0; j < batch.length; j++) yield { page: batch[j].page, read: reads[j] };
+  }
+}
+
 /** Restore archived pages of one paused subscription in commit order. */
 export async function restorePages(ctx: RestoreContext, sink: ArchiveSink, shard: number, lane: string, name: string,
   start: boolean): Promise<RestoreResult> {
@@ -603,12 +738,18 @@ export async function restorePages(ctx: RestoreContext, sink: ArchiveSink, shard
     const pages: Buffer[] = await ctx.run('p:pages', { shard, id, lane, name, offset, start, done }, [], indexes);
     done = [];
     if (!pages.length) return result;
-    for (const raw of pages) {
-      const page = raw.toString();
-      const bytes = await sink.readPage(JSON.parse(page), AbortSignal.timeout(60_000));
+    for await (const { page, read } of readPages(sink, pages)) {
+      let bytes: Uint8Array | undefined;
+      if (read.status === 'fulfilled') bytes = read.value;
+      else {
+        const error = read.reason;
+        // Leave transient read failures pending for the next restore attempt.
+        if (!(error instanceof ArchiveIntegrityError)) throw error;
+        ctx.report?.(new Error('Skipped damaged archive page ' + page, { cause: error }));
+      }
       let left = 0, items: RestoreItem[] | undefined, slot = 0;
       if (bytes) try {
-        const archive = await readArchivePage(bytes);
+        const archive = await decodeArchivePage(bytes, sink.maxPageBytes);
         items = [];
         for (const record of archive.records) {
           const source = record.source ?? archive.source;
@@ -619,6 +760,8 @@ export async function restorePages(ctx: RestoreContext, sink: ArchiveSink, shard
           slot++;
         }
       } catch (error) {
+        // A reader can have a smaller limit than the original writer. Keep the receipt for retry.
+        if (error instanceof ArchivePageLimitError) throw error;
         // Retrying cannot repair a damaged page. Report it and restore the rest.
         ctx.report?.(new Error('Skipped damaged archive page ' + page, { cause: error }));
         items = undefined;
@@ -657,6 +800,9 @@ class ShardPersister {
   private cursors = new Map<string, string>();
   // When each subscription's next member turns old. Discovery finds the rest at least once per age.
   private readonly dues = new Map<string, number>();
+  // A lower bound. Moving or removing the earliest subscription may cause
+  // one early check, never a late check.
+  private nextProbe = Infinity;
   private discover = 0;
   private readonly sources = new Map<string, Source>();
   private names?: Map<string, [string, string]>;
@@ -687,7 +833,7 @@ class ShardPersister {
       if (this.recovery) await this.recover();
       else if (sweep || Date.now() >= this.nextSweep) await this.sweep();
       else if (Date.now() >= this.discover) await this.scan();
-      else await this.probe();
+      else if (Date.now() >= this.nextProbe) await this.probe();
     } catch (error) {
       this.discover = 0;
       throw error;
@@ -707,6 +853,7 @@ class ShardPersister {
     this.objects.clear();
     this.cursors.clear();
     this.dues.clear();
+    this.nextProbe = Infinity;
     this.discover = 0;
     this.sources.clear();
     this.names = undefined;
@@ -756,38 +903,52 @@ class ShardPersister {
     const plan: Plan = { packets: new Map(), sizes: new Map(), restored: new Set() };
     const later: string[] = [];
     const cached = new Map<string, Uint8Array>();
+    let single: ReturnType<typeof objectItems> | undefined;
     let budget = 64 * MIB;
-    for (const key of this.recovery!) {
+    const keys = this.recovery!;
+    const batch = smallObjects.has(keys) ? S3_READS : 1;
+    for (let i = 0; i < keys.length; i += batch) {
       const [granted] = await this.lease();
       if (!granted) return this.reset();
-      const state = await run('p:progress', { shard: this.shard, field: key, start: true }, [], PROGRESS);
-      if (state?.toString() === '+') continue;
-      const bytes = await this.settings.store.get(key, AbortSignal.timeout(60_000));
-      let object;
-      try {
-        object = bytes && objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
-      } catch {
-        // The restore pass reports it.
+      const reads = await Promise.allSettled(keys.slice(i, i + batch).map(async key => {
+        const state = await run('p:progress', { shard: this.shard, field: key, start: true }, [], PROGRESS);
+        if (state?.toString() === '+') return;
+        return this.settings.store.get(key, AbortSignal.timeout(60_000));
+      }));
+      for (let j = 0; j < reads.length; j++) {
+        const key = keys[i + j], read = reads[j];
+        if (read.status === 'rejected') throw read.reason;
+        const bytes = read.value;
+        if (!bytes) continue;
+        let object;
+        try {
+          object = objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
+        } catch {
+          // The restore pass reports it.
+          continue;
+        }
+        // A planned packet can reach subscriptions listed only in a later object.
+        await ensureSubscriptions(run, object.sources, ensured);
+        // With just one object, pass its decoded frames straight to restore.
+        // Larger recoveries retain only the bounded compressed cache.
+        if (keys.length === 1) single = object;
+        else if (bytes.length <= budget) {
+          budget -= bytes.length;
+          cached.set(key, bytes);
+        }
+        planPackets(plan, key, object);
       }
-      if (!object) continue;
-      // A planned packet can reach subscriptions listed only in a later object.
-      await ensureSubscriptions(run, object.sources, ensured);
-      if (bytes!.length <= budget) {
-        budget -= bytes!.length;
-        cached.set(key, bytes!);
-      }
-      planPackets(plan, key, object);
     }
-    for (const key of this.recovery!) {
+    for (const key of keys) {
       const [granted] = await this.lease();
       if (!granted) return this.reset();
       const state = await run('p:progress', { shard: this.shard, field: key }, [], PROGRESS);
       if (state?.toString() === '+') continue;
-      const bytes = cached.get(key) ?? await this.settings.store.get(key, AbortSignal.timeout(60_000));
+      const bytes = single ? undefined : cached.get(key) ?? await this.settings.store.get(key, AbortSignal.timeout(60_000));
       cached.delete(key);
-      let object;
+      let object = single;
       try {
-        object = bytes && objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
+        if (bytes) object = objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
       } catch (error) {
         // Retrying cannot repair a damaged object. Report it and restore the rest.
         this.settings.report(new Error('Skipped damaged persistence object ' + key, { cause: error }));
@@ -807,15 +968,18 @@ class ShardPersister {
   private schedule(dues: Buffer[]) {
     for (let i = 0; i < dues.length; i += 2) {
       const base = dues[i].toString('latin1'), at = dues[i + 1].length ? Number(dues[i + 1].toString()) : NaN;
-      if (at === at) this.dues.set(base, at + this.settings.age);
-      else this.dues.delete(base);
+      if (at === at) {
+        const next = at + this.settings.age;
+        this.dues.set(base, next);
+        if (next < this.nextProbe) this.nextProbe = next;
+      } else this.dues.delete(base);
     }
   }
 
   private async page(params: object, draft: Draft): Promise<Buffer | number | null | false> {
     const reply = await this.ctx.run('p:scan', {
       shard: this.shard, token: this.token, epoch: this.epoch, age: this.settings.age, ttl: this.settings.ttl,
-      entries: 1024, bytes: OBJECT_BYTES - draft.bytes, ...params,
+      entries: SCAN_ENTRIES, bytes: OBJECT_BYTES - draft.bytes, ...params,
     });
     if (reply[0] === -1) {
       this.reset();
@@ -831,7 +995,15 @@ class ShardPersister {
   private async probe() {
     const now = Date.now();
     const bases: string[] = [];
-    for (const [base, at] of this.dues) if (at <= now) bases.push(base);
+    let next = Infinity;
+    for (const [base, at] of this.dues) {
+      if (at <= now) bases.push(base);
+      else if (at < next) next = at;
+    }
+    if (!bases.length) {
+      this.nextProbe = next;
+      return;
+    }
     let draft = new Draft();
     for (let i = 0; i < bases.length;) {
       const batch = bases.slice(i, i + 256).map(b => [b, draft.cursors.get(b) ?? this.cursors.get(b) ?? false]);
@@ -844,6 +1016,10 @@ class ShardPersister {
       }
     }
     await this.flush(draft, this.table);
+    // Only advance after all pages and uploads succeeded. The server may
+    // have moved or removed any of the subscriptions that were just due.
+    for (const base of bases) next = Math.min(next, this.dues.get(base) ?? Infinity);
+    this.nextProbe = next;
   }
 
   // Visit every subscription with ready jobs and save members that became old since its cursor.
@@ -1013,8 +1189,9 @@ class ShardPersister {
   }
 
   private async remove(keys: string[]) {
-    for (let i = 0; i < keys.length; i += 16)
-      await Promise.all(keys.slice(i, i + 16).map(key => this.settings.store.delete(key, AbortSignal.timeout(30_000))));
+    const { store } = this.settings;
+    if (store instanceof S3PersistenceStore && keys.length > 1) return store.deleteMany(keys);
+    return deleteIndividually(store, keys);
   }
 }
 

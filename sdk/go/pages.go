@@ -57,7 +57,7 @@ func eventBlocks(lane int64, g string, rows []Delivery) []Object {
 	}
 	return out
 }
-func (q *DistributedClient) settleBlocks(ctx context.Context, lane int64, g string, blocks []Object, joint bool) (int, int, error) {
+func (q *DistributedClient) settleBlocks(ctx context.Context, lane int64, g string, blocks []Object, joint, turn bool) (int, int, error) {
 	var ids []string
 	expected := 0
 	for _, block := range blocks {
@@ -79,7 +79,7 @@ func (q *DistributedClient) settleBlocks(ctx context.Context, lane int64, g stri
 		return 0, 0, errInvalid
 	}
 	if !joint {
-		n, e := q.AckEvents(ctx, lane, g, ids)
+		n, e := q.settle(ctx, lane, g, "e:ack", ids, "", turn)
 		return n, expected, e
 	}
 	ix, e := q.receiptShard(ids[0][:34] + "00")
@@ -94,7 +94,7 @@ func (q *DistributedClient) settleBlocks(ctx context.Context, lane int64, g stri
 	n, e := q.nodes[ix].count(ctx, "e:jointAck", params{"lane": decimal(lane), "groups": q.opts.FanoutGroups, "ids": ids})
 	return n, expected, e
 }
-func (q *DistributedClient) fanoutPage(ix int, lane int64, m message) (Object, error) {
+func (q *DistributedClient) fanoutPage(ix int, lane int64, m message, cache *partialFrames) (Object, error) {
 	if m.IsInt64() {
 		n, _ := m.AsInt64()
 		if n == -4 {
@@ -110,7 +110,7 @@ func (q *DistributedClient) fanoutPage(ix int, lane int64, m message) (Object, e
 	budget := pageBytes
 	for j, entry := range rows {
 		row, e := entry.ToArray()
-		if e != nil || len(row) != 4 {
+		if e != nil || len(row) != 4 && (len(row) != 1 || cache == nil) {
 			return nil, errReply
 		}
 		var h header
@@ -118,8 +118,10 @@ func (q *DistributedClient) fanoutPage(ix int, lane int64, m message) (Object, e
 			return nil, errReply
 		}
 		h.Root = h.Roots[:34]
-		raw := []message{row[0], row[1], {}, row[2], row[3]}
-		d, e := q.nodes[ix].packet(nil, raw, &h, &budget, nil, 64, nil)
+		if len(row) == 4 {
+			row = []message{row[0], row[1], {}, row[2], row[3]}
+		}
+		d, e := q.nodes[ix].packet(nil, row, &h, &budget, nil, 64, cache)
 		if e != nil || len(d) == 0 {
 			return nil, errReply
 		}
@@ -142,6 +144,13 @@ func (q *DistributedClient) fanout(ctx context.Context, lane int64, n int, p Obj
 	for j := range ids {
 		ix := ids[(offset+j)%len(ids)]
 		args := params{"groups": groups, "seed": q.seed(ix), "limit": n}
+		var cache *partialFrames
+		if n < 64 {
+			// Joint reads require an explicit list to identify the first
+			// partial frame. Pin that snapshot for every page of this reply.
+			args["cache"] = []string{}
+			cache = q.nodes[ix].offerFrame(args, n)
+		}
 		if worker != "" {
 			args["worker"] = worker
 		}
@@ -153,11 +162,14 @@ func (q *DistributedClient) fanout(ctx context.Context, lane int64, n int, p Obj
 			args["lane"], args["scheduled"] = decimal(lane), p["scheduled"] == true
 		}
 		data, e := q.nodes[ix].call(ctx, op, args)
+		if e == errAssignmentLost {
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
 		if !dispatch {
-			page, e := q.fanoutPage(ix, lane, data)
+			page, e := q.fanoutPage(ix, lane, data, cache)
 			if e != nil {
 				return nil, e
 			}
@@ -193,12 +205,16 @@ func (q *DistributedClient) fanout(ctx context.Context, lane int64, n int, p Obj
 				if code == -7 {
 					args["lane"], args["scheduled"] = decimal(l), scheduled
 					chunk, e = q.nodes[ix].call(ctx, "e:joint", args)
+					if e == errAssignmentLost {
+						out[i] = Object{"lane": l, "scheduled": scheduled, "blocks": []Object{}, "fallback": false}
+						continue
+					}
 					if e != nil {
 						return nil, e
 					}
 				}
 			}
-			out[i], e = q.fanoutPage(ix, l, chunk)
+			out[i], e = q.fanoutPage(ix, l, chunk, cache)
 			if e != nil {
 				return nil, e
 			}
@@ -260,6 +276,9 @@ func (q *DistributedClient) ready(ctx context.Context, lanes any, g string, p Ob
 			args["eligibleOnly"] = true
 		}
 		m, e := q.nodes[ix].call(ctx, "e:ready", args)
+		if e == errAssignmentLost {
+			continue
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -353,6 +372,9 @@ func (q *DistributedClient) pages(ctx context.Context, g string, routes any, lim
 	}
 	args["seed"] = q.seed(ix)
 	m, e := q.nodes[ix].call(ctx, "e:pages", args)
+	if e == errAssignmentLost {
+		return []Object{}, nil
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -476,7 +498,7 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 			blocks = sliceOf[Object](a[1])
 			g = ""
 		}
-		n, expected, e := q.settleBlocks(ctx, lane, g, blocks, joint)
+		n, expected, e := q.settleBlocks(ctx, lane, g, blocks, joint, op == "turnEventBlocks")
 		if e != nil || op != "turnEventBlocks" {
 			return n, e
 		}
@@ -503,7 +525,7 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 		total := 0
 		complete := true
 		for _, page := range sliceOf[Object](prev) {
-			n, want, e := q.settleBlocks(ctx, num(page["lane"], 0), group, sliceOf[Object](page["blocks"]), joint)
+			n, want, e := q.settleBlocks(ctx, num(page["lane"], 0), group, sliceOf[Object](page["blocks"]), joint, op == "turnEventPages")
 			if e != nil {
 				return nil, e
 			}

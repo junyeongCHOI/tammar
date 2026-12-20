@@ -1,6 +1,6 @@
 [package]
 name = "tammar"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Native Valkey job queues with scheduled delivery, per-subscriber ACKs and packed Zstandard batches"
@@ -30,6 +30,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 zstd = { version = "0.13", default-features = false }
 url = "2"
 hmac = "0.12"
+md-5 = "0.10"
+roxmltree = "0.20"
 time = { version = "0.3", features = ["formatting","macros"] }
 ureq = { version = "3", default-features = false, features = ["native-tls"] }
 flate2 = "1"

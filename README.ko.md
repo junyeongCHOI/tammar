@@ -4,46 +4,36 @@
 
 # Tammar · Valkey 작업 큐
 
-**Millions of jobs/sec. Ready to scale.**<br>
-Valkey. Packed jobs. Native speed.
-
-Tammar는 Valkey 기반 백그라운드 작업 큐입니다. Node.js에서 발행한 작업을 Go 워커가 처리하고, 별도 그룹의 Python 워커가 같은 본문을 읽을 수 있습니다.
+Tammar는 Valkey 기반 백그라운드 작업 큐입니다. Node.js에서 한 번 발행한 작업을 Go 서비스와 Python 서비스가 서로 다른 소비자 그룹에서 각각 처리할 수 있습니다.
 
 [Node.js](docs/guide.md) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
 
-**초당 293만 건**을 처리했습니다. [로컬 단기 시험](#벤치마크)에서 Valkey 샤드 4개에 Rust 발행기와 소비기를 하나씩 붙이고 32바이트 작업의 발행부터 마지막 처리 확인까지 측정했습니다.
-
-## 아키텍처
-
-- **발행** — SDK가 작업 ID(UUID)로 저장할 샤드를 고릅니다. 함께 저장할 수 있는 작업을 최대 64건씩 묶고 크기가 줄어들 때만 Zstandard로 압축합니다. 소비자 그룹이 여럿이어도 본문은 한 번만 저장합니다.
-- **소비** — 같은 그룹의 워커는 작업을 나눠 맡습니다. 그룹마다 받을 작업 유형을 고르고 처리 확인, 재시도, 최종 실패 작업을 따로 관리합니다. Valkey는 워커가 작업을 가져갈 때 그룹의 공통 속도 한도를 적용합니다.
-- **예약** — 워커는 즉시 작업과 예약 작업을 따로 조회합니다. 예약 작업의 유효 시간은 예약 시각부터 흐릅니다. 큐 그룹을 멈췄다가 재개하거나 [멈춘 작업을 S3에 보관](docs/archive.md)했다가 재개할 때 되돌릴 수 있습니다. 필요하면 [오래 기다린 작업을 S3에 저장](docs/guide.md#saving-waiting-jobs-to-s3)해 데이터가 사라져도 복구할 수 있습니다.
-
-기본 설정에서는 발행 시점부터 모든 그룹이 처리를 마친 뒤 1분까지 같은 ID의 중복 발행을 막습니다. 발행을 재시도할 때는 원래 ID를 쓰세요. [외부 시스템의 중복 실행 방지](docs/reliability.md)는 별도로 설정해야 합니다.
-
-[샤드 분산과 워커 배정](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [보안](SECURITY.md)
+[Node.js로 시작하기](#nodejs로-시작하기) · [기능별 API](#기능별-api) · [벤치마크](#벤치마크)
 
 ## Node.js로 시작하기
 
-`VALKEY_URL`에 Valkey 9 주소를 지정하거나 [로컬에서 Valkey를 실행](docs/guide.md#run-locally)하세요. Node.js 22.x는 22.15 이상, 23.x부터는 23.8 이상을 사용합니다. 아래 코드를 `demo.mjs`로 저장하고 `node demo.mjs`를 실행하면 `HELLO`가 출력됩니다.
+Node.js 22.x는 22.15 이상, 23.x부터는 23.8 이상을 사용하세요. `VALKEY_URL`에 Valkey 9 접속 주소를 지정하거나 [로컬에서 Valkey를 실행](docs/guide.md#run-locally)하세요.
 
 ```sh
 npm install git+https://github.com/junyeongCHOI/tammar.git#main
 ```
 
+아래 코드를 `demo.mjs`로 저장하고 `node demo.mjs`를 실행하세요. `workers` 그룹이 1번 큐를 구독한 뒤 예제에서 발행한 작업을 처리해 `HELLO`를 출력합니다.
+
 ```js
 import { randomUUID } from 'node:crypto'
 import { Queue } from 'tammar'
 
-const queue = new Queue({ url: process.env.VALKEY_URL })
+const queue = new Queue({ url: process.env.VALKEY_URL, namespace: 'demo' })
+const lane = 1
 try {
-  await queue.createConsumerGroup(1, 'workers', { filters: ['text.uppercase'] })
-  await queue.publishEvent(1, {
+  await queue.createConsumerGroup(lane, 'workers', { filters: ['text.uppercase'] })
+  await queue.publishEvent(lane, {
     eventId: randomUUID(),
     type: 'text.uppercase',
     payload: Buffer.from('hello')
   })
-  await queue.processEvents(1, 'workers', event => {
+  await queue.processEvents(lane, 'workers', event => {
     console.log(event.payload.toString().toUpperCase())
   })
 } finally {
@@ -51,11 +41,40 @@ try {
 }
 ```
 
+## 기능별 API
+
+Node.js와 Bun에서 쓰는 `Queue`의 주요 메서드와 설정입니다. 예제의 `lane`은 큐를 구분하는 번호입니다. 다른 언어의 사용법은 [SDK별 안내](sdk/README.md)를 참고하세요.
+
+| 기능 | 주요 API와 옵션 | 동작 |
+| --- | --- | --- |
+| [구독 설정](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | 발행 전에 그룹을 만들고 새로 받을 작업 유형을 지정합니다. |
+| [단건·일괄 발행](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 한 번에 최대 1,000건을 발행합니다. 일괄 발행 시 새로 등록한 건수를 반환합니다. |
+| [예약 발행](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 예약 시각을 `Date`로 지정하고 즉시 작업과 따로 조회합니다. 유효 시간은 예약 시각부터 계산합니다. |
+| [자동 처리](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents`는 한 묶음을, `runEventWorkers`는 새 작업을 계속 처리합니다. 성공한 작업은 자동으로 완료됩니다. |
+| [수동 처리](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 작업을 받을 때마다 발급되는 확인 번호(`receipt`)로 성공 또는 실패를 알립니다. |
+| [연속 처리](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | 이전 작업의 완료를 알리고 다음 작업이나 묶음을 한 번의 호출로 받습니다. |
+| [여러 구독 함께 처리](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | 한 워커가 여러 구독의 본문을 한 번만 읽고 완료 여부는 구독별로 관리합니다. |
+| [재시도](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | 자동 재시도는 기본 0회입니다. 최종 실패한 작업 중 만료되지 않은 작업을 ID로 다시 넣을 수 있습니다. |
+| [속도 제한](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 한 구독의 수신량을 제한하거나 여러 큐가 한도를 나눠 쓰게 합니다. |
+| [일시 중지와 재개](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | 구독을 중지해도 이미 받은 작업은 완료할 수 있습니다. |
+| [작업 분산](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | 작업을 여러 저장 단위(샤드)에 나누고 현재 워커가 담당하는 샤드를 확인합니다. |
+| [S3 보관](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | `S3ArchiveSink`로 중지한 구독의 작업을 보관하고 재개할 때 `{ restore: true }`로 복원합니다. |
+| [데이터 유실 복구](docs/guide.md#saving-waiting-jobs-to-s3) | `persistence`, `S3PersistenceStore` | 오래 대기한 작업을 S3에 저장해 두면 샤드 데이터가 사라졌을 때 워커가 복구합니다. |
+| [상태 확인과 종료](docs/guide.md#rate-limits-and-storage) | `storageStats`, `flush`, `close` | 대기·실패 건수를 확인하고, 발행 중인 작업을 기다리거나 연결을 닫습니다. |
+
+## 아키텍처
+
+- **작업 분배** — 같은 그룹의 워커는 작업을 나눠 맡습니다. 각 그룹은 완료 확인(ACK), 재시도, 실패 내역을 따로 관리합니다. 완료 확인 기한은 기본 15분입니다.
+- **저장 방식** — SDK는 작업의 고유 ID(UUID)로 저장할 샤드를 고릅니다. 조건이 맞는 작업을 최대 64건씩 묶고 크기가 줄어들 때만 Zstandard로 압축합니다. 구독 그룹이 여럿이어도 본문은 한 번만 저장합니다.
+- **중복 발행 방지** — 발행을 재시도할 때는 원래 ID와 내용을 그대로 사용하세요. 기본 설정에서는 모든 그룹이 작업을 마친 뒤 1분까지 같은 ID로 다시 발행할 수 없습니다. [외부 작업의 중복 실행 방지](docs/reliability.md)는 별도로 설정하세요.
+
+[샤드 분산과 워커 배정](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [보안](SECURITY.md)
+
 ## 벤치마크
 
-**발행기 1개, 소비기 1개, Valkey 1개**를 각각 1 vCPU, 메모리 1 GiB로 제한한 별도 컨테이너에서 실행했습니다. 발행을 시작한 시점부터 마지막 처리 확인(ACK)까지 초당 몇 건을 처리했는지 측정했습니다.
+Valkey 샤드 4개를 사용한 두 차례의 로컬 시험에서 Rust는 **초당 293만 건과 189만 건**을 처리했습니다. 발행부터 마지막 완료 확인까지 걸린 시간을 기준으로 계산했습니다.
 
-### Valkey 한 대에서 SDK 5종 비교
+아래 SDK 비교에서는 발행기 1개, 소비기 1개, Valkey 서버 1개를 각각 별도 컨테이너에서 실행했습니다. 각 컨테이너의 자원 한도는 CPU 1개, 메모리 1 GiB입니다.
 
 | SDK | 즉시 작업(건/초) | 예약 작업(건/초) |
 | :--- | ---: | ---: |
@@ -78,7 +97,8 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 </details>
 
-### Node.js 큐 라이브러리 비교
+<details>
+<summary>Node.js 큐 라이브러리 비교(Tammar 1.2.0 기준)</summary>
 
 | 라이브러리 | 즉시 작업(건/초) | 발행기 메모리(MiB) | 소비기 메모리(MiB) |
 | :--- | ---: | ---: | ---: |
@@ -90,22 +110,9 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 Tammar는 최대 1,000건을 한 번에 가져와 묶어서 완료 처리했습니다. Bee-Queue와 BullMQ는 최대 64건을 동시에 실행하고 건별로 완료 처리했습니다.
 
-<details>
-<summary>테스트와 벤치마크 실행하기</summary>
-
-[단위 테스트](test/)는 Node.js로 실행합니다. 통합 테스트와 [벤치마크](bench/run.py)에는 Docker와 Python 3.9 이상이 필요합니다. 아래 벤치마크 명령은 차례로 Node.js 라이브러리, SDK 5종, 단건·일괄 처리, Rust 샤드 4개 구성을 측정합니다.
-
-```sh
-npm ci
-npm test
-npm run test:integration
-npm run bench -- compare
-npm run bench -- sdks
-npm run bench -- modes
-npm run bench -- scale
-```
-
 </details>
+
+[테스트와 벤치마크 실행 방법](docs/benchmarks.md)
 
 ## 로드맵
 

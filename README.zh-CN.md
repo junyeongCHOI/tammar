@@ -4,46 +4,36 @@
 
 # Tammar · Valkey 任务队列
 
-**Millions of jobs/sec. Ready to scale.**<br>
-Valkey. Packed jobs. Native speed.
-
-Tammar 是基于 Valkey 的后台任务队列。任务只需发布一次，不同语言编写的工作进程就能按消费组独立处理。
+Tammar 是基于 Valkey 的后台任务队列。只需在 Node.js 中发布一次任务，Go 和 Python 服务就能通过不同的消费组各自处理该任务。
 
 [Node.js](docs/guide.md) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
 
-[本地短时测试](#基准测试)中，每条任务正文为 32 字节，从发布到最后一条任务确认完成，吞吐量达到 **每秒 293 万条**。测试使用 4 个 Valkey 分片，每个分片各配一个 Rust 生产者和一个 Rust 消费者。
-
-## 架构
-
-- **发布** — SDK 根据 UUID 选择分片，将符合条件的任务打包，每包最多 64 条。仅在能节省空间时使用 Zstandard 压缩。多个消费组共享同一份任务正文。
-- **消费** — 同组的工作进程分担任务。每个组按类型筛选任务，分别管理确认、重试和死信。工作进程领取任务时，Valkey 会检查共享速率限制。
-- **调度** — 即时任务和定时任务分别轮询。定时任务从预定时间开始计算有效期。可以暂停或恢复整个队列组，也可以[将暂停的任务归档到 S3](docs/archive.md)，并在恢复时取回。还可以选择[把等待过久的任务保存到 S3](docs/guide.md#saving-waiting-jobs-to-s3)，在数据丢失后恢复。
-
-默认情况下，从任务发布到所有组处理完毕后的 1 分钟内，Tammar 会阻止同一 ID 的重复发布。重试发布时请沿用原 ID。[外部操作的防重机制](docs/reliability.md)需要单独设置。
-
-[分片与工作进程分配](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [安全](SECURITY.md)
+[快速上手 Node.js](#快速上手-nodejs) · [功能与 API](#功能与-api) · [基准测试](#基准测试)
 
 ## 快速上手 Node.js
 
-将 `VALKEY_URL` 设为 Valkey 9 的连接地址，或[在本地启动 Valkey](docs/guide.md#run-locally)。Node.js 22.x 需要 22.15 及以上版本，更新的主版本需使用 23.8 或更高版本。将代码保存为 `demo.mjs`，运行 `node demo.mjs` 即可看到 `HELLO`。
+Node.js 22.x 需要 22.15 及以上版本，更新的主版本需使用 23.8 或更高版本。将 `VALKEY_URL` 设为 Valkey 9 的连接地址，或[在本地启动 Valkey](docs/guide.md#run-locally)。
 
 ```sh
 npm install git+https://github.com/junyeongCHOI/tammar.git#main
 ```
 
+将以下代码保存为 `demo.mjs`，运行 `node demo.mjs`。`workers` 组会订阅队列 1，处理示例发布的任务并输出 `HELLO`。
+
 ```js
 import { randomUUID } from 'node:crypto'
 import { Queue } from 'tammar'
 
-const queue = new Queue({ url: process.env.VALKEY_URL })
+const queue = new Queue({ url: process.env.VALKEY_URL, namespace: 'demo' })
+const lane = 1
 try {
-  await queue.createConsumerGroup(1, 'workers', { filters: ['text.uppercase'] })
-  await queue.publishEvent(1, {
+  await queue.createConsumerGroup(lane, 'workers', { filters: ['text.uppercase'] })
+  await queue.publishEvent(lane, {
     eventId: randomUUID(),
     type: 'text.uppercase',
     payload: Buffer.from('hello')
   })
-  await queue.processEvents(1, 'workers', event => {
+  await queue.processEvents(lane, 'workers', event => {
     console.log(event.payload.toString().toUpperCase())
   })
 } finally {
@@ -51,11 +41,40 @@ try {
 }
 ```
 
+## 功能与 API
+
+下表列出了 Node.js 和 Bun 中 `Queue` 的主要方法和选项。示例中的 `lane` 是队列编号。其他语言请参阅 [SDK 指南](sdk/README.md)。
+
+| 功能 | API 和选项 | 说明 |
+| --- | --- | --- |
+| [订阅设置](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | 先创建消费组，再按任务类型筛选新发布的任务。 |
+| [单条和批量发布](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 每次最多发布 1,000 条，批量发布返回新增任务数。 |
+| [定时任务](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 用 `Date` 指定执行时间，定时任务与即时任务分开读取。有效期从预定时间开始计算。 |
+| [自动处理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` 处理一批任务，`runEventWorkers` 持续轮询。成功的任务会自动确认。 |
+| [手动处理](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 每次领取任务都会获得 `receipt`，用它确认成功或报告失败。 |
+| [连续处理](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | 一次调用即可确认上一轮任务并领取下一条或下一批任务。 |
+| [多订阅联合处理](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | 多个订阅共用一份正文，各自保留独立的确认凭据。 |
+| [重试](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | 默认不自动重试。查看最终失败的任务，按 ID 重新投递尚未过期的任务。 |
+| [限流](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 限制单个订阅的领取次数，或让多个队列共享额度。 |
+| [暂停与恢复](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | 暂停领取新任务，已领取的任务仍可完成。 |
+| [任务分配](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | 将任务分散到多个分片，并查看当前工作进程负责的分片。 |
+| [S3 归档](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | 用 `S3ArchiveSink` 归档暂停订阅的任务，恢复订阅时用 `{ restore: true }` 取回。 |
+| [数据丢失恢复](docs/guide.md#saving-waiting-jobs-to-s3) | `persistence`, `S3PersistenceStore` | 可将长时间等待的任务保存到 S3。分片数据丢失时，工作进程会恢复已保存的任务。 |
+| [状态与关闭](docs/guide.md#rate-limits-and-storage) | `storageStats`, `flush`, `close` | 查看等待和失败的任务数，等待发布完成或关闭连接。 |
+
+## 架构
+
+- **任务分配** — 同组工作进程分担任务。每个匹配的消费组独立管理完成确认（ACK）、重试和失败记录。默认确认期限为 15 分钟。
+- **存储** — SDK 根据 UUID 选择分片，将符合条件的任务打包，每包最多 64 条。仅在能节省空间时使用 Zstandard 压缩。多个消费组共享同一份任务正文。
+- **防止重复发布** — 重试时请使用原来的 ID 和内容。默认情况下，所有组处理完成后，Tammar 还会保留 ID 1 分钟。[外部操作的防重机制](docs/reliability.md)需要单独设置。
+
+[分片与工作进程分配](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [安全](SECURITY.md)
+
 ## 基准测试
 
-**一个生产者、一个消费者、一台 Valkey**，各自运行在独立容器内，每个容器限制为 1 vCPU 和 1 GiB 内存。计时从发布开始，到收到最后一条任务的处理确认（ACK）结束。
+在使用 4 个 Valkey 分片的两次本地测试中，从发布到最后一次确认，Rust 分别处理了**每秒 293 万条和 189 万条**任务。
 
-### 单台 Valkey 上的五款 SDK
+下表使用一个生产者、一个消费者和一台 Valkey 服务器，各自运行在独立容器中。每个容器的资源上限为 1 vCPU 和 1 GiB 内存。
 
 | SDK | 即时任务（条/秒） | 定时任务（条/秒） |
 | :--- | ---: | ---: |
@@ -78,7 +97,8 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 </details>
 
-### Node.js 任务队列对比
+<details>
+<summary>Node.js 任务队列对比（Tammar 1.2.0）</summary>
 
 | 库 | 即时任务（条/秒） | 生产者内存（MiB） | 消费者内存（MiB） |
 | :--- | ---: | ---: | ---: |
@@ -90,22 +110,9 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 Tammar 每次最多领取 1,000 条并批量确认。Bee-Queue 和 BullMQ 并发处理 64 条，逐条确认。
 
-<details>
-<summary>运行测试与基准测试</summary>
-
-[单元测试](test/)使用 Node.js。集成测试与[基准测试](bench/run.py)还需要 Docker 和 Python 3.9 以上版本。以下四条基准测试命令依次对比 Node.js 队列库、五款 SDK、单条与批量处理以及 Rust 四分片配置。
-
-```sh
-npm ci
-npm test
-npm run test:integration
-npm run bench -- compare
-npm run bench -- sdks
-npm run bench -- modes
-npm run bench -- scale
-```
-
 </details>
+
+[运行测试和基准测试](docs/benchmarks.md)
 
 ## 路线图
 

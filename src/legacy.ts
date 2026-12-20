@@ -322,9 +322,26 @@ export class LegacyQueue extends GroupQueue {
       shard: shard === undefined ? undefined : shardId(shard),
       prev,
       decode: !!this.decoder,
+      brief: limit > 1 || undefined,
       leaseClock,
     });
-    return { acknowledged: Boolean(ack), clockOffset, rows: values.map(([info, data]) => [JSON.parse(info.toString()), data]) };
+    const rows: Delivery[] = [];
+    for (const [info, data] of values) {
+      if (info[0] === 123) {
+        rows.push([JSON.parse(info.toString()), data]);
+        continue;
+      }
+      // The first full header carries the common deadline. Text rows with
+      // a different expiry also arrive in full and never replace the first.
+      const first = rows[0]?.[0];
+      if (!first || (info[0] !== 48 && info[0] !== 49) ||
+          info.length !== (m === 't' ? 73 : first.id ? 37 : 1))
+        throw new Error('Invalid legacy delivery header');
+      const id = info.length > 1 ? info.toString('ascii', 1, 37) : undefined;
+      const r = m === 't' ? info.toString('ascii', 37) : first.r;
+      rows.push([{ ...first, id, r, enc: info[0] === 49, i: first.i === undefined ? undefined : first.i + rows.length }, data]);
+    }
+    return { acknowledged: Boolean(ack), clockOffset, rows };
   }
 
   private decodeLegacy(j: Job, payload: Buffer) {

@@ -175,9 +175,6 @@ end
 `;
 
 export const frameLua = String.raw`
-local function countExtra(key,delta)
-    if delta~=0 then call('HINCRBY',S,key,delta) end
-end
 -- Raw UUID fields are exactly 16 bytes. Keep metadata outside that length.
 local parentPrefix=rawIds and 'packet-reference:' or 'p:'
 local function flushArgs(command,key,fields)
@@ -241,7 +238,8 @@ local function releasePage(gid,keys,roots,records)
     local sub,find,byte,match=string.sub,string.find,string.byte,string.match
     local prefix='{\n"lane":"'..p.lane..'","refs":1,\t"n":'
     local lease=',\n"groups":{"'..gid..'":{"root":"'
-    local vectors,timers,fields,total={},{},{},0
+    local timers,total={},0
+    local vectors,fields,history,states
     for i,key in ipairs(keys) do
         local v,token=records[i],p.ids[i]
         if not v then return end
@@ -249,29 +247,69 @@ local function releasePage(gid,keys,roots,records)
         if (tag~=126 and tag~=33) or not n or n<1 or n>64 or n~=tonumber(sub(token,36)) then return end
         local start=3+(tag==33 and 19 or 16)*n
         if sub(v,start,start+#prefix-1)~=prefix then return end
-        local count,off=match(v,'^(%d+),"bytes":%d+,"body":"()',start+#prefix)
+        local count,bytes,off=match(v,'^(%d+),"bytes":(%d+),"body":"()',start+#prefix)
         if tonumber(count)~=n or sub(v,off,off+36)~=key then return end
         local pos=find(v,',\t"ref":',off+37,true)
-        local ref=pos and match(v,'^,\t"ref":"(@%d+)","grace":0,',pos)
+        if not pos then return end
+        local ref,grace=match(v,'^,\t"ref":"([@#]%d+)","grace":(%d+),',pos)
         if not ref then return end
-        local _,last=find(v,lease..sub(token,1,34)..'","due":',pos,true)
+        local keep=grace~='0'
+        if (keep and byte(ref)~=35) or (i>1 and keep~=(history~=nil)) then return end
+        local root=sub(token,1,34)
+        local _,last=find(v,lease..root..'","due":',pos,true)
         local due=last and match(v,'^(%d+)[,}]',last+1)
         if not due or tonumber(due)<=now or find(v,'\n',last+1,true)~=#v-2 or sub(v,-2)~='}}' then return end
         timers[i]=row(gid,key)
-        vectors[i]=sub(v,3,2+16*n)
-        local j=i*3
-        fields[j-2]='P:'..key; fields[j-1]=parentPrefix..ref; fields[j]=roots[i]
+        if keep then
+            -- Match retain() without decoding the live schedule or subscriber map.
+            -- Keep both indexes for duplicate publication and repeated ACKs.
+            grace=tonumber(grace)
+            local untilMs=now+grace
+            local state='~'..sub(v,2,2+16*n)..encode({n=n,bin=true,enc=true,bytes=tonumber(bytes),
+                lane=p.lane,refs=0,body=key,ref=ref,grace=grace,untilMs=untilMs,groups={[gid]='+'..root}})
+            if #keys==1 then
+                -- This was the only lease. No more tokens remain to validate.
+                call('ZREM',T,timers[i])
+                countExtra('timers',1-n)
+                call('HSET',S,'P:'..key,state)
+                call('ZADD',H,untilMs,key)
+                countExtra('history',n-1)
+                call('HDEL',B,key)
+                freed=true
+                return n
+            end
+            if not history then history,states={},{} end
+            local j=i*2
+            history[j-1]=untilMs; history[j]=key
+            states[j-1]='P:'..key; states[j]=state
+        else
+            if not vectors then vectors,fields={},{} end
+            vectors[i]=sub(v,3,2+16*n)
+            local j=i*3
+            fields[j-2]='P:'..key; fields[j-1]=parentPrefix..ref; fields[j]=roots[i]
+        end
         total=total+n
     end
     call('ZREM',T,unpack(timers))
     countExtra('timers',#keys-total)
+    if history then
+        call('HSET',S,unpack(states))
+        call('ZADD',H,unpack(history))
+        countExtra('history',total-#keys)
+    end
     call('HDEL',B,unpack(keys))
     freed=true
-    -- idle() drops the state key when the final delivery drains.
-    if call('HLEN',B)>0 or call('ZCARD',H)>0 or redis.pcall('ZCARD',R)~=0
+    if history then return total end
+    -- Reuse the body count in idle(). An empty hash alone cannot prove that
+    -- damaged deliveries have drained, so check every index before dropping S.
+    freed=call('HLEN',B)==0
+    if not freed or call('ZCARD',H)>0 or redis.pcall('ZCARD',R)~=0
         or redis.pcall('ZCARD',T)~=0 or redis.pcall('ZCARD',D)~=0 then
         fields.vectors=vectors
         erasePackets(fields)
+    elseif not A and op=='e:ack' and #keys==1 then
+        call('DEL',S)
+        freed=false
     end
     return total
 end
@@ -285,139 +323,11 @@ local function receiptKeys()
     local keys=call('HMGET',S,unpack(roots))
     return roots,keys
 end
--- Intact blocks can settle without constructing the retry and fanout helpers.
-local function settleBlocks(gid)
-    if rawIds and #p.ids<=32 then
-        local roots,keys=receiptKeys()
-        if not roots then return end
-        local records=headers(keys,false,1,{})
-        if not records then return end
-        return releasePage(gid,keys,roots,records) or packets().settleMany(gid,nil,roots,keys,records)
-    end
-    return packets().settleMany(gid)
-end
-local function storeLease(gid,entry,key,n,expiry,root,due,record,batch)
-    if batch then
-        local i=#batch.timers
-        batch.ready[#batch.ready+1]=entry
-        batch.timers[i+1]=due; batch.timers[i+2]=row(gid,key)
-        local fields=batch.fields
-        i=#fields
-        fields[i+1]='r:'..root; fields[i+2]=key
-        fields[i+3]='P:'..key; fields[i+4]=record
-        batch.r=batch.r+1-n
-        if not expiry then batch.t=batch.t+n-1 end
-    else
-        call('ZREM',R,entry)
-        call('ZADD',T,due,row(gid,key))
-        call('HSET',S,'r:'..root,key,'P:'..key,record)
-        countExtra('ready',1-n)
-        if not expiry then countExtra('timers',n-1) end
-    end
-end
--- A whole due frame can reuse its immutable reply. Other records follow lease().
-local workerField
-local function packedLease(v,entry,key,ids,policies,index,remaining,limit,batch,receipt)
-    local sub,byte,locate,match=string.sub,string.byte,string.find,string.match
-    local solo=receipt or op=='e:pages' or (p.coalesced and #ids==1)
-    local gid=receipt and ids or ids[1]
-    local marker,n=byte(v,1,2)
-    if (marker~=126 and marker~=33) or not n or n<1 or n>64 or n>limit then return end
-    if p.coalesced and not p.tail and n~=p.perRoute then return end
-    local endIds=2+n*16
-    local start=endIds+1+(marker==33 and n*3 or 0)
-    local head=wide..p.lane..'","refs":'
-    if sub(v,start,start+#head-1)~=head then return end
-    local front=locate(v,',',start+#head,true)
-    if not front or byte(v,front+1)~=9 then return end
-    local clock,line=nil,front+2
-    if byte(v,line+1)==99 then
-        if solo then return end
-        clock,line=match(v,'^"clock":"(%d+)",()',line)
-        if not clock then return end
-    end
-    local count,bytes,off=match(v,'^"n":(%d+),"bytes":(%d+),()',line)
-    if not off or tonumber(count)~=n then return end
-    local size=tonumber(bytes)
-    local first=locate(v,',\t',front+2,true)
-    local last=first and locate(v,',\t',first+2,true)
-    local split=last and locate(v,groupStart,last+2,true)
-    if not split then return end
-    local order=sub(entry,#gid+4,-39)
-    local stamp='"body":"'..key..'","order":"'..order..'"'
-    if sub(v,off,off+#stamp-1)~=stamp then return end
-    if marker==33 then
-        local latest=tonumber((match(v,'^,"latest":(%d+),',off+#stamp)))
-        if not latest or latest>now then return end
-    end
-    local meta=sub(v,last+2,split-1)
-    local expiry=tonumber((match(meta..',','"ex":(%d+),')))
-    if (expiry and expiry<=now) or (not expiry and not locate(meta,'"ex":false',1,true)) then return end
-    if (locate(meta,'"at":false',1,true)~=nil)==p.scheduled then return end
-    local _,endpoint
-    if solo then
-        _,endpoint=locate(v,'"'..gid..'":"r"',split+#groupStart,true)
-        if not endpoint then return end
-    else
-        if tonumber(sub(v,start+#head,front-1))~=#ids then return end
-        -- Reuse only an exact all-ready map for this lane and subscriber order.
-        local ready=sub(v,split+#groupStart,-2)
-        if ids.ready~=ready then
-            local groups=decode(ready)
-            local width=0
-            for _ in pairs(groups) do width=width+1 end
-            if width~=#ids then return end
-            for _,id in ipairs(ids) do if groups[id]~='r' then return end end
-            ids.ready=ready
-        end
-    end
-    if p.coalesced then size=size*#ids end
-    if (index>1 or p.coalesced) and size>remaining then return false end
-    local data=call('HGET',B,key)
-    if not data then return end
-    local vector=sub(v,3,endIds)
-    local schedule=marker==33 and sub(v,endIds+1,start-1)
-    if not solo then
-        local common=packetOps.sharedLease(ids,policies)
-        local f={body=key,groups=not common and {},ex=expiry,clock=common and clock}
-        local roots,deadline=packetOps.grant(f,ids,policies,batch,entry,0,n)
-        local j=#batch.fields
-        batch.fields[j+1]='P:'..key
-        if common then
-            batch.fields[j+2]=sub(v,1,split-1)..common..roots..'"}}'
-        else
-            local prefix
-            if clock then
-                -- A full claim with different deadlines replaces all timer rows at once.
-                if expiry then batch.t=batch.t+1-#ids end
-                prefix=sub(v,1,front+1)..sub(v,line,split+#groupStart-1)
-            else prefix=sub(v,1,split+#groupStart-1) end
-            batch.fields[j+2]=prefix..encode(f.groups)..'}'
-        end
-        if p.coalesced then
-            local deadlines={}
-            for i,g in ipairs(policies) do deadlines[i]=now+g.ackTimeoutMs end
-            return {'{'..meta..'}',data,vector,schedule,roots,deadlines},n,size
-        end
-        local reply='{'..meta..',"roots":"'..roots..'","first":1,"count":'..n..',"due":'..deadline..'}'
-        return {reply,data,vector,schedule},n,size
-    end
-    if not workerField or p.workers then
-        local worker=p.workers and p.workers[p.offset+1] or p.worker
-        workerField=worker and ',"worker":'..encode(worker) or ''
-    end
-    local root=receipt or packetOps.jointRoot()
-    local due=now+(receipt and policies or policies[1]).ackTimeoutMs
-    local lease='"root":"'..root..'","due":'..due
-    local record=sub(v,1,endpoint-3)..'{'..lease..workerField..'}\n'..sub(v,endpoint+1)
-    storeLease(gid,entry,key,n,expiry,root,due,record,batch)
-    return {'{'..meta..','..lease..'}',data,false,vector,schedule},n,size
-end
-local function settlePacket(gid,root,n,offset,turn,offsets,receipt)
-    local key=call('HGET',S,'r:'..root)
+local function settlePacket(gid,root,n,offset,turn,offsets,receipt,key,record)
+    key=key or call('HGET',S,'r:'..root)
     if not key then return false end
     local project=not edits and op~='e:fail' and gid
-    local f=get('P:'..key,nil,false,project,p.lane,false,receipt)
+    local f=get('P:'..key,record,false,project,p.lane,false,receipt)
     if not f then return false end
     if f.settled then
         call('ZREM',T,row(gid,key))
@@ -425,7 +335,187 @@ local function settlePacket(gid,root,n,offset,turn,offsets,receipt)
         call('HSET',S,'P:'..key,f.settled)
         return f.n
     end
+    -- Repeated and foreign receipts never need the retry or fanout helpers.
+    -- A combined turn is accepted only for one entire unexpired lease.
+    if p.whole then
+        local a=f.groups[gid]
+        if f.lane~=p.lane or f.sparse or offset~=0 or n~=f.n or type(a)~='table'
+            or a.root~=root or a.due<=now then return 0 end
+    end
+    if offset>=f.n then return 0 end
+    if not f.sparse then
+        local v=f.groups[gid]
+        if type(v)=='string' and v=='+'..root then
+            if turn or op~='e:ack' or (f.untilMs and f.untilMs<=now) then return 0 end
+            if not offsets then return math.min(n,f.n) end
+            local valid=0
+            for _,j in ipairs(offsets) do if j<f.n then valid=valid+1 end end
+            return valid
+        end
+        if type(v)~='table' or v.root~=root then return 0 end
+    end
     return packets().settleLoaded(key,f,gid,root,n,offset,turn,offsets)
+end
+-- Intact blocks can settle without constructing the retry and fanout helpers.
+local function settleBlocks(gid,one)
+    if rawIds and #p.ids<=32 then
+        local roots,keys,records
+        if #p.ids==1 then
+            -- canSettle already checked HGET. The two lookups are dependent,
+            -- and a single key requires neither a duplicate map nor HMGET.
+            local token=p.ids[1]
+            if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
+            local root='r:'..string.sub(token,1,34)
+            local key=call('HGET',S,root)
+            if not key or string.byte(key)~=64 then return end
+            roots,keys,records={root},{key},{call('HGET',S,'P:'..key)}
+        else
+            roots,keys=receiptKeys()
+            if not roots then return end
+            records=headers(keys,false,1,{})
+            if not records then return end
+        end
+        local released=releasePage(gid,keys,roots,records)
+        if released then return released end
+        if one then
+            -- Repeat ACKs, partial ranges and older headers still use the
+            -- ordinary settlement rules, with the same validated snapshot.
+            local token=p.ids[1]
+            local n=tonumber(string.sub(token,36))
+            if n and records[1] then
+                return settlePacket(gid,string.sub(token,1,34),n,0,p.turn,nil,token,keys[1],records[1])
+            end
+            return
+        end
+        return packets().settleMany(gid,nil,roots,keys,records)
+    end
+    return packets().settleMany(gid)
+end
+`;
+
+export const leaseLua = String.raw`
+local function countExtra(key,delta)
+    if delta~=0 then call('HINCRBY',S,key,delta) end
+end
+local storeLease,packedLease=false,false
+if op=='e:claim' or op=='e:joint' or op=='e:pages' or op=='e:dispatch' then
+    function storeLease(gid,entry,key,n,expiry,root,due,record,batch)
+        if batch then
+            local i=#batch.timers
+            batch.ready[#batch.ready+1]=entry
+            batch.timers[i+1]=due; batch.timers[i+2]=row(gid,key)
+            local fields=batch.fields
+            i=#fields
+            fields[i+1]='r:'..root; fields[i+2]=key
+            fields[i+3]='P:'..key; fields[i+4]=record
+            batch.r=batch.r+1-n
+            if not expiry then batch.t=batch.t+n-1 end
+        else
+            call('ZREM',R,entry)
+            call('ZADD',T,due,row(gid,key))
+            call('HSET',S,'r:'..root,key,'P:'..key,record)
+            countExtra('ready',1-n)
+            if not expiry then countExtra('timers',n-1) end
+        end
+    end
+    -- A whole due frame can reuse its immutable reply. Other records follow lease().
+    local workerField
+    function packedLease(v,entry,key,ids,policies,index,remaining,limit,batch,receipt)
+        local sub,byte,locate,match=string.sub,string.byte,string.find,string.match
+        local solo=receipt or op=='e:pages' or (p.coalesced and #ids==1)
+        local gid=receipt and ids or ids[1]
+        local marker,n=byte(v,1,2)
+        if (marker~=126 and marker~=33) or not n or n<1 or n>64 or n>limit then return end
+        if p.coalesced and not p.tail and n~=p.perRoute then return end
+        local endIds=2+n*16
+        local start=endIds+1+(marker==33 and n*3 or 0)
+        local head=wide..p.lane..'","refs":'
+        if sub(v,start,start+#head-1)~=head then return end
+        local front=locate(v,',',start+#head,true)
+        if not front or byte(v,front+1)~=9 then return end
+        local clock,line=nil,front+2
+        if byte(v,line+1)==99 then
+            if solo then return end
+            clock,line=match(v,'^"clock":"(%d+)",()',line)
+            if not clock then return end
+        end
+        local count,bytes,off=match(v,'^"n":(%d+),"bytes":(%d+),()',line)
+        if not off or tonumber(count)~=n then return end
+        local size=tonumber(bytes)
+        local first=locate(v,',\t',front+2,true)
+        local last=first and locate(v,',\t',first+2,true)
+        local split=last and locate(v,groupStart,last+2,true)
+        if not split then return end
+        local order=sub(entry,#gid+4,-39)
+        local stamp='"body":"'..key..'","order":"'..order..'"'
+        if sub(v,off,off+#stamp-1)~=stamp then return end
+        if marker==33 then
+            local latest=tonumber((match(v,'^,"latest":(%d+),',off+#stamp)))
+            if not latest or latest>now then return end
+        end
+        local meta=sub(v,last+2,split-1)
+        local expiry=tonumber((match(meta..',','"ex":(%d+),')))
+        if (expiry and expiry<=now) or (not expiry and not locate(meta,'"ex":false',1,true)) then return end
+        if (locate(meta,'"at":false',1,true)~=nil)==p.scheduled then return end
+        local _,endpoint
+        if solo then
+            _,endpoint=locate(v,'"'..gid..'":"r"',split+#groupStart,true)
+            if not endpoint then return end
+        else
+            if tonumber(sub(v,start+#head,front-1))~=#ids then return end
+            -- Reuse only an exact all-ready map for this lane and subscriber order.
+            local ready=sub(v,split+#groupStart,-2)
+            if ids.ready~=ready then
+                local groups=decode(ready)
+                local width=0
+                for _ in pairs(groups) do width=width+1 end
+                if width~=#ids then return end
+                for _,id in ipairs(ids) do if groups[id]~='r' then return end end
+                ids.ready=ready
+            end
+        end
+        if p.coalesced then size=size*#ids end
+        if (index>1 or p.coalesced) and size>remaining then return false end
+        local data=call('HGET',B,key)
+        if not data then return end
+        local vector=sub(v,3,endIds)
+        local schedule=marker==33 and sub(v,endIds+1,start-1)
+        if not solo then
+            local common=packetOps.sharedLease(ids,policies)
+            local f={body=key,groups=not common and {},ex=expiry,clock=common and clock}
+            local roots,deadline=packetOps.grant(f,ids,policies,batch,entry,0,n)
+            local j=#batch.fields
+            batch.fields[j+1]='P:'..key
+            if common then
+                batch.fields[j+2]=sub(v,1,split-1)..common..roots..'"}}'
+            else
+                local prefix
+                if clock then
+                    -- A full claim with different deadlines replaces all timer rows at once.
+                    if expiry then batch.t=batch.t+1-#ids end
+                    prefix=sub(v,1,front+1)..sub(v,line,split+#groupStart-1)
+                else prefix=sub(v,1,split+#groupStart-1) end
+                batch.fields[j+2]=prefix..encode(f.groups)..'}'
+            end
+            if p.coalesced then
+                local deadlines={}
+                for i,g in ipairs(policies) do deadlines[i]=now+g.ackTimeoutMs end
+                return {'{'..meta..'}',data,vector,schedule,roots,deadlines},n,size
+            end
+            local reply='{'..meta..',"roots":"'..roots..'","first":1,"count":'..n..',"due":'..deadline..'}'
+            return {reply,data,vector,schedule},n,size
+        end
+        if not workerField or p.workers then
+            local worker=p.workers and p.workers[p.offset+1] or p.worker
+            workerField=worker and ',"worker":'..encode(worker) or ''
+        end
+        local root=receipt or packetOps.jointRoot()
+        local due=now+(receipt and policies or policies[1]).ackTimeoutMs
+        local lease='"root":"'..root..'","due":'..due
+        local record=sub(v,1,endpoint-3)..'{'..lease..workerField..'}\n'..sub(v,endpoint+1)
+        storeLease(gid,entry,key,n,expiry,root,due,record,batch)
+        return {'{'..meta..','..lease..'}',data,false,vector,schedule},n,size
+    end
 end
 `;
 
@@ -440,9 +530,6 @@ end
 if writing then
     ${packetWriter}
     return addPackets
-end
-local function logical(index,key)
-    return call('ZCARD',index)+tonumber(call('HGET',S,key) or 0)
 end
 local function packetField(f,i)
     if rawIds then return string.sub(f.ids,16*i-15,16*i) end
@@ -874,23 +961,8 @@ local function settlePages(name)
     return settleMany(nil,owners) or -4
 end
 local function settleLoaded(key,f,gid,root,n,offset,turn,offsets)
-    -- A combined turn is accepted only for one entire unexpired lease.
-    if p.whole then
-        local a=f.groups[gid]
-        if f.lane~=p.lane or f.sparse or offset~=0 or n~=f.n or type(a)~='table'
-            or a.root~=root or a.due<=now then return 0 end
-    end
-    if offset>=f.n then return 0 end
     if f.sparse then return settleSparse(f,gid,root,n,offset,turn,offsets) end
     local v=f.groups[gid]
-    if type(v)=='string' and v=='+'..root then
-        if turn or op~='e:ack' or (f.untilMs and f.untilMs<=now) then return 0 end
-        if not offsets then return math.min(n,f.n) end
-        local valid=0
-        for _,j in ipairs(offsets) do if j<f.n then valid=valid+1 end end
-        return valid
-    end
-    if type(v)~='table' or v.root~=root then return 0 end
     if offsets or n~=f.n or offset~=0 or (op~='e:ack' and not p.whole) or v.due<=now then
         return settleSparse(f,gid,root,n,offset,turn,offsets)
     end

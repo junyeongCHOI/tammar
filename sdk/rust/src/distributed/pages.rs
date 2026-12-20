@@ -90,7 +90,13 @@ impl DistributedQueue {
         }
         Ok(Value::Array(out))
     }
-    fn ack_blocks(&self, l: i64, name: &str, blocks: &Value) -> Result<(usize, usize)> {
+    fn ack_blocks(
+        &self,
+        l: i64,
+        name: &str,
+        blocks: &Value,
+        action: Settlement<'_>,
+    ) -> Result<(usize, usize)> {
         let mut all = Vec::new();
         let mut expected = 0;
         for b in list(blocks)? {
@@ -104,14 +110,19 @@ impl DistributedQueue {
         let n = if all.is_empty() {
             0
         } else {
-            self.settle(l, name, all.into_iter(), None)?
+            self.settle(l, name, all.into_iter(), action)?
         };
         Ok((n, expected))
     }
-    fn ack_pages(&self, name: &str, pages: &Value) -> Result<(usize, usize)> {
+    fn ack_pages(
+        &self,
+        name: &str,
+        pages: &Value,
+        action: Settlement<'_>,
+    ) -> Result<(usize, usize)> {
         let (mut count, mut expected) = (0, 0);
         for p in list(pages)? {
-            let (a, b) = self.ack_blocks(lane(&p["lane"])?, name, &p["blocks"])?;
+            let (a, b) = self.ack_blocks(lane(&p["lane"])?, name, &p["blocks"], action)?;
             count += a;
             expected += b;
         }
@@ -229,7 +240,14 @@ impl DistributedQueue {
         }
         groups.iter().map(text).collect()
     }
-    fn joint(&self, q: &mut Queue, l: i64, input: Reply, data: &mut Vec<u8>) -> Result<Value> {
+    fn joint(
+        &self,
+        q: &mut Queue,
+        l: i64,
+        input: Reply,
+        data: &mut Vec<u8>,
+        offered: &mut Vec<read::Partial>,
+    ) -> Result<Value> {
         if input == Reply::Int(-4) {
             return Ok(json!({"blocks":[],"fallback":true}));
         }
@@ -243,17 +261,7 @@ impl DistributedQueue {
                 return Err(INVALID.into());
             }
             m["root"] = json!(&roots[..34]);
-            let payload = take(&mut r, 1);
-            let ids = take(&mut r, 2);
-            let schedule = take(&mut r, 3);
-            let row = Reply::Array(vec![
-                Reply::BulkString(serde_json::to_vec(&m)?),
-                payload,
-                Reply::Nil,
-                ids,
-                schedule,
-            ]);
-            let live = q.decode_page(Reply::Array(vec![row]))?;
+            let live = q.decode_joint(&m, &mut r, offered)?;
             let n = live.len();
             let first = live.first().ok_or(INVALID)?;
             let receipts: Vec<Vec<String>> = (0..groups.len())
@@ -342,9 +350,12 @@ impl DistributedQueue {
         let mut fallback = false;
         for i in self.polling(options(o)?.read_shard)? {
             let mut q = self.node(i as usize)?;
+            let mut p = p.clone();
+            let mut offered = q.offer_joint(&mut p, n);
             if let Some(k) = l {
-                let rows = q.call("e:joint", p.clone(), &[])?;
-                let frame = self.joint(&mut q, k, rows, data)?;
+                let rows = q.call("e:joint", p, &[])?;
+                let frame = self.joint(&mut q, k, rows, data, &mut offered)?;
+                q.restore_partial(offered);
                 if !list(&frame["blocks"])?.is_empty() {
                     return Ok(frame);
                 }
@@ -362,14 +373,16 @@ impl DistributedQueue {
                         req["scheduled"] = json!(scheduled);
                         frames = q.call("e:joint", req, &[])?;
                     }
-                    let mut page = self.joint(&mut q, l, frames, data)?;
+                    let mut page = self.joint(&mut q, l, frames, data, &mut offered)?;
                     page["lane"] = bigint(l);
                     page["scheduled"] = json!(scheduled);
                     if one {
+                        q.restore_partial(offered);
                         return Ok(page);
                     }
                     out.push(page);
                 }
+                q.restore_partial(offered);
                 if !out.is_empty() {
                     return Ok(Value::Array(out));
                 }
@@ -417,7 +430,13 @@ impl DistributedQueue {
                 if let Some(k) = order.iter().position(|&x| x == i) {
                     order.rotate_left(k);
                 } else {
-                    let res=self.node(i as usize)?.call("e:fanout",json!({"groups":groups,"lane":l.to_string(),"scheduled":read.scheduled,"previous":token,"force":true}),&[])?;
+                    let who = format!("!{l}|{}|{}", read.scheduled as u8, groups.join("\n"));
+                    let res = self.node(i as usize)?.call(
+                        "e:fanout",
+                        json!({"groups":groups,"lane":l.to_string(),"scheduled":read.scheduled,
+                            "who":who,"previous":token,"force":true}),
+                        &[],
+                    )?;
                     return Ok(
                         json!({"acknowledged":res==Reply::Int(1),"event":null,"fallback":true}),
                     );
@@ -513,9 +532,9 @@ impl DistributedQueue {
                     text(&a[1])?,
                     tokens.into_iter(),
                     if op.starts_with("fail") {
-                        Some(text(&a[3])?)
+                        Settlement::Fail(text(&a[3])?)
                     } else {
-                        None
+                        Settlement::Ack
                     },
                 )?;
                 if one {
@@ -533,20 +552,20 @@ impl DistributedQueue {
                 let n = if one { 1 } else { index(&a[i])? };
                 limit(n)?;
                 let read = options(&a[if one { i } else { i + 1 }])?;
-                let (acked, expected) = if op == "turnEventBlocks" {
-                    self.ack_blocks(l, name, &a[2])?
-                } else if op == "turnEvent" && !a[2].is_null() {
-                    (
-                        self.settle(l, name, std::iter::once(text(&a[2])?.parse()?), None)?,
-                        1,
-                    )
+                let (acked, rows) = if op == "turnEvent" && !a[2].is_null() {
+                    self.turn_single(l, name, text(&a[2])?.parse()?, read)?
                 } else {
-                    (0, 0)
-                };
-                let rows = if acked == expected {
-                    self.consume_with(l, name, n, read)?
-                } else {
-                    vec![]
+                    let (acked, expected) = if op == "turnEventBlocks" {
+                        self.ack_blocks(l, name, &a[2], Settlement::Turn)?
+                    } else {
+                        (0, 0)
+                    };
+                    let rows = if acked == expected {
+                        self.consume_with(l, name, n, read)?
+                    } else {
+                        vec![]
+                    };
+                    (acked, rows)
                 };
                 if one {
                     let event = rows
@@ -574,13 +593,16 @@ impl DistributedQueue {
                     }
                 }
             }
-            "ackEventBlocks" => json!(self.ack_blocks(lane(&a[0])?, text(&a[1])?, &a[2])?.0),
+            "ackEventBlocks" => json!(
+                self.ack_blocks(lane(&a[0])?, text(&a[1])?, &a[2], Settlement::Ack)?
+                    .0
+            ),
             "consumeEventPages" => {
                 self.event_pages(text(&a[0])?, &a[1], index(&a[2])?, &a[3], &mut data)?
             }
             "turnEventPages" => {
                 let group = text(&a[0])?;
-                let (n, want) = self.ack_pages(group, &a[1])?;
+                let (n, want) = self.ack_pages(group, &a[1], Settlement::Turn)?;
                 let pages = if n == want {
                     self.event_pages(group, &a[2], index(&a[3])?, &a[4], &mut data)?
                 } else {
@@ -588,7 +610,7 @@ impl DistributedQueue {
                 };
                 json!({"acknowledged":n,"pages":pages})
             }
-            "ackEventPages" => json!(self.ack_pages(text(&a[0])?, &a[1])?.0),
+            "ackEventPages" => json!(self.ack_pages(text(&a[0])?, &a[1], Settlement::Ack)?.0),
             "consumeFanoutBlocks" => {
                 self.fanout(Some(lane(&a[0])?), index(&a[1])?, &a[2], false, &mut data)?
             }

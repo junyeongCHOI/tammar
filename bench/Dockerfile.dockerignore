@@ -12,6 +12,9 @@
 **/__pycache__
 **/.venv
 sdk/Cargo.lock
+sdk/go/**/*_test.go
+sdk/rust/src/distributed/tests.rs
+sdk/rust/src/distributed/persist_tests.rs
 **/.env*
 **/*.pem
 **/*.key

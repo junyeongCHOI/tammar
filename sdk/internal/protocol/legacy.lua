@@ -1,9 +1,47 @@
 
 local op,p=ARGV[1],cjson.decode(ARGV[2])
 local call,encode,decode=redis.call,cjson.encode,cjson.decode
+
 local stamp=call('TIME')
 local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
+
+if op=='m:due' then
+    local expected=p.layout
+
+local s,h,t,g,gt,lt,lr,f=unpack(KEYS)
+if expected and call('HGET',g,'#gate')~=expected then return 7 end
+local layout=call('HGET',s,'#bin')
+local single=call('HGET',f,'p')
+local events=(layout and layout~='2') or (single and now>=(tonumber(call('HGET',f,'end')) or 0))
+local ok=redis.acl_check_cmd
+local function due(key) return call('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)[1] end
+-- Missing indexes must not mask a range-read permission error.
+local function allowed(k) return ok('ZRANGEBYSCORE',k,0,1) end
+local function idle(...)
+    return ok('EXISTS',...) and call('EXISTS',...)==0 and allowed(gt) and allowed(lt) and allowed(lr)
+end
+-- With event state, check its timers directly (often nonempty with future deadlines).
+if not layout and idle(t,h,gt,lt,lr) and allowed(t) and allowed(h) then return events and 1 or 0 end
+events=events or due(t) or due(h)
+if layout and idle(gt,lt,lr) then return events and 1 or 0 end
+return (events and 1 or 0)+(due(gt) and 2 or 0)+((due(lt) or due(lr)) and 4 or 0)
+
+end
 local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
+-- Background ticks with empty indexes need no budget or delivery helpers.
+-- A pending shard edit still runs the normal coordination and recovery path.
+local dueTimers,dueHistory
+if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.blocked
+    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
+    if op=='g:maintain' then
+        dueTimers=call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,p.background and 16 or 1)
+        if #dueTimers==0 then return nil end
+    else
+        dueTimers=call('ZRANGEBYSCORE',LT,'-inf',now,'LIMIT',0,p.limit)
+        dueHistory=call('ZRANGEBYSCORE',LR,'-inf',now,'LIMIT',0,p.limit)
+        if #dueTimers==0 and #dueHistory==0 then return 0 end
+    end
+end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
 local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
@@ -1399,7 +1437,7 @@ if string.sub(op,1,2)=='g:' then
     end
     local function tickGroups(limit,background)
         local left=math.min(limit,256)
-        local due=call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,background and 16 or 1)
+        local due=dueTimers or call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,background and 16 or 1)
         for _,key in ipairs(due) do
             local count,lane,sleeping,changed=tickGroup(key,left)
             if not background then
@@ -1800,18 +1838,29 @@ if string.sub(op,1,2)=='l:' then
   end
   local function prefix(lane,m,s) return lane..'|'..m..'|'..s..'|' end
   local function blockKey(m,b,i) return m..':'..b..':'..i end
-  local function unlink(j)
+  local function unlink(j,remove)
     local entry=prefix(j.l,j.m,j.s)..j.order
-    if j.m=='o' or j.m=='O' then call('ZREM',ready,entry)
+    if remove then
+      remove[#remove+1]=entry
+      if j.m~='o' and j.m~='O' then remove[#remove+1]=prefix(j.l,j.m,'*')..j.order end
+    elseif j.m=='o' or j.m=='O' then call('ZREM',ready,entry)
     else call('ZREM',ready,entry,prefix(j.l,j.m,'*')..j.order) end
   end
   local function deadKey(k,j) return j.l..'|'..sortTime(j.failed)..'|'..(j.r or '')..'|'..k end
+  local function append(list,key,value)
+    local pos=#list
+    list[pos+1]=key
+    list[pos+2]=value
+  end
   local function finish(k,j,batch)
-    if batch and j.g==0 then
+    if batch then
       local keys,fields,letters=batch.keys,batch.fields,batch.letters
       keys[#keys+1]=k
       fields[#fields+1]=k
-      if j.fixed then batch.block=j.d
+      if j.fixed then batch.block=j.d; batch.grace=j.g
+      elseif j.g>0 then
+        batch.history=batch.history or {}
+        append(batch.history,now+j.g,j.d)
       elseif not j.h then fields[#fields+1]=j.d end
       if j.failed then letters[#letters+1]=deadKey(k,j) end
       return
@@ -1853,8 +1902,8 @@ if string.sub(op,1,2)=='l:' then
     call('ZADD',dead,0,deadKey(k,j))
   end
   local function tick(n,history)
-    local due=call('ZRANGEBYSCORE',LT,'-inf',now,'LIMIT',0,n)
-    local old=call('ZRANGEBYSCORE',LR,'-inf',now,'LIMIT',0,history or n)
+    local due=dueTimers or call('ZRANGEBYSCORE',LT,'-inf',now,'LIMIT',0,n)
+    local old=dueHistory or call('ZRANGEBYSCORE',LR,'-inf',now,'LIMIT',0,history or n)
     if #due>0 then
       if not (ok('HGET',L,'x') and canExpire(true)) then return end
     elseif #old>0 and not canClean() then return end
@@ -1865,16 +1914,24 @@ if string.sub(op,1,2)=='l:' then
       elseif j.r then mark(k,j,'ack_timeout')
       else expire(k,j) end
     end
-    for _,k in ipairs(old) do cleanup(k) end
+    -- History scores are unique by member. Delete bounded chunks, including
+    -- any expired dead-letter pointers, under the same script lock.
+    for first=1,#old,512 do
+      local last=math.min(#old,first+511)
+      local letters={}
+      for i=first,last do
+        local k=old[i]
+        if string.sub(k,1,2)=='x:' then letters[#letters+1]=string.sub(k,3) end
+      end
+      if #letters>0 then call('ZREM',dead,unpack(letters)) end
+      call('HDEL',L,unpack(old,first,last))
+      call('ZREM',LR,unpack(old,first,last))
+      freed=true
+    end
     return #due+#old
   end
   if op=='l:tick' then return tick(p.limit) or denied() end
 
-  local function append(list,key,value)
-    local pos=#list
-    list[pos+1]=key
-    list[pos+2]=value
-  end
 
 -- Read-only probes catch key-type and ACL failures before publishing a record.
 local function keyError(command,key)
@@ -1996,8 +2053,14 @@ end
     if #keys==0 then return end
     if batch.block then
       local counter='n:'..batch.block
-      if call('HINCRBY',L,counter,-#keys)==0 then append(fields,counter,batch.block) end
+      if call('HINCRBY',L,counter,-#keys)==0 then
+        fields[#fields+1]=counter
+        if batch.grace>0 then call('ZADD',LR,now+batch.grace,batch.block)
+        else fields[#fields+1]=batch.block end
+      end
     end
+    if batch.receipts then call('HSET',L,unpack(batch.receipts)) end
+    if batch.history then call('ZADD',LR,unpack(batch.history)) end
     if #letters>0 then call('ZREM',dead,unpack(letters)) end
     call('ZREM',LT,unpack(keys))
     call('HDEL',LB,unpack(keys))
@@ -2029,7 +2092,11 @@ end
     else
       if j.g>0 then
         -- One record covers both repeated publishes and repeated ACKs.
-        call('HSET',L,j.d,old..'|'..a.r..'|'..j.l..'|'..j.m)
+        local record=old..'|'..a.r..'|'..j.l..'|'..j.m
+        if batch then
+          batch.receipts=batch.receipts or {}
+          append(batch.receipts,j.d,record)
+        else call('HSET',L,j.d,record) end
       end
       finish(k,j,batch)
     end
@@ -2050,8 +2117,8 @@ end
     if a.index and (a.index<0 or a.index>=r.n) then return 0 end
     if not a.index and r.failed then return 0 end
     local batch,keys,records
-    if not a.index and not reason and r.g==0 and r.n>1 then
-      batch={keys={},fields={key},letters={}}
+    if not a.index and not reason and r.n>1 then
+      batch={keys={},fields=r.g==0 and {key} or {},letters={}}
       keys={}
       for i=1,r.n do keys[i]=blockKey(r.m,r.b,r.i+i-1) end
       records=call('HMGET',L,unpack(keys))
@@ -2071,7 +2138,7 @@ end
           r.failed=true
         else
           finish(k,j,batch)
-          if not batch then
+          if not batch or r.g>0 then
             r.done[pos]=1
             r.left=r.left-1
           end
@@ -2080,7 +2147,8 @@ end
       end
     end
     if not changed then return 2 end
-    if batch then flush(batch) else saveRange(key,r) end
+    if batch then flush(batch) end
+    if not batch or r.g>0 then saveRange(key,r) end
     return 1
   end
   -- Validate the entire receipt before applying mixed handler outcomes.
@@ -2104,7 +2172,7 @@ end
       if not j or j.r~=a.r or j.err then return 0 end
       records[i]=j
     end
-    local batch=r.g==0 and {keys={},fields={},letters={}} or nil
+    local batch={keys={},fields={},letters={}}
     for i=1,r.n do
       local err=reasons[i-1]
       if err then mark(keys[i],records[i],'failed',err)
@@ -2113,7 +2181,7 @@ end
         r.done[tostring(i-1)]=1
       end
     end
-    if batch then flush(batch) end
+    flush(batch)
     r.failed=true; r.left=#failed
     saveRange(key,r)
     return 1
@@ -2374,22 +2442,52 @@ end
     local entries=call('ZRANGEBYLEX',ready,'['..base,'['..base..cap..string.char(255),'LIMIT',0,n)
     if #entries>0 and not waiting and not p.prev and not canClaim() then return denied() end
     local out={}
-    local first
+    local first,firstExpiry
     local range
     local nextEntry=1
+    -- Bound read-ahead to metadata. Only fetch a payload after the block,
+    -- deadline and decoder checks pass for that position.
+    local multi=#entries>1 and ok('HMGET',L,'x')
+    local keys,records,offset
     local skipped,refilled=false,false
+    -- Buffer metadata only. Flush before a refill so a lease cannot be read twice.
+    local remove,states,timers
+    if #entries>1 then remove,states,timers={},{},{} end
+    local function commit()
+      if not states or #states==0 then return end
+      call('ZREM',ready,unpack(remove))
+      call('HSET',L,unpack(states))
+      call('ZADD',LT,unpack(timers))
+      remove,states,timers={},{},{}
+    end
     while #out<n do
       local entry=entries[nextEntry]
       if not entry and skipped and not refilled then
+        commit()
         entries=call('ZRANGEBYLEX',ready,'['..base,'['..base..cap..string.char(255),'LIMIT',0,n-#out+16)
         nextEntry=1
+        records=nil
         entry=entries[1]
         refilled=true
       end
       if not entry then break end
+      local k,j
+      if multi then
+        if not records or nextEntry>offset+#keys then
+          offset=nextEntry-1
+          keys={}
+          for i=nextEntry,math.min(#entries,nextEntry+63) do
+            keys[i-offset]=string.match(entries[i],'|([^|]+)$')
+          end
+          records=call('HMGET',L,unpack(keys))
+        end
+        k=keys[nextEntry-offset]
+        j=get(k,records[nextEntry-offset])
+      else
+        k=string.match(entry,'|([^|]+)$')
+        j=get(k)
+      end
       nextEntry=nextEntry+1
-      local k=string.match(entry,'|([^|]+)$')
-      local j=get(k)
       if not j or j.r then call('ZREM',ready,entry)
       elseif j.exp and j.exp<=now then
         if not skipped and (not canExpire(j.fixed) or (waiting and not canReadLimits())) then
@@ -2410,18 +2508,32 @@ end
         local value=call('HGET',LB,k)
         if not value then return redis.error_reply('ERR missing legacy payload') end
         if j.b and not first then first=j end
-        unlink(j)
+        unlink(j,remove)
         j.order=nil
         j.r=p.tokens[j.b and 1 or #out+1]
         j.due=now+p.timeout
         local record=encode(j)
-        call('HSET',L,k,record)
-        call('ZADD',LT,j.due,k)
+        if states then
+          append(states,k,record)
+          append(timers,j.due,k)
+          if #states>=512 then commit() end
+        else
+          call('HSET',L,k,record)
+          call('ZADD',LT,j.due,k)
+        end
+        -- Only the wire reply is abbreviated. Keep the stored lease intact
+        -- for retries, dead letters, and clients using the original format.
+        if p.brief then
+          if #out==0 then firstExpiry=j.exp
+          elseif j.b then record=(j.enc and '1' or '0')..(j.id or '')
+          elseif j.m=='t' and j.exp==firstExpiry then record=(j.enc and '1' or '0')..j.id..j.r end
+        end
         out[#out+1]={record,value}
       end
     end
     if waiting then return p.limit end
     if #out>0 then
+      commit()
       charge(p.lane,#out)
       if first then
         range={b=first.b,i=first.i,n=#out,l=p.lane,m=p.m,g=first.g,done={},left=#out}

@@ -810,7 +810,7 @@ if string.sub(op,1,2)=='g:' then
     end
     local function tickGroups(limit,background)
         local left=math.min(limit,256)
-        local due=call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,background and 16 or 1)
+        local due=dueTimers or call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,background and 16 or 1)
         for _,key in ipairs(due) do
             local count,lane,sleeping,changed=tickGroup(key,left)
             if not background then

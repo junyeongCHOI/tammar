@@ -3,6 +3,7 @@ from __future__ import annotations
 from struct import Struct
 from functools import lru_cache
 from base64 import b64decode, b64encode
+from binascii import hexlify
 from typing import NamedTuple
 from zlib import crc32
 
@@ -14,6 +15,9 @@ _MAGIC = b"\x89PGQ\r\n\x1a\n"
 _HEADER = Struct(">8sBBI")
 _ARRAY = Struct(">5I")
 _U32 = Struct(">I")
+_UUID_FIELDS = Struct("8s4s4s4s12s")
+_PARTIAL_BYTES = 2 << 20
+_SCHEDULE = Struct(">BH")
 SUFFIX = tuple(f"{i:02x}" for i in range(64))
 
 
@@ -70,6 +74,11 @@ def _uuid(raw):
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
 
 
+def _uuids(vector):
+    # Hex-encode once, then split the five fields of each UUID in C.
+    return [b"-".join(parts).decode() for parts in _UUID_FIELDS.iter_unpack(hexlify(vector))]
+
+
 @lru_cache(32)
 def _fixed_items(n, size):
     return Struct(">" + f"I{size}s" * n)
@@ -96,12 +105,23 @@ class Codec:
         else:
             self.encoder = zstd.ZstdCompressor(level=level, write_checksum=True)
 
-    def snapshot(self, lane, scheduled, joint=False):
+    def snapshot(self, lane, scheduled):
         # Hold references across the await even if another claim evicts a frame.
-        if not self.partial:
-            return {}
-        prefix = lane + ("|1|" if scheduled else "|0|") + ("0" if joint else "r")
+        prefix = lane + ("|1|r" if scheduled else "|0|r")
         return {k: v for k, v in self.partial.items() if k.startswith(prefix)}
+
+    def fanout_cache(self, params):
+        if params["limit"] >= 64 and not self.partial:
+            return None
+        # Dispatch chooses a lane on the server. Joint keys identify the shard
+        # with a decimal number after the second '|', independent reads use 'r'.
+        prefix = ""
+        if "lane" in params:
+            prefix = params["lane"] + ("|1|" if params["scheduled"] else "|0|")
+        cache = {k: v for k, v in self.partial.items() if k.startswith(prefix) and "|r" not in k}
+        # An empty list asks the server to identify the first partial frame.
+        params["cache"] = list(cache)
+        return cache
 
     def encode(self, raw, frame=False):
         size = len(raw)
@@ -118,19 +138,19 @@ class Codec:
         return b"".join((header, body, _U32.pack(crc32(body, crc32(header)))))
 
     def pack(self, events):
-        parts = [_ARRAY.pack(1, 0, 17, len(events), 1)]
-        size = 20 + 4 * len(events)
-        last_length, header = -1, b""
-        for event in events:
-            payload = event.payload
-            length = len(payload)
-            size += length
-            if size > MAX_BYTES:
-                return None
-            if length != last_length:
-                last_length, header = length, _U32.pack(length)
-            parts.append(header)
-            parts.append(payload)
+        payloads = [event.payload for event in events]
+        n = len(payloads)
+        sizes = list(map(len, payloads))
+        if 20 + 4 * n + sum(sizes) > MAX_BYTES:
+            return None
+        header = _ARRAY.pack(1, 0, 17, n, 1)
+        if n and sizes.count(sizes[0]) == n:
+            # The same size word separates the header and every payload.
+            payloads.insert(0, header)
+            return self.encode(_U32.pack(sizes[0]).join(payloads), True)
+        parts = [header] * (2 * n + 1)
+        parts[1::2] = map(_U32.pack, sizes)
+        parts[2::2] = payloads
         return self.encode(b"".join(parts), True)
 
     def encode_text(self, raw):
@@ -217,7 +237,7 @@ class Codec:
         key = m.get("frame")
         cached = cache[key] if len(row) == 1 else None
         if cached:
-            vector, schedule, bodies = cached
+            vector, schedule, bodies, _ = cached
         else:
             if dead or joint:
                 vector, schedule = row[2:4]
@@ -240,30 +260,42 @@ class Codec:
         if key and not separate and count < n:
             if start + count == n:
                 self.partial.pop(key, None)
-            elif not cached and sum(map(len, bodies)) <= 131072:
-                if len(self.partial) >= 16:
-                    self.partial.pop(next(iter(self.partial)))
-                self.partial[key] = (vector, schedule, bodies)
+            elif not cached and (size := sum(map(len, bodies))) <= _PARTIAL_BYTES:
+                # Share the old 16 × 128 KiB budget across frames. A single
+                # large partial read no longer forces a download on every poll.
+                self.partial.pop(key, None)
+                total = size + sum(entry[3] for entry in self.partial.values())
+                while len(self.partial) >= 16 or total > _PARTIAL_BYTES:
+                    total -= self.partial.pop(next(iter(self.partial)))[3]
+                self.partial[key] = (vector, schedule, bodies, size)
         times, order, ttl = m.get("times"), m.get("map"), m.get("ttl")
-        if not (dead or joint or separate or order or times) and width == 16:
-            root, kind, due = m["root"], m["kind"], m["due"]
+        if not (dead or separate or order or times) and width == 16:
+            kind, due = m["kind"], m["due"]
+            root = None if joint else m["root"]
             if schedule:
                 base, ex = m["at"], _time(m.get("ex"))
-                for i, pos in enumerate(range(start * 3, (start + count) * 3, 3)):
-                    word = int.from_bytes(schedule[pos:pos + 3], "big")
-                    slot, at = word & 63, base + (word >> 6)
+                ids = _uuids(vector) if count == n else None
+                # A 24-bit schedule word is an 18-bit delta and a 6-bit slot.
+                words = schedule[3 * start:3 * (start + count)]
+                for i, (high, low) in enumerate(_SCHEDULE.iter_unpack(words)):
+                    slot, at = low & 63, base + ((high << 10) | (low >> 6))
                     if slot >= n:
                         raise ValueError("Invalid frame slot")
-                    offset = slot * 16
-                    yield Delivery(_uuid(vector[offset:offset + 16]), kind, bodies[slot],
-                                   at, at + ttl if ttl else ex, 1, root + SUFFIX[i], due)
+                    uid = ids[slot] if ids is not None else _uuid(vector[slot * 16:slot * 16 + 16])
+                    expires = at + ttl if ttl else ex
+                    if joint:
+                        yield FanoutEvent(uid, kind, bodies[slot], at, expires, due)
+                    else:
+                        yield Delivery(uid, kind, bodies[slot], at, expires, 1, root + SUFFIX[i], due)
             else:
                 at = _time(m["at"])
                 ex = at + ttl if ttl else _time(m.get("ex"))
-                for i, pos in enumerate(range(start, start + count)):
-                    offset = pos * 16
-                    yield Delivery(_uuid(vector[offset:offset + 16]), kind, bodies[pos],
-                                   at, ex, 1, root + SUFFIX[i], due)
+                ids = _uuids(vector[16 * start:16 * (start + count)])
+                for i, uid in enumerate(ids):
+                    if joint:
+                        yield FanoutEvent(uid, kind, bodies[start + i], at, ex, due)
+                    else:
+                        yield Delivery(uid, kind, bodies[start + i], at, ex, 1, root + SUFFIX[i], due)
             return
         for i, code in enumerate(row[4] if dead else range(start, start + count)):
             rank = code & 63
@@ -298,7 +330,9 @@ class Codec:
             events = tuple(self._packet(row, meta, False, cache, True))
             yield FanoutBlock(groups, events, meta["roots"])
 
-    def rows(self, rows, dead=False, cache=None):
+    def rows(self, rows, dead=False, cache=None, limit=None):
+        if not isinstance(rows, list):
+            raise RuntimeError("Invalid event rows")
         output, frames, ranked = [], None, None
         for row in rows:
             m = orjson.loads(row[0])
@@ -329,4 +363,6 @@ class Codec:
         if ranked:
             plain = iter(output)
             return [ranked[i] if i in ranked else next(plain) for i in range(len(output) + len(ranked))]
+        if limit is not None and len(output) > limit:
+            raise RuntimeError("Claim exceeds the requested limit")
         return output

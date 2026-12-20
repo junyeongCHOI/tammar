@@ -11,6 +11,7 @@ Use the original UUID and identical content for publish retries. By default, Tam
 ## SDKs
 
 - [Node.js and TypeScript](https://github.com/junyeongCHOI/tammar#nodejs-quickstart)
+- [Features and API for Node.js and Bun](https://github.com/junyeongCHOI/tammar#features-and-api)
 - [Bun](https://github.com/junyeongCHOI/tammar/blob/main/sdk/bun/README.md)
 - [Go](https://github.com/junyeongCHOI/tammar/blob/main/sdk/go/README.md)
 - [Python](https://github.com/junyeongCHOI/tammar/blob/main/sdk/python/README.md)
@@ -27,6 +28,7 @@ Use the original UUID and identical content for publish retries. By default, Tam
 - [Saving waiting jobs to S3](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md#saving-waiting-jobs-to-s3)
 - [Amazon ElastiCache Serverless for Valkey](https://github.com/junyeongCHOI/tammar/blob/main/docs/elasticache.md)
 - [Security](https://github.com/junyeongCHOI/tammar/blob/main/SECURITY.md)
+- [Run the tests and benchmarks](https://github.com/junyeongCHOI/tammar/blob/main/docs/benchmarks.md)
 - [Benchmarks](https://github.com/junyeongCHOI/tammar#benchmarks) — Local burst tests through the final acknowledgment. The SDK comparison used one Valkey server, one publisher and one consumer. The four-shard Rust run used four of each. Every container was limited to 1 vCPU and 1 GiB.
 
 ## Other languages

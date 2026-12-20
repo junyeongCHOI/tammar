@@ -4,46 +4,36 @@
 
 # Tammar · Valkey job queue
 
-**Millions of jobs/sec. Ready to scale.**<br>
-Valkey. Packed jobs. Native speed.
-
-Tammar is a background job queue for Valkey. Publish a job from Node.js, pick it up in Go and let a separate Python consumer group process the same payload.
+Tammar is a background job queue for Valkey. Publish a job once from Node.js, then let Go and Python services process it independently through separate consumer groups.
 
 [Node.js](docs/guide.md) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
 
-**2.93 million jobs/s** in a [local burst test](#benchmarks) with 32-byte jobs. Four Rust publishers and four Rust consumers ran against four Valkey shards, from publish to final acknowledgment.
-
-## Architecture
-
-- **Publish.** The SDK routes jobs by UUID, packs up to 64 compatible jobs together and uses Zstandard when it saves space. Valkey stores one copy of the payload across consumer groups.
-- **Consume.** Workers in a group split the work. Each group filters jobs by type and tracks its own acknowledgments, retries and dead letters. Valkey applies shared rate limits when workers claim jobs.
-- **Schedule.** Workers poll immediate and scheduled jobs separately. A scheduled job’s lifetime starts when it becomes due. Pause a queue group, resume it or [archive paused jobs to S3](docs/archive.md) and restore them on resume. Optionally [save jobs that wait too long](docs/guide.md#saving-waiting-jobs-to-s3) so they survive data loss.
-
-Tammar reserves each ID until all groups finish and for one more minute by default. Reuse the ID when retrying a publish. [Protect external operations](docs/reliability.md) against repeat execution separately.
-
-[Sharding and worker assignment](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [Security](SECURITY.md)
+[Node.js quickstart](#nodejs-quickstart) · [Features and API](#features-and-api) · [Benchmarks](#benchmarks)
 
 ## Node.js quickstart
 
-Set `VALKEY_URL` to a Valkey 9 endpoint or [run Valkey locally](docs/guide.md#run-locally). Use Node.js 22.15+ on 22.x or 23.8+. Save the example as `demo.mjs` and run `node demo.mjs` to print `HELLO`.
+Use Node.js 22.15+ on 22.x or 23.8+. Set `VALKEY_URL` to a Valkey 9 endpoint or [start Valkey locally](docs/guide.md#run-locally).
 
 ```sh
 npm install git+https://github.com/junyeongCHOI/tammar.git#main
 ```
 
+Save this as `demo.mjs` and run `node demo.mjs`. It subscribes the `workers` group to queue 1, publishes a job and prints `HELLO`.
+
 ```js
 import { randomUUID } from 'node:crypto'
 import { Queue } from 'tammar'
 
-const queue = new Queue({ url: process.env.VALKEY_URL })
+const queue = new Queue({ url: process.env.VALKEY_URL, namespace: 'demo' })
+const lane = 1
 try {
-  await queue.createConsumerGroup(1, 'workers', { filters: ['text.uppercase'] })
-  await queue.publishEvent(1, {
+  await queue.createConsumerGroup(lane, 'workers', { filters: ['text.uppercase'] })
+  await queue.publishEvent(lane, {
     eventId: randomUUID(),
     type: 'text.uppercase',
     payload: Buffer.from('hello')
   })
-  await queue.processEvents(1, 'workers', event => {
+  await queue.processEvents(lane, 'workers', event => {
     console.log(event.payload.toString().toUpperCase())
   })
 } finally {
@@ -51,11 +41,40 @@ try {
 }
 ```
 
+## Features and API
+
+These are the main methods and options for `Queue` in Node.js and Bun. A `lane` is the numeric queue ID. See the [SDK guides](sdk/README.md) for other languages.
+
+| Feature | API or option | How it works |
+| --- | --- | --- |
+| [Subscriptions](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | Create a group before publishing. Filters select which new jobs it receives. |
+| [Publishing](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | Send one job or up to 1,000 at once. A batch returns the number of new jobs. |
+| [Scheduling](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | Set a `Date` and poll due jobs separately. Their lifetime starts at the scheduled time. |
+| [Automatic processing](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` handles one batch. `runEventWorkers` keeps polling. Both acknowledge successes. |
+| [Manual processing](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | Report success or failure using the `receipt` for each delivery attempt. |
+| [Combined calls](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | Acknowledge previous work and fetch the next job or batch in one call. |
+| [Joint delivery](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | One worker reads a shared payload for several subscriptions. Each keeps its own receipt. |
+| [Retries](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | Set the retry limit (default 0). Inspect failed jobs and requeue eligible ones by event ID. |
+| [Rate limits](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | Limit claims for one subscription or share a limit across linked queues. |
+| [Pause and resume](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | Stop new claims for a subscription while allowing in-flight jobs to finish. |
+| [Worker assignment](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | Distribute jobs across shards and check which shards this worker polls. |
+| [S3 archiving](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | With `S3ArchiveSink`, archive paused jobs and restore them on resume with `{ restore: true }`. |
+| [Recovery after data loss](docs/guide.md#saving-waiting-jobs-to-s3) | `persistence`, `S3PersistenceStore` | Optionally save long-waiting jobs so a worker can restore them after shard loss. |
+| [Operations](docs/guide.md#rate-limits-and-storage) | `storageStats`, `flush`, `close` | Check queue counts, wait for pending publications or close the client. |
+
+## Architecture
+
+- **Delivery.** Workers within a group share the work. Each matching group tracks its own acknowledgments (ACKs), retries and failures. The default ACK deadline is 15 minutes.
+- **Storage.** The SDK routes jobs by UUID, packs up to 64 compatible jobs together and applies Zstandard compression when it saves space. All groups share one copy of the payload.
+- **Duplicate protection.** Retry a publish with the same ID and content. By default, the ID stays reserved until all groups finish and for one more minute. [Guard external operations against repeat execution](docs/reliability.md).
+
+[Sharding and worker assignment](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [Security](SECURITY.md)
+
 ## Benchmarks
 
-**One publisher, one consumer, one Valkey server.** Each ran in a separate container capped at 1 vCPU and 1 GiB. Rates count jobs from publication through the final acknowledgment (ACK).
+In two local tests with four Valkey shards, Rust processed **2.93 million and 1.89 million jobs/s** from publication through the final ACK.
 
-### Five SDKs on one Valkey server
+The SDK results below used one publisher, one consumer and one Valkey server. Each ran in a separate container with 1 vCPU and 1 GiB of memory.
 
 | SDK | Immediate jobs/s | Scheduled jobs/s |
 | :--- | ---: | ---: |
@@ -78,7 +97,8 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 </details>
 
-### Node.js job queues
+<details>
+<summary>Node.js queue comparison with Tammar 1.2.0</summary>
 
 | Library | Immediate jobs/s | Publisher MiB | Consumer MiB |
 | :--- | ---: | ---: | ---: |
@@ -90,22 +110,9 @@ Same three containers, identical IDs and 32-byte text payloads. Each library pub
 
 Tammar claimed and acknowledged up to 1,000 jobs at once. Bee-Queue and BullMQ ran 64 jobs concurrently and acknowledged each job separately.
 
-<details>
-<summary>Run the tests and benchmarks</summary>
-
-Run the [unit tests](test/) with Node.js. The integration tests and [benchmarks](bench/run.py) also need Docker and Python 3.9+. The four benchmarks compare Node.js queues, the five SDKs, single and batch calls, and four Rust shards, in that order.
-
-```sh
-npm ci
-npm test
-npm run test:integration
-npm run bench -- compare
-npm run bench -- sdks
-npm run bench -- modes
-npm run bench -- scale
-```
-
 </details>
+
+[Run tests and benchmarks](docs/benchmarks.md)
 
 ## Roadmap
 

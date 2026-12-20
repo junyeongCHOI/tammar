@@ -2,7 +2,7 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::{collections::BTreeMap, env, io::Read};
+use std::{collections::BTreeMap, env, fmt::Write, io::Read};
 use ureq::{
     http::{Request, Response},
     tls::{TlsConfig, TlsProvider},
@@ -30,7 +30,6 @@ fn quote(path: &str, slash: bool) -> String {
         if c.is_ascii_alphanumeric() || b"-_.~".contains(&c) || (c == b'/' && slash) {
             dst.push(c as char)
         } else {
-            use std::fmt::Write;
             write!(dst, "%{c:02X}").unwrap();
         }
     }
@@ -188,7 +187,17 @@ impl Sink {
             endpoint.push('?');
             endpoint.push_str(query);
         }
-        let sha = format!("{:x}", Sha256::digest(body));
+        // Archive writes already computed this digest from the exact gzip bytes
+        // before staging. Other requests still hash their own payload.
+        let sha = if let Some((_, checksum)) = extra
+            .iter()
+            .find(|(name, _)| *name == "x-amz-checksum-sha256")
+        {
+            let bytes: [u8; 32] = STANDARD.decode(checksum)?.try_into().map_err(|_| INVALID)?;
+            format!("{:x}", sha2::digest::Output::<Sha256>::from(bytes))
+        } else {
+            format!("{:x}", Sha256::digest(body))
+        };
         let mut headers = BTreeMap::from([
             ("host", self.host.as_str()),
             ("x-amz-content-sha256", &sha),
@@ -205,7 +214,7 @@ impl Sink {
         let mut request = Request::builder().method(method).uri(endpoint);
         for (k, v) in headers {
             request = request.header(k, v);
-            values.push_str(&format!("{k}:{v}\n"));
+            writeln!(values, "{k}:{v}").unwrap();
         }
         let canonical = format!("{method}\n{path}\n{query}\n{values}\n{names}\n{sha}");
         let scope = format!("{day}/{}/s3/aws4_request", self.region);
@@ -217,10 +226,10 @@ impl Sink {
         for part in scope.split('/') {
             seed = mac(&seed, part.as_bytes())
         }
-        let sig = mac(&seed, sign.as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let mut sig = String::with_capacity(64);
+        for b in mac(&seed, sign.as_bytes()) {
+            write!(sig, "{b:02x}").unwrap();
+        }
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={names}, Signature={sig}"
         );
@@ -488,6 +497,44 @@ fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
         .filter_map(|s| s.split_once(close.as_str()).map(|p| p.0))
         .collect()
 }
+
+// XML normalizes line endings. Always preserve the exact UTF-8 object key,
+// falling back to individual DELETEs if a key cannot be represented in XML.
+fn delete_document(prefix: &str, keys: &[String]) -> Option<String> {
+    let mut xml = String::from("<Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">");
+    for key in keys {
+        xml.push_str("<Object><Key>");
+        for c in prefix.chars().chain(key.chars()) {
+            match c {
+                '&' => xml.push_str("&amp;"),
+                '<' => xml.push_str("&lt;"),
+                '>' => xml.push_str("&gt;"),
+                '\r' => xml.push_str("&#13;"),
+                '\n' => xml.push_str("&#10;"),
+                '\t' => xml.push_str("&#9;"),
+                '\u{0}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => return None,
+                _ => xml.push(c),
+            }
+        }
+        xml.push_str("</Key></Object>");
+    }
+    xml.push_str("<Quiet>true</Quiet></Delete>");
+    Some(xml)
+}
+
+fn check_deletion(xml: &str) -> Result<()> {
+    let document = roxmltree::Document::parse(xml)?;
+    let root = document.root_element();
+    if root.tag_name().name() != "DeleteResult"
+        || root
+            .children()
+            .any(|n| n.is_element() && n.tag_name().name() != "Deleted")
+    {
+        return Err("Incomplete S3 persistence deletion".into());
+    }
+    Ok(())
+}
+
 impl PersistenceStore for Store {
     fn put(&self, key: &str, body: &[u8]) -> Result<()> {
         let r = self.send(
@@ -552,5 +599,57 @@ impl PersistenceStore for Store {
             return Ok(());
         }
         Self::status(&r, "DELETE")
+    }
+    fn delete_many(&self, mut keys: &[String]) -> Result<()> {
+        while keys.len() > 1 {
+            let (chunk, rest) = keys.split_at(keys.len().min(1000));
+            let Some(body) = delete_document(&self.0.prefix, chunk) else {
+                break;
+            };
+            // S3 requires the Content-MD5 transport checksum for DeleteObjects.
+            let checksum = STANDARD.encode(md5::Md5::digest(body.as_bytes()));
+            let mut r = self.0.send(
+                "POST",
+                "",
+                "delete=",
+                body.as_bytes(),
+                &[
+                    ("content-md5", &checksum),
+                    ("content-type", "application/xml"),
+                ],
+                None,
+            )?;
+            if matches!(r.status().as_u16(), 405 | 501) {
+                break;
+            }
+            Self::status(&r, "DeleteObjects")?;
+            check_deletion(&r.body_mut().read_to_string()?)?;
+            keys = rest;
+        }
+        super::persist::delete_individually(self, keys)
+    }
+}
+
+#[test]
+fn bulk_deletion_preserves_keys_and_reports_partial_errors() {
+    let key = "a&b\r\n<파일>\t".to_owned();
+    let xml = delete_document("p&/", std::slice::from_ref(&key)).unwrap();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let entry = doc
+        .descendants()
+        .find(|n| n.tag_name().name() == "Key")
+        .unwrap();
+    assert_eq!(entry.text().unwrap(), format!("p&/{key}"));
+    assert!(delete_document("", &["a\0b".into()]).is_none());
+    check_deletion("<DeleteResult xmlns='http://s3.amazonaws.com/doc/2006-03-01/'/>").unwrap();
+    check_deletion("<DeleteResult><Deleted><Key>k</Key></Deleted></DeleteResult>").unwrap();
+    for reply in [
+        "",
+        "<DeleteResult>",
+        "<Error/>",
+        "<DeleteResult><Deleted/><Error><Code>Denied</Code></Error></DeleteResult>",
+        "<d:DeleteResult xmlns:d='urn:test'><d:Error/></d:DeleteResult>",
+    ] {
+        assert!(check_deletion(reply).is_err());
     }
 }

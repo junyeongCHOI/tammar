@@ -300,6 +300,41 @@ struct Digest {
 #endif
 };
 
+// Single publishes need one URL-safe string. Read the body directly instead
+// of joining it to the UTF-8 prefix in a separate JavaScript scratch buffer.
+napi_value eventSignature(napi_env env, napi_callback_info info) {
+  napi_value args[2], result;
+  size_t argc = 2, length, prefixSize;
+  void* input;
+  // At most 192 UTF-16 code units. Leave room for one extra UTF-8 character.
+  constexpr size_t maxPrefix = 192 * 3;
+  char head[maxPrefix + 5];
+  if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc != 2 ||
+      napi_get_value_string_utf8(env, args[0], head, sizeof(head), &prefixSize) != napi_ok ||
+      prefixSize > maxPrefix ||
+      !buffer(env, args[1], &input, &length) || length > UINT32_MAX)
+    return fail(env, "Invalid signature inputs");
+  Digest hash;
+  unsigned char digest[digestSize + 1]{};
+  hash.init();
+  hash.update(reinterpret_cast<const unsigned char*>(head), prefixSize);
+  hash.update(static_cast<const unsigned char*>(input), length);
+  hash.finish(digest);
+
+  // Unpadded base64url for a fixed 32-byte digest (43 ASCII characters).
+  constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  char text[44];
+  for (size_t i = 0, j = 0; i < digestSize; i += 3, j += 4) {
+    text[j] = alphabet[digest[i] >> 2];
+    text[j + 1] = alphabet[((digest[i] & 3) << 4) | (digest[i + 1] >> 4)];
+    text[j + 2] = alphabet[((digest[i + 1] & 15) << 2) | (digest[i + 2] >> 6)];
+    text[j + 3] = alphabet[digest[i + 2] & 63];
+  }
+  if (napi_create_string_latin1(env, text, sizeof(text) - 1, &result) != napi_ok)
+    return fail(env, "Cannot allocate event signature");
+  return result;
+}
+
 // Read the immutable body frames in place and return one contiguous digest vector.
 napi_value sha256Frames(napi_env env, napi_callback_info info) {
   std::array<napi_value, 1003> args;
@@ -413,6 +448,7 @@ NAPI_MODULE_INIT() {
     {"packMany", nullptr, packMany, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"uniqueVector", nullptr, uniqueVector, nullptr, nullptr, nullptr, napi_default, nullptr},
 #if defined(__APPLE__) || defined(TAMMAR_OPENSSL_SHA256)
+    {"eventSignature", nullptr, eventSignature, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"sha256Frames", nullptr, sha256Frames, nullptr, nullptr, nullptr, napi_default, nullptr},
 #endif
     {"unpackIds", nullptr, unpackIds, nullptr, nullptr, nullptr, napi_default, nullptr}

@@ -1,6 +1,9 @@
 package tammar
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // Block and page objects retain the original engine's receipt state through opaque handles.
 func (q *DistributedClient) ConsumeEventBlocks(ctx context.Context, lane int64, group string, limit int, o ReadOptions) ([]Object, error) {
@@ -52,8 +55,28 @@ func (q *DistributedClient) TurnReadyFanoutPages(ctx context.Context, previous a
 	return q.object(ctx, "turnReadyFanoutPages", previous, limit, options)
 }
 func (q *DistributedClient) TurnEvent(ctx context.Context, lane int64, group string, previous *string, o ReadOptions) (Object, error) {
-	return q.object(ctx, "turnEvent", decimal(lane), group, previous, readFields(o))
+	return q.turn(ctx, lane, group, previous, o, false)
 }
 func (q *DistributedClient) TurnFanout(ctx context.Context, lane int64, previous *string, o ReadOptions) (Object, error) {
-	return q.object(ctx, "turnFanout", decimal(lane), previous, readFields(o))
+	return q.turn(ctx, lane, "", previous, o, true)
+}
+
+func (q *DistributedClient) turn(ctx context.Context, lane int64, group string, previous *string, o ReadOptions, joint bool) (Object, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case <-q.done:
+		return nil, errClosed
+	default:
+	}
+	var token string
+	if previous != nil {
+		token = strings.ToLower(*previous)
+	}
+	out, err := q.turnEvent(ctx, lane, group, token, readFields(o), joint)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

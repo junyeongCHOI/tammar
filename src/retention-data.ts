@@ -23,18 +23,21 @@ export function isChunked([, entries, bodies, , descriptors]: Preview) {
   return entries.length > 0 && bodies.length === 0 && descriptors.length > 0;
 }
 
-function entryRecord(job: RecordJob, header: Buffer, sourceIndex: number | undefined) {
+function entryRecord(job: RecordJob, header: Buffer | unknown[], sourceIndex: number | undefined) {
+  if (!Buffer.isBuffer(header) && !Array.isArray(header)) throw new Error('Invalid archive record');
   const [id, type, at, expires, attempt, failed, reason, worker, encoded, pos, block, slot, error, missing] =
-    JSON.parse(header.toString());
+    Buffer.isBuffer(header) ? JSON.parse(header.toString()) : header;
   const source = sourceIndex === undefined ? undefined : job.sources?.[sourceIndex - 1];
   if (typeof id !== 'string' || !id || (sourceIndex !== undefined && !source))
     throw new Error('Invalid archive record');
   return {
+    // Archive headers sort keys. Emit metadata in that order to avoid a second copy.
     record: { id, ...(source && { source }), metadata: {
-      groupKey: job.key, type, scheduledAt: at === false ? undefined : at, expiresAt: expires === false ? undefined : expires, attempt,
-      failedAt: failed === false ? undefined : failed, reason: reason || undefined, worker: worker || undefined,
-      block: block || undefined, slot: slot === false ? undefined : slot, error: error || undefined,
-      payloadExpired: missing || undefined,
+      attempt, block: block || undefined, error: error || undefined,
+      expiresAt: expires === false ? undefined : expires, failedAt: failed === false ? undefined : failed,
+      groupKey: job.key, payloadExpired: missing || undefined, reason: reason || undefined,
+      scheduledAt: at === false ? undefined : at, slot: slot === false ? undefined : slot,
+      type, worker: worker || undefined,
     } },
     pos: pos as number | false,
     encoded: !!encoded && !missing,
@@ -51,7 +54,9 @@ function decode(wire: Buffer, codec: PayloadCodec, text: boolean) {
   return text ? Buffer.from(codec.decodeText(wire.toString())) : codec.decode(wire);
 }
 
-export function* records(job: RecordJob, [, entries, bodies]: Preview, frame: PayloadCodec, codec: PayloadCodec): Generator<ArchiveRecord> {
+// Persistence headers have already been decoded as part of the object manifest.
+type SavedRows = [null, [unknown[], number, number][], Buffer[]];
+export function* records(job: RecordJob, [, entries, bodies]: Preview | SavedRows, frame: PayloadCodec, codec: PayloadCodec): Generator<ArchiveRecord> {
   const frames = new Map<number, Buffer[]>();
   for (const [header, index, sourceIndex] of entries) {
     const { record, pos, encoded, text } = entryRecord(job, header, sourceIndex);

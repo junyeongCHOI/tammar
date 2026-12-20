@@ -209,11 +209,7 @@ class JointBlock implements FanoutBlock {
     if (key !== proof) throw new TypeError('Expected a claimed fanout block');
     this.#claim = m;
     if (Buffer.isBuffer(bodies)) {
-      this.#frame = indexFrame(bodies, m.count);
-      if (limits) {
-        const { offsets } = this.#frame;
-        for (let i = 0; i < m.count; i++) limits.checkLength(offsets[i + 1] - offsets[i] - 4);
-      }
+      this.#frame = indexFrame(bodies, m.count, limits);
       this.#bodies = new Array<Buffer | undefined>(m.count).fill(undefined);
     } else {
       if (bodies.length !== m.count) throw new Error('Invalid fanout frame');

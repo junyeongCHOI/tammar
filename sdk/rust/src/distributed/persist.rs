@@ -14,6 +14,10 @@ pub trait PersistenceStore: Send + Sync {
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
     /// Succeed when the object is already gone.
     fn delete(&self, key: &str) -> Result<()>;
+    /// Return an error if any key failed. A later sweep can retry the whole set.
+    fn delete_many(&self, keys: &[String]) -> Result<()> {
+        delete_individually(self, keys)
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +45,13 @@ impl PersistenceStore for MemoryPersistenceStore {
     }
     fn delete(&self, key: &str) -> Result<()> {
         self.objects.lock().unwrap().remove(key);
+        Ok(())
+    }
+    fn delete_many(&self, keys: &[String]) -> Result<()> {
+        let mut objects = self.objects.lock().unwrap();
+        for key in keys {
+            objects.remove(key);
+        }
         Ok(())
     }
 }
@@ -93,6 +104,17 @@ impl Worker {
             assert!(start.elapsed().as_secs() < 10, "no pass ran at open");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    pub(super) fn make_renewal_due(&self, shard: usize) {
+        let mut shards = self.shards.lock().unwrap();
+        shards.get_mut(&shard).unwrap().renew_at = now();
+    }
+
+    pub(super) fn renewal_schedule(&self, shard: usize) -> (i64, i64) {
+        let shards = self.shards.lock().unwrap();
+        let shard = &shards[&shard];
+        (shard.started, shard.renew_at)
     }
 }
 pub(super) fn worker(
@@ -1177,7 +1199,9 @@ impl Shard {
             .filter(|(n, _)| !live.contains(*n))
             .map(|(&n, k)| (n, k.clone()))
             .unzip();
-        remove(s, &keys)?;
+        if !keys.is_empty() {
+            s.store.delete_many(&keys)?;
+        }
         for n in dead {
             self.objects.remove(&n);
         }
@@ -1197,7 +1221,9 @@ impl Shard {
                 .into_iter()
                 .filter(|k| !mine.contains(k) && (aged || k.starts_with(&own)))
                 .collect();
-            remove(s, &stale)?;
+            if !stale.is_empty() {
+                s.store.delete_many(&stale)?;
+            }
             self.orphaned = false;
             if aged {
                 self.cleanups -= 1;
@@ -1213,17 +1239,17 @@ impl Shard {
     }
 }
 // Delete 16 keys at a time in parallel.
-fn remove(s: &Settings, keys: &[String]) -> Result<()> {
+pub(super) fn delete_individually<S: PersistenceStore + ?Sized>(
+    store: &S,
+    keys: &[String],
+) -> Result<()> {
     for chunk in keys.chunks(16) {
         if let [key] = chunk {
-            s.store.delete(key)?;
+            store.delete(key)?;
             continue;
         }
         let done: Vec<Result<()>> = thread::scope(|t| {
-            let jobs: Vec<_> = chunk
-                .iter()
-                .map(|k| t.spawn(|| s.store.delete(k)))
-                .collect();
+            let jobs: Vec<_> = chunk.iter().map(|k| t.spawn(|| store.delete(k))).collect();
             let failed = |_| Err("Persistence delete panicked".into());
             jobs.into_iter()
                 .map(|j| j.join().unwrap_or_else(failed))

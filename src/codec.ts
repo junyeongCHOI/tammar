@@ -8,6 +8,8 @@ import * as zlib from 'node:zlib';
 let signingBytes: Buffer | undefined;
 
 export function eventSignature(prefix: string, payload: Buffer): string {
+  if (native?.eventSignature && prefix.length <= 192 && payload.length && payload.length <= 0xffffffff)
+    return native.eventSignature(prefix, payload);
   const start = Buffer.byteLength(prefix);
   const size = start + payload.length;
   if (size > 65536) return createHash('sha256').update(prefix).update(payload).digest('base64url');
@@ -44,6 +46,7 @@ const ZSTD = 1;
 const RAW_FRAME = 2;
 const HEADER = 14;
 const OVERHEAD = HEADER + 4;
+export { HEADER as FRAME_HEADER_BYTES, OVERHEAD as FRAME_OVERHEAD };
 // Skip compression when even the smallest checksummed block cannot meet the savings target.
 const EMPTY_ZSTD_FRAME = Buffer.from('28b52ffd240001000099e9d851', 'hex');
 const MIN_FRAME = OVERHEAD + EMPTY_ZSTD_FRAME.length;
@@ -62,12 +65,25 @@ export function pooledRawFrame(data: Buffer, pool: FramePool, blocks: Buffer[]):
 }
 
 function frame(kind: number, size: number, body: Buffer, wire: Buffer = Buffer.allocUnsafe(OVERHEAD + body.length)): Buffer {
+  wire.set(body, HEADER);
+  return seal(kind, size, wire);
+}
+
+/** A private publication slab reserves the header and checksum around each body. */
+export function reservedRawFrame(data: Buffer, storage: Buffer): Buffer {
+  const offset = data.byteOffset - storage.byteOffset - HEADER;
+  const end = offset + data.length + OVERHEAD;
+  if (data.buffer !== storage.buffer || offset < 0 || end > storage.length)
+    throw new RangeError('Invalid frame storage');
+  return seal(RAW_FRAME, data.length, storage.subarray(offset, end));
+}
+
+function seal(kind: number, size: number, wire: Buffer): Buffer {
   wire.writeUInt32BE(MAGIC_HIGH, 0);
   wire.writeUInt32BE(MAGIC_LOW, 4);
   wire[8] = VERSION;
   wire[9] = kind;
   wire.writeUInt32BE(size, 10);
-  wire.set(body, HEADER);
   wire.writeUInt32BE(zlib.crc32(wire.subarray(0, -4)), wire.length - 4);
   return wire;
 }
@@ -211,7 +227,9 @@ export class PayloadCodec {
           : native.compress(input, this.level, this.savings);
         if (wire) return wire;
       } else {
-        const chunkSize = size >= 262144 ? 65536 : Math.max(64, Math.min(8192, size));
+        // Allow room for zstd's own header, block and checksum. Otherwise an
+        // incompressible frame always spills into a second output allocation.
+        const chunkSize = size >= 262144 ? 65536 : Math.min(size, 8192) + 64;
         let compressed = zlib.zstdCompressSync(input, {
           params: this.compress,
           pledgedSrcSize: size,

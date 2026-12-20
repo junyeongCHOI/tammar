@@ -38,27 +38,30 @@ func (q *Client) TurnEventBlocks(ctx context.Context, lane int64, group string, 
 	if o.Worker != "" {
 		p["worker"] = o.Worker
 	}
+	cache := q.offerFrame(p, limit)
 	acked := 0
 	if len(previous) > 0 {
-		receipts := make([]string, len(previous))
-		for i := range previous {
-			receipts[i] = previous[i].Receipt
+		ids := leaseTokens(len(previous), func(i int) string { return previous[i].Receipt })
+		packed := ids != nil
+		var err error
+		if !packed {
+			receipts := make([]string, len(previous))
+			for i := range previous {
+				receipts[i] = previous[i].Receipt
+			}
+			ids, err = tokens(receipts, false)
+			if err != nil || len(ids) != len(previous) {
+				return 0, nil, errInvalid
+			}
 		}
-		ids, packed, err := tokens(receipts, true)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !packed && len(ids) != len(previous) {
-			return 0, nil, errInvalid
-		}
-		if packed && limit > 64 && len(ids) <= 96 {
+		if packed && limit > 1 && len(ids) <= 96 {
 			p["ids"], p["expected"] = ids, len(previous)
 			m, err := q.call(ctx, "e:claim", p)
 			if err != nil {
 				return 0, nil, err
 			}
 			if m.IsArray() {
-				rows, err := q.deliveries(m, limit, false, nil)
+				rows, err := q.deliveries(m, limit, false, cache)
 				return len(previous), rows, err
 			}
 			n, err := m.AsInt64()
@@ -76,14 +79,6 @@ func (q *Client) TurnEventBlocks(ctx context.Context, lane int64, group string, 
 			return acked, nil, err
 		}
 	}
-	// Pin the exact frame offered to Valkey until this request returns.
-	var cache *partialFrame
-	if limit <= 64 {
-		cache = q.partial.Load()
-		if cache != nil {
-			p["cache"] = [1]string{cache.key}
-		}
-	}
 	m, err := q.call(ctx, "e:claim", p)
 	if err != nil {
 		return acked, nil, err
@@ -92,54 +87,75 @@ func (q *Client) TurnEventBlocks(ctx context.Context, lane int64, group string, 
 	return acked, rows, err
 }
 
-// A contiguous lease can be acknowledged with one root and count.
-func tokens(ids []string, compact bool) ([]string, bool, error) {
+// Pin the exact frame offered to Valkey until this request returns.
+func (q *Client) offerFrame(p params, limit int) *partialFrames {
+	if limit > 64 {
+		return nil
+	}
+	cache := q.partial.Load()
+	if cache != nil {
+		p["cache"] = cache.keys[:cache.count]
+	}
+	return cache
+}
+
+// Read receipts directly from a delivery page or an ID slice. A contiguous
+// lease can be acknowledged with one root and count.
+func leaseTokens(count int, receipt func(int) string) []string {
+	if count <= 1 {
+		return nil
+	}
+	frames := (count + 63) / 64
+	runs := make([]string, 0, frames)
+	seen := make(map[string]bool, frames)
+	for i := 0; i < count; {
+		id := receipt(i)
+		if len(id) != 36 || id[14] != '8' || id[34:] != "00" {
+			return nil
+		}
+		root := id[:34]
+		if seen[root] || uuid.Validate(id) != nil || id != strings.ToLower(id) {
+			return nil
+		}
+		seen[root] = true
+		n := 1
+		for n < 64 && i+n < count {
+			next := receipt(i + n)
+			if len(next) != 36 || next[:34] != root || next[34:] != suffix[n] {
+				break
+			}
+			n++
+		}
+		runs = append(runs, root+"#"+strconv.Itoa(n))
+		i += n
+	}
+	return runs
+}
+
+func tokens(ids []string, compact bool) ([]string, error) {
 	if !validCount(len(ids)) {
-		return nil, false, errInvalid
+		return nil, errInvalid
 	}
 	if len(ids) == 1 {
 		id := ids[0]
 		if len(id) != 36 || uuid.Validate(id) != nil {
-			return nil, false, errInvalid
+			return nil, errInvalid
 		}
 		if lower := strings.ToLower(id); lower != id {
-			return []string{lower}, false, nil
+			return []string{lower}, nil
 		}
-		return ids, false, nil
+		return ids, nil
 	}
 	if compact {
-		runs := make([]string, 0, (len(ids)+63)/64)
-		seen := make(map[string]bool)
-		for i := 0; i < len(ids); {
-			id := ids[i]
-			if len(id) != 36 || id[14] != '8' || id[34:] != "00" {
-				break
-			}
-			root := id[:34]
-			if seen[root] || uuid.Validate(id) != nil || id != strings.ToLower(id) {
-				break
-			}
-			seen[root] = true
-			n := 1
-			for n < 64 && i+n < len(ids) {
-				next := ids[i+n]
-				if len(next) != 36 || next[:34] != root || next[34:] != suffix[n] {
-					break
-				}
-				n++
-			}
-			runs = append(runs, root+"#"+strconv.Itoa(n))
-			i += n
-			if i == len(ids) {
-				return runs, true, nil
-			}
+		if runs := leaseTokens(len(ids), func(i int) string { return ids[i] }); runs != nil {
+			return runs, nil
 		}
 	}
 	seen := make(map[string]bool, len(ids))
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if len(id) != 36 || uuid.Validate(id) != nil {
-			return nil, false, errInvalid
+			return nil, errInvalid
 		}
 		id = strings.ToLower(id)
 		if !seen[id] {
@@ -147,18 +163,22 @@ func tokens(ids []string, compact bool) ([]string, bool, error) {
 			seen[id] = true
 		}
 	}
-	return out, false, nil
+	return out, nil
 }
 
-func (q *Client) settle(ctx context.Context, lane int64, group, op string, ids []string, reason string) (int, error) {
+func (q *Client) settle(ctx context.Context, lane int64, group, op string, ids []string, reason string, turn bool) (int, error) {
 	if !validName(group) {
 		return 0, errInvalid
 	}
-	keys, _, err := tokens(ids, op == "e:ack" || op == "e:fail")
+	keys, err := tokens(ids, op == "e:ack" || op == "e:fail")
 	if err != nil {
 		return 0, err
 	}
 	p := params{"lane": decimal(lane), "name": group, "ids": keys}
+	if turn {
+		// A replayed ACK may succeed during grace, but cannot advance a turn.
+		p["turn"] = true
+	}
 	if op == "e:fail" {
 		if len(reason) == 0 || len(reason) > 2048 || !utf8.ValidString(reason) || strings.ContainsRune(reason, 0) {
 			return 0, errInvalid
@@ -169,19 +189,19 @@ func (q *Client) settle(ctx context.Context, lane int64, group, op string, ids [
 }
 
 func (q *Client) AckEvents(ctx context.Context, lane int64, group string, receipts []string) (int, error) {
-	return q.settle(ctx, lane, group, "e:ack", receipts, "")
+	return q.settle(ctx, lane, group, "e:ack", receipts, "", false)
 }
 
 func (q *Client) FailEvents(ctx context.Context, lane int64, group string, receipts []string, reason string) (int, error) {
-	return q.settle(ctx, lane, group, "e:fail", receipts, reason)
+	return q.settle(ctx, lane, group, "e:fail", receipts, reason, false)
 }
 
 func (q *Client) RedriveEvents(ctx context.Context, lane int64, group string, ids []string) (int, error) {
-	return q.settle(ctx, lane, group, "e:redrive", ids, "")
+	return q.settle(ctx, lane, group, "e:redrive", ids, "", false)
 }
 
 func (q *Client) DiscardEvents(ctx context.Context, lane int64, group string, ids []string) (int, error) {
-	return q.settle(ctx, lane, group, "e:discard", ids, "")
+	return q.settle(ctx, lane, group, "e:discard", ids, "", false)
 }
 
 func (q *Client) DeadLetters(ctx context.Context, lane int64, group string, limit int) ([]Delivery, error) {

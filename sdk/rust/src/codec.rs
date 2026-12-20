@@ -9,6 +9,7 @@ pub(super) struct Codec {
     enc: Compressor<'static>,
     dec: Decompressor<'static>,
     scratch: Vec<u8>,
+    frame: Vec<u8>,
     threshold: usize,
     savings: usize,
     pub(super) max: usize,
@@ -23,6 +24,7 @@ impl Codec {
             enc,
             dec,
             scratch: Vec::new(),
+            frame: Vec::new(),
             threshold: 512,
             savings: 32,
             max: MAX_FRAME,
@@ -57,7 +59,8 @@ impl Codec {
     }
     pub(super) fn pack(&mut self, events: &[Event], compress: bool) -> Result<Vec<u8>> {
         let n = 20 + events.iter().map(|e| 4 + e.payload.len()).sum::<usize>();
-        let mut raw = Vec::with_capacity(n + 18);
+        let mut raw = std::mem::take(&mut self.frame);
+        raw.reserve(n + 18);
         raw.extend_from_slice(MAGIC);
         raw.push(2);
         raw.extend_from_slice(&(n as u32).to_be_bytes());
@@ -70,6 +73,12 @@ impl Codec {
         }
         if compress {
             if let Some(wire) = self.compress(&raw[14..])? {
+                // Compressed packets own their output. Reuse only small input
+                // buffers so one large batch cannot pin memory on every shard.
+                if raw.capacity() <= 64 << 10 {
+                    raw.clear();
+                    self.frame = raw;
+                }
                 return Ok(wire);
             }
         }
@@ -168,4 +177,25 @@ fn seal(mut wire: Vec<u8>) -> Vec<u8> {
 }
 fn word(data: &[u8], at: usize) -> Result<usize> {
     Ok(u32::from_be_bytes(data.get(at..at + 4).ok_or(INVALID)?.try_into()?) as usize)
+}
+
+#[test]
+fn packed_frames_reuse_bounded_storage_without_aliasing() -> Result<()> {
+    let mut codec = Codec::new()?;
+    let payload = vec![42; 4096];
+    let e = Event::new(Uuid::new_v4(), "job", &payload);
+    let first = codec.pack(&[e; 8], true)?;
+    let allocation = codec.frame.as_ptr();
+    assert!((32768..=65536).contains(&codec.frame.capacity()));
+    let second = codec.pack(&[e; 2], true)?;
+    assert_eq!(allocation, codec.frame.as_ptr());
+    let large = codec.pack(&[e; 32], true)?;
+    assert!(codec.frame.capacity() <= 65536);
+    let raw = codec.pack(&[e], false)?;
+    for (wire, count) in [(first, 8), (second, 2), (large, 32), (raw, 1)] {
+        let rows = codec.unpack(wire)?;
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|row| row.as_ref() == payload));
+    }
+    Ok(())
 }

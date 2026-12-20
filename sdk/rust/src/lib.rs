@@ -105,7 +105,7 @@ pub struct Queue {
     conn: Option<Box<dyn ConnectionLike + Send>>,
     options: Options,
     codec: codec::Codec,
-    partial: Option<read::Partial>,
+    partial: Vec<read::Partial>,
     event_keys: Vec<u8>,
     control_keys: Vec<u8>,
     request: Vec<u8>,
@@ -262,7 +262,7 @@ impl Queue {
             pack: true,
             fanout: false,
             conn: Some(conn),
-            partial: None,
+            partial: Vec::new(),
             codec: codec::Codec::new()?,
             options,
             event_keys: keys(namespace, false, false, &[]),
@@ -329,7 +329,19 @@ impl Queue {
         let mut transferred = false;
         let previous = args.get("previous").is_some() || args.get("prev").is_some();
         for _ in 0..32 {
-            let mut result = self.execute_once(op, args, bodies, indexes)?;
+            let Some(mut result) = self.execute_once(op, args, bodies, indexes)? else {
+                // The assignment expired before dispatch. Keep any previous
+                // ACK on this shard, and never resend one accepted on refill.
+                if args.get("prev").is_some() || args.get("previous").is_some() {
+                    args["limit"] = json!(0);
+                    continue;
+                }
+                return Ok(if op == "l:get" {
+                    Reply::Array(vec![Reply::Int(previous as i64), Reply::Array(vec![])])
+                } else {
+                    Reply::Array(vec![])
+                });
+            };
             let Some(placement) = &self.placement else {
                 return Ok(result);
             };
@@ -362,7 +374,7 @@ impl Queue {
                     }
                 }
                 _ => {
-                    if transferred && previous && op == "l:get" {
+                    if previous && op == "l:get" && args.get("prev").is_none() {
                         if let Reply::Array(v) = &mut result {
                             if let Some(n) = v.first_mut() {
                                 *n = Reply::Int(1);
@@ -381,7 +393,7 @@ impl Queue {
         args: &Value,
         bodies: &[&[u8]],
         indexes: &[&str],
-    ) -> Result<Reply> {
+    ) -> Result<Option<Reply>> {
         static HASH: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
         let mode = (self.placement.is_some() as usize) * 2 + op.starts_with("l:") as usize;
         let script = [
@@ -416,6 +428,12 @@ impl Queue {
             &self.metadata
         };
         let buf = &mut self.request;
+        let poll = self.placement.is_some()
+            && matches!(
+                op,
+                "e:claim" | "e:pages" | "e:ready" | "e:dispatch" | "e:joint" | "l:get"
+            )
+            && args["limit"] != 0;
         let payload_size = bodies.iter().map(|b| b.len() + 24).sum::<usize>();
         for (cmd, script) in [("EVALSHA", hash.as_str()), ("EVAL", script)] {
             buf.clear();
@@ -438,6 +456,14 @@ impl Queue {
             for b in bodies {
                 bulk(buf, b);
             }
+            if poll
+                && self
+                    .placement
+                    .as_ref()
+                    .is_some_and(distributed::Placement::lost)
+            {
+                return Ok(None);
+            }
             let reply = self
                 .conn
                 .as_mut()
@@ -453,7 +479,7 @@ impl Queue {
                         return Err(error.into());
                     }
                 }
-                Ok(v) => return Ok(v),
+                Ok(v) => return Ok(Some(v)),
                 Err(e) if e.kind() == redis::ErrorKind::NoScriptError => {}
                 Err(e) => {
                     if e.is_io_error()

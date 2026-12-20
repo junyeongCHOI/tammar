@@ -116,7 +116,7 @@ q, err := tammar.OpenDistributed(ctx, tammar.DistributedOptions{
 ## Tuning
 
 - `NewEventIDs(ctx, count)` creates UUIDs for one rotating shard per batch. Persist them before publishing. Existing UUIDs retain their original routing.
-- Concurrent `PublishEvent` calls share an adaptive timer. Set `Extra: tammar.Object{"autoBatch": false, "fastSingle": true}` for immediate requests. The compact single-event optimization requires zero completion grace. The default keeps completed IDs for 60 seconds.
+- With the default settings and no fanout groups, `PublishEvent` sends the first request immediately when the publisher is idle. Concurrent calls share an adaptive timer. Set `Extra: tammar.Object{"autoBatch": false, "fastSingle": true}` to send every request immediately. The compact single-event optimization requires zero completion grace. The default keeps completed IDs for 60 seconds.
 - `maxPending` and `maxPendingBytes` bound queued and active publishes. The defaults are 16,384 messages and 64 MiB. `ErrCapacity` means the request was rejected locally.
 - `connectTimeoutMs`, `commandTimeoutMs`, `ca` (PEM), and `requireAof` are supported in `Extra`. Standalone AOF verification checks every connection. Cluster mode requires `requireAof` to be off.
 - The Go driver multiplexes commands on persistent connections. Use `MaxInflight` to limit concurrent commands. JavaScript transport knobs `pipelineDepth` and `pipelineConnections` do not configure this driver. Zstd levels map to native Go presets. `favorSpeed` uses the fastest preset.

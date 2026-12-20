@@ -371,7 +371,7 @@ export abstract class ShardData {
       case 'e:pages':
       case 'e:claim':
         if (p.readShard !== undefined) {
-          if (!this.active.includes(p.readShard)) return op === 'e:pages' && p.ids ? -4 : [];
+          if (!this.active.includes(p.readShard)) return p.ids ? -4 : [];
           p.seed = this.tags[p.readShard] + p.seed.slice(2);
           return this.local(p.readShard, op, p);
         }

@@ -48,6 +48,7 @@ function positive(value: number, name: string): number {
 export class BufferedLane {
   private readonly maxItems: number;
   private readonly maxWaitMs: number;
+  private readonly releaseSingle: boolean;
   private readonly maxPending: number;
   private readonly maxPendingBytes: number;
   private queued = new Pending();
@@ -66,6 +67,7 @@ export class BufferedLane {
   ) {
     this.maxItems = positive(options.maxItems ?? 256, 'maxItems');
     this.maxWaitMs = positive(options.maxWaitMs ?? 2, 'maxWaitMs');
+    this.releaseSingle = options.maxWaitMs === undefined;
     this.maxPending = positive(options.maxPending ?? this.maxItems * 4, 'maxPending');
     this.maxPendingBytes = positive(options.maxPendingBytes ?? 64 * 1024 * 1024, 'maxPendingBytes');
     if (this.maxItems > 1000 || this.maxWaitMs > 2147483647 || this.maxPending < this.maxItems) {
@@ -105,7 +107,12 @@ export class BufferedLane {
       batch.reject.push(reject);
       batch.bytes += copy.length;
       if (batch.ids.length === this.maxItems) this.dispatch();
-      else if (!this.timer) this.timer = setTimeout(() => this.dispatch(), this.maxWaitMs);
+      else if (!this.timer) {
+        this.timer = setTimeout(() => this.dispatch(), this.maxWaitMs);
+        if (this.releaseSingle && this.pending === 1) queueMicrotask(() => {
+          if (this.queued === batch && batch.ids.length === 1) this.dispatch();
+        });
+      }
     });
   }
 

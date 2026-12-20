@@ -3,7 +3,10 @@ local f,j=KEYS[1],KEYS[2]
 local call=redis.call
 if KEYS[3] and call('HGET',KEYS[3],'#gate')~=ARGV[5] then return -1 end
 
+local row=ARGV[4]
+local immediate=string.byte(ARGV[1])==73
 local id=ARGV[2]
+if id=='' then id=immediate and string.sub(row,1,36) or string.sub(row,14,49) end
 local a=call('HMGET',f,'p',id,'shape','seq','floor','first','bound')
 if a[1]~=ARGV[1] then return -1 end
 if a[2] then
@@ -13,9 +16,8 @@ end
 local size=call('HLEN',f)
 if size>=4106 or (a[7] and size>=tonumber(a[7])) then return -2 end
 if not redis.acl_check_cmd('HSET',f,id,'') then return redis.error_reply('NOPERM HSET required') end
-local row=ARGV[4]
 local at
-if string.byte(ARGV[1])==73 then
+if immediate then
     local t=call('TIME')
     at=t[1]..string.sub('000000'..t[2],-6,-4)
     row=at..row

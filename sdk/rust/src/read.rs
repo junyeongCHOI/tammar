@@ -1,58 +1,109 @@
 use super::*;
 use std::collections::HashMap;
 
-// Keep one immutable frame for single-message reads. Valkey validates its identity.
+// Interleaved lanes can share the existing 1 MiB budget. Valkey validates
+// each immutable frame identity before omitting its bodies.
 pub(super) struct Partial {
     key: String,
     ids: Vec<u8>,
     clock: Option<Vec<u8>>,
     bodies: Vec<Bytes>,
+    size: usize,
 }
 
-pub(super) fn tokens(messages: &[Uuid]) -> Result<Vec<String>> {
+pub(super) fn tokens<T>(messages: &[T], receipt: impl Fn(&T) -> Uuid) -> Result<Vec<String>> {
     limit(messages.len())?;
-    if let [id] = messages {
-        return Ok(vec![id.to_string()]);
+    if let [message] = messages {
+        return Ok(vec![receipt(message).to_string()]);
     }
-    let mut seen = HashSet::new();
-    let mut ids = Vec::new();
+    let frames = messages.len().div_ceil(64);
+    let mut seen = HashSet::with_capacity(frames);
+    let mut ids = Vec::with_capacity(frames);
     let mut i = 0;
     while i < messages.len() {
-        let id = messages[i];
+        let id = receipt(&messages[i]);
         if !seen.insert(id) {
             return Err("Repeated receipt".into());
         }
-        let mut key = id.to_string();
         if id.get_version_num() == 8 && id.as_bytes()[15] == 0 {
             let mut count = 1;
             while count < 64 && i + count < messages.len() {
-                let next = messages[i + count].as_bytes();
-                if next[..15] != id.as_bytes()[..15] || next[15] as usize != count {
+                let next = receipt(&messages[i + count]);
+                if next.as_bytes()[..15] != id.as_bytes()[..15]
+                    || next.as_bytes()[15] as usize != count
+                {
                     break;
                 }
                 count += 1;
             }
             if count > 1 {
-                key.truncate(34);
-                key.push('#');
-                key.push_str(&count.to_string());
+                use std::fmt::Write as _;
+                let mut key = String::with_capacity(37);
+                key.push_str(&id.hyphenated().encode_lower(&mut [0; 36])[..34]);
+                write!(&mut key, "#{count}")?;
+                ids.push(key);
+                i += count;
+                continue;
             }
-            i += count;
         } else if id.get_version_num() == 8 {
             seen.clear();
-            if !messages.iter().all(|m| seen.insert(*m)) {
+            if !messages.iter().all(|m| seen.insert(receipt(m))) {
                 return Err("Repeated receipt".into());
             }
-            return Ok(messages.iter().map(|m| m.to_string()).collect());
-        } else {
-            i += 1
+            return Ok(messages.iter().map(|m| receipt(m).to_string()).collect());
         }
-        ids.push(key);
+        ids.push(id.to_string());
+        i += 1;
     }
     Ok(ids)
 }
 
 impl Queue {
+    fn advertise_cache(&mut self, args: &mut Value, count: usize) {
+        if count <= 64 {
+            if !self.partial.is_empty() {
+                args["cache"] = self.cache_keys();
+            }
+        } else {
+            self.partial.clear();
+        }
+    }
+    fn cache_keys(&self) -> Value {
+        Value::Array(
+            self.partial
+                .iter()
+                .map(|f| Value::String(f.key.clone()))
+                .collect(),
+        )
+    }
+    fn remember(&mut self, frame: Partial) {
+        let mut remaining = (1 << 20) - frame.size;
+        self.partial.retain(|f| {
+            if f.key == frame.key || f.size > remaining {
+                return false;
+            }
+            remaining -= f.size;
+            true
+        });
+        self.partial.truncate(3);
+        self.partial.insert(0, frame);
+    }
+    pub(super) fn restore_partial(&mut self, offered: Vec<Partial>) {
+        if self.partial.is_empty() {
+            self.partial = offered;
+            return;
+        }
+        let mut used: usize = self.partial.iter().map(|f| f.size).sum();
+        for frame in offered {
+            if self.partial.len() == 4 {
+                break;
+            }
+            if frame.size + used <= 1 << 20 && !self.partial.iter().any(|f| f.key == frame.key) {
+                used += frame.size;
+                self.partial.push(frame);
+            }
+        }
+    }
     pub fn consume_event(
         &mut self,
         lane: i64,
@@ -85,17 +136,11 @@ impl Queue {
         if let Some(worker) = &self.options.worker {
             args["worker"] = json!(worker);
         }
-        if count == 1 {
-            if let Some(f) = &self.partial {
-                args["cache"] = json!([f.key]);
-            }
-        } else {
-            self.partial = None;
-        }
+        self.advertise_cache(&mut args, count);
         let expected = previous.len();
         if expected > 0 {
-            let ids = tokens(&previous.iter().map(|x| x.receipt).collect::<Vec<_>>())?;
-            if count > 64 && ids.len() <= 96 && ids.iter().all(|s| s.as_bytes()[34] == b'#') {
+            let ids = tokens(previous, |x| x.receipt)?;
+            if count > 1 && ids.len() <= 96 && ids.iter().all(|s| s.as_bytes()[34] == b'#') {
                 let mut turn = args.clone();
                 turn["ids"] = json!(ids);
                 turn["expected"] = json!(expected);
@@ -120,12 +165,22 @@ impl Queue {
         Ok((expected, self.decode(reply, false)?.live))
     }
     pub fn ack_events(&mut self, lane: i64, name: &str, messages: &[Delivery]) -> Result<usize> {
+        self.ack_deliveries(lane, name, messages, false)
+    }
+    pub(super) fn ack_deliveries(
+        &mut self,
+        lane: i64,
+        name: &str,
+        messages: &[Delivery],
+        turn: bool,
+    ) -> Result<usize> {
         check_name(name)?;
-        number(self.call(
-            "e:ack",
-            json!({"lane":lane.to_string(),"name":name,"ids":tokens(&messages.iter().map(|x|x.receipt).collect::<Vec<_>>())?}),
-            &[],
-        )?)
+        let mut p =
+            json!({"lane":lane.to_string(),"name":name,"ids":tokens(messages, |x| x.receipt)?});
+        if turn {
+            p["turn"] = json!(true);
+        }
+        number(self.call("e:ack", p, &[])?)
     }
     pub fn fail_events(
         &mut self,
@@ -140,7 +195,7 @@ impl Queue {
         }
         number(self.call(
             "e:fail",
-            json!({"lane":lane.to_string(),"name":name,"ids":tokens(&messages.iter().map(|x|x.receipt).collect::<Vec<_>>())?,"reason":reason}),
+            json!({"lane":lane.to_string(),"name":name,"ids":tokens(messages, |x| x.receipt)?,"reason":reason}),
             &[],
         )?)
     }
@@ -188,9 +243,11 @@ impl Queue {
     }
     pub(super) fn claim_with(
         &mut self,
-        params: Value,
+        mut params: Value,
         timed: bool,
+        count: usize,
     ) -> Result<(Vec<Delivery>, i64)> {
+        self.advertise_cache(&mut params, count);
         let mut data = rows(self.call("e:claim", params, &[])?)?;
         let clock = if timed && !data.is_empty() {
             number(data.pop().ok_or(INVALID)?)? as i64
@@ -202,7 +259,26 @@ impl Queue {
     fn decode(&mut self, reply: Reply, dead: bool) -> Result<Page> {
         let mut page = Page::default();
         let mut frames = HashMap::new();
-        for row in rows(reply)? {
+        // A partial row earlier in this reply may replace the cache. Pin the
+        // exact frame advertised in the request until all rows are decoded.
+        let mut offered = std::mem::take(&mut self.partial);
+        let data = rows(reply)?;
+        if !dead && data.len() > 1 {
+            // Full packets carry a binary vector of 16-byte UUIDs. Size
+            // the delivery array once, bounding the hint by the page limit.
+            let count = data
+                .iter()
+                .map(|row| match row {
+                    Reply::Array(fields) => match fields.get(3) {
+                        Some(Reply::BulkString(ids)) => (ids.len() / 16).clamp(1, 64),
+                        _ => 1,
+                    },
+                    _ => 1,
+                })
+                .sum::<usize>();
+            page.live.reserve_exact(count.min(1000));
+        }
+        for row in data {
             let mut r = rows(row)?;
             let m: Value = serde_json::from_slice(&bytes(take(&mut r, 0))?)?;
             let data = take(&mut r, 1);
@@ -225,7 +301,7 @@ impl Queue {
                 continue;
             }
             if (dead && r.len() > 2) || (!dead && (m["root"].is_string() || m["ids"].is_string())) {
-                self.packet(&mut page, dead, &m, data, &mut r)?;
+                self.packet(&mut page, dead, &m, data, &mut r, &mut offered)?;
                 continue;
             }
             let payload = if m["pos"] == false {
@@ -268,6 +344,7 @@ impl Queue {
                 });
             }
         }
+        self.restore_partial(offered);
         Ok(page)
     }
     fn packet(
@@ -277,13 +354,15 @@ impl Queue {
         m: &Value,
         data: Reply,
         r: &mut [Reply],
+        offered: &mut Vec<Partial>,
     ) -> Result<()> {
         let mut cached = if !dead && data == Reply::Nil {
-            let f = self.partial.take().ok_or(INVALID)?;
-            if m["frame"] != f.key {
+            let key = text(&m["frame"])?;
+            let index = offered.iter().position(|f| f.key == key).ok_or(INVALID)?;
+            if m["separate"] == true {
                 return Err(INVALID.into());
             }
-            Some(f)
+            Some(offered.remove(index))
         } else {
             None
         };
@@ -305,17 +384,21 @@ impl Queue {
         } else {
             match take(r, if dead { 3 } else { 4 }) {
                 Reply::Nil => None,
-                Reply::BulkString(v) if v.len() == 3 * n => Some(v),
+                Reply::BulkString(v) => Some(v),
                 _ => return Err(INVALID.into()),
             }
         };
+        if clock.as_ref().is_some_and(|c| c.len() != 3 * n) {
+            return Err(INVALID.into());
+        }
         let mut positions = [0; 64];
         let mut times = [None; 64];
         let mut seen = 0u64;
         let frame_at = timestamp(&m["at"])?;
         let map = m["map"].as_array();
         let vector_times = m["times"].as_array();
-        for rank in 0..n {
+        let ordered = clock.is_some() || map.is_some() || vector_times.is_some();
+        for rank in 0..if ordered { n } else { 0 } {
             let (pos, at) = if let Some(c) = &clock {
                 let i = rank * 3;
                 let word = u32::from_be_bytes([0, c[i], c[i + 1], c[i + 2]]);
@@ -364,7 +447,10 @@ impl Queue {
             return Err(INVALID.into());
         }
         let separate = m["separate"] == true;
-        let bodies = if let Some(f) = cached {
+        let mut bodies = if let Some(f) = cached {
+            if count == n {
+                return Err(INVALID.into());
+            }
             f.bodies
         } else if separate {
             rows(data)?
@@ -393,6 +479,9 @@ impl Queue {
         let ttl = m["ttl"].as_i64();
         let expires = &m["ex"];
         let due = if dead { 0 } else { int(&m["due"])? };
+        // A joint reply immediately copies each body into its binary output.
+        // Borrow its immutable slices until then, even on partial reads.
+        let joint = m.get("roots").is_some();
         if !dead {
             page.live.reserve(count);
         }
@@ -409,20 +498,30 @@ impl Queue {
             if rank >= n {
                 return Err(INVALID.into());
             }
-            let pos = positions[rank];
+            let (pos, at) = if ordered {
+                (positions[rank], times[rank])
+            } else {
+                (rank, frame_at)
+            };
             let id = &raw[pos * stride..(pos + 1) * stride];
             let id = if stride == 16 {
                 Uuid::from_slice(id)?
             } else {
                 Uuid::try_parse_ascii(id)?
             };
-            let body = &bodies[if separate { i } else { pos }];
+            let body = &mut bodies[if separate { i } else { pos }];
             let payload = if !separate && count < n {
-                Bytes::copy_from_slice(body)
+                if joint {
+                    body.clone()
+                } else {
+                    Bytes::copy_from_slice(body)
+                }
+            } else if !dead {
+                // Full live packets visit each source position exactly once.
+                std::mem::take(body)
             } else {
                 body.clone()
             };
-            let at = times[rank];
             let expires_at_ms = match (at, ttl) {
                 (Some(t), Some(ttl)) => Some(t.checked_add(ttl).ok_or(INVALID)?),
                 _ => timestamp(expires)?,
@@ -459,18 +558,15 @@ impl Queue {
                 });
             }
         }
-        if !dead
-            && count == 1
-            && start + count < n
-            && !separate
-            && bodies.iter().map(Bytes::len).sum::<usize>() <= 1 << 20
-        {
-            if let Some(key) = m["frame"].as_str() {
-                self.partial = Some(Partial {
+        if !dead && start + count < n && !separate {
+            let size = bodies.iter().map(Bytes::len).sum::<usize>();
+            if let Some(key) = m["frame"].as_str().filter(|_| size <= 1 << 20) {
+                self.remember(Partial {
                     key: key.into(),
                     ids: raw,
                     clock,
                     bodies,
+                    size,
                 });
             }
         }
@@ -497,7 +593,87 @@ fn timestamp(v: &Value) -> Result<Option<i64>> {
     }
 }
 impl Queue {
+    pub(super) fn offer_joint(&mut self, p: &mut Value, limit: usize) -> Vec<Partial> {
+        if limit >= 64 {
+            return Vec::new();
+        }
+        // An empty list requests a key for the first partial frame. Hold the
+        // exact offered frame across every row in a multi-lane reply.
+        p["cache"] = self.cache_keys();
+        std::mem::take(&mut self.partial)
+    }
+    pub(super) fn decode_joint(
+        &mut self,
+        meta: &Value,
+        fields: &mut [Reply],
+        offered: &mut Vec<Partial>,
+    ) -> Result<Vec<Delivery>> {
+        if !matches!(fields.len(), 1 | 4) {
+            return Err(INVALID.into());
+        }
+        let mut row = [
+            Reply::Nil,
+            Reply::Nil,
+            Reply::Nil,
+            take(fields, 2),
+            take(fields, 3),
+        ];
+        let mut page = Page::default();
+        self.packet(&mut page, false, meta, take(fields, 1), &mut row, offered)?;
+        Ok(page.live)
+    }
     pub(super) fn decode_page(&mut self, r: Reply) -> Result<Vec<Delivery>> {
         Ok(self.decode(r, false)?.live)
     }
+}
+
+#[test]
+fn compact_receipts_keep_boundaries_and_duplicate_validation() -> Result<()> {
+    let mut id = Uuid::new_v4().into_bytes();
+    id[6] = 0x80;
+    let ids: Vec<_> = (0..64)
+        .map(|i| {
+            id[15] = i;
+            Uuid::from_bytes(id)
+        })
+        .collect();
+    for n in [2, 9, 10, 63, 64] {
+        let expected = format!("{}#{n}", &ids[0].to_string()[..34]);
+        assert_eq!(tokens(&ids[..n], |x| *x)?, vec![expected]);
+    }
+    let raw = tokens(&ids[1..], |x| *x)?;
+    assert_eq!(raw[0], ids[1].to_string());
+    assert_eq!(raw.len(), 63);
+    assert!(tokens(&[ids[0], ids[1], ids[1]], |x| *x).is_err());
+    assert!(tokens(&[ids[0], ids[1], ids[0]], |x| *x).is_err());
+    Ok(())
+}
+
+#[test]
+fn partial_turn_uses_cache_and_stops_on_replay() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let mut q = Queue::connect(&url, &format!("turn{}", Uuid::new_v4().simple()))?;
+    q.create_consumer_group(1, "g", &ConsumerOptions::default())?;
+    let events: Vec<_> = (0..10)
+        .map(|i| {
+            let mut e = Event::new(Uuid::new_v4(), "job", b"payload");
+            e.scheduled_at_ms = Some(1_700_000_000_000 - i);
+            e
+        })
+        .collect();
+    assert_eq!(q.publish_events(1, &events, None)?, 10);
+    let first = q.consume_events(1, "g", 4, true)?;
+    let (n, next) = q.turn_events(1, "g", &first, 4, true)?;
+    let request: Value = serde_json::from_slice(&q.metadata)?;
+    assert_eq!(request["expected"], 4);
+    assert!(request["cache"][0].is_string());
+    assert_eq!((n, next.len(), next[0].id), (4, 4, events[5].id));
+    let (n, stale) = q.turn_events(1, "g", &first, 4, true)?;
+    assert_eq!((n, stale.len()), (0, 0));
+    let (n, last) = q.turn_events(1, "g", &next, 4, true)?;
+    assert_eq!((n, last.len(), last[1].id), (4, 2, events[0].id));
+    assert_eq!(q.ack_events(1, "g", &last)?, 2);
+    Ok(())
 }

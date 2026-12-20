@@ -1,4 +1,4 @@
-import { checkIndex } from './arrays.js';
+import { checkIndex, type blockFrame } from './arrays.js';
 import { eventLimit } from './events.js';
 
 /** A claim with shared metadata and indexed access to its events. */
@@ -55,6 +55,8 @@ const claim = Symbol();
 // Track positions 0..63 and complete frame sizes separately under the same
 // receipt root, avoiding a second hash of the formatted wire token.
 const frameMasks = Array.from({ length: 65 }, (_, n) => 1n << BigInt(64 + n));
+const positionMasks = Array.from({ length: 65 }, (_, n) => 1n << BigInt(n));
+const prefixMasks = positionMasks.map(bit => bit - 1n);
 
 // A mixed claim can be split across pages. Detect overlap without allocating
 // a token for every event in an intact prefix.
@@ -67,8 +69,10 @@ function remember(seen: Map<string, bigint>, key: string, mask: bigint) {
   seen.set(key, mask);
 }
 
+type BlockBodies = Buffer[] | Buffer | ReturnType<typeof blockFrame>;
+
 export function claimedBlock(
-  ids: string, bodies: Buffer[], type: string, attempt: number, at: Date | number | null,
+  ids: string, bodies: BlockBodies, type: string, attempt: number, at: Date | number | null,
   expires: Date | number | null, due: Date | number, token: string
 ) {
   return new ClaimedBlock(claim, ids, bodies, type, attempt, at, expires, due, token);
@@ -87,6 +91,8 @@ export function scheduledBlock(m: ScheduledClaim, body: Buffer, position: number
 }
 
 export class ClaimedBlock implements EventBlock {
+  readonly #bodies: (Buffer | number)[] | Buffer;
+  readonly #frame?: ReturnType<typeof blockFrame>;
   readonly #token: string;
   readonly #count: number;
   readonly #rank: number;
@@ -99,7 +105,7 @@ export class ClaimedBlock implements EventBlock {
   constructor(
     proof: symbol,
     ids: string,
-    private readonly bodies: Buffer[] | Buffer,
+    bodies: BlockBodies,
     readonly type: string,
     readonly attempt: number,
     at: Date | number | null,
@@ -117,7 +123,14 @@ export class ClaimedBlock implements EventBlock {
     this.#due = due;
     this.#token = token;
     this.#rank = rank;
-    this.#count = rank < 0 ? bodies.length : 1;
+    if (Array.isArray(bodies) || Buffer.isBuffer(bodies)) {
+      this.#bodies = bodies;
+      this.#count = Array.isArray(bodies) ? bodies.length : 1;
+    } else {
+      this.#frame = bodies;
+      this.#count = bodies.slots.length;
+      this.#bodies = bodies.slots;
+    }
   }
 
   get count() { return this.#count; }
@@ -133,7 +146,21 @@ export class ClaimedBlock implements EventBlock {
 
   payload(index: number) {
     checkIndex(index, this.#count);
-    return Array.isArray(this.bodies) ? this.bodies[index] : this.bodies;
+    const bodies = this.#bodies;
+    if (!Array.isArray(bodies)) return bodies;
+    const body = bodies[index];
+    if (typeof body !== 'number') return body;
+    return this.#view(body, index);
+  }
+
+  #view(body: number, index: number) {
+    const frame = this.#frame!;
+    // After a full scan prefer the tight eager decoder for the next 16 frames.
+    if (++frame.read === this.#count) frame.hint.eager = 16;
+    const data = frame.data;
+    const stride = data.length + 1;
+    const start = Math.floor(body / stride);
+    return frame.slots[index] = data.subarray(start, body - start * stride);
   }
 
   copyPayload(index: number) {
@@ -150,6 +177,7 @@ export class ClaimedBlock implements EventBlock {
     if (!Array.isArray(blocks)) throw new TypeError('Expected claimed blocks');
     eventLimit(blocks.length);
     const tokens: string[] = [];
+    let runs: Map<string, number> | undefined;
     let total = 0, mixed = false;
     for (let i = 0; i < blocks.length;) {
       const block = blocks[i++];
@@ -157,25 +185,38 @@ export class ClaimedBlock implements EventBlock {
       const root = block.#token, rank = block.#rank;
       // A page can contain several intact mixed frames. Validate every ordinal
       // before using a range. Arbitrary subsets keep their individual receipts.
-      if (rank === 0 && root[14] === '8' && (seen || i === 1)) {
+      if (rank === 0 && root[14] === '8' && (seen || !tokens.length)) {
         let n = 1;
         while (i + n <= blocks.length && n < 64) {
           const next = blocks[i + n - 1];
           if (!(next instanceof ClaimedBlock) || next.#rank !== n || next.#token !== root) break;
           n++;
         }
-        if (n > 1 && (seen || n === blocks.length)) {
-          if (seen) remember(seen, root, (1n << BigInt(n)) - 1n);
-          tokens.push(root + '#' + n);
+        // A longer repeat must preserve the position of its new suffix.
+        const previous = runs?.get(root);
+        if (!previous || n <= previous) {
+          if (seen || n === blocks.length) {
+            if (seen) remember(seen, root, prefixMasks[n]);
+            tokens.push(n === 1 ? root + '00' : root + '#' + n);
+          } else if (!previous) (runs ??= new Map()).set(root, n);
           total += n;
           i += n - 1;
           continue;
         }
       }
+      // Ordinary ACKs deduplicate individual receipts before compaction.
+      // Expand deferred runs only if the selection is irregular.
+      if (runs) {
+        for (const [key, n] of runs) {
+          for (let j = 0; j < n; j++) tokens.push(key + ordinals[j]);
+        }
+        runs = undefined;
+        mixed = true;
+      }
       const count = block.#count;
       const token = rank >= 0 ? root + ordinals[rank] : count === 1 ? root : root + '#' + count;
       if (seen) {
-        if (rank >= 0) remember(seen, root, 1n << BigInt(rank));
+        if (rank >= 0) remember(seen, root, positionMasks[rank]);
         else remember(seen, root, frameMasks[count]);
       }
       if (count === 1 && token[14] === '8') mixed = true;
@@ -183,6 +224,10 @@ export class ClaimedBlock implements EventBlock {
       tokens.push(token);
     }
     eventLimit(total);
+    if (runs) {
+      for (const [key, n] of runs) tokens.push(n === 1 ? key + '00' : key + '#' + n);
+      return tokens;
+    }
     if (seen || tokens.length === 1) return tokens;
     const ids = [...new Set(tokens)];
     return mixed ? compactBlocks(ids) : ids;

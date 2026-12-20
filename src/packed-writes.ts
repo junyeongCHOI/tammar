@@ -5,6 +5,9 @@ import type { AutoBatchOptions } from './auto-batch.js';
 
 type Frame = [id: string, count: number, ttl?: number | false];
 
+// Larger calls validate their own UUID vector before submission.
+export const COMBINE_LIMIT = 256;
+
 export interface Packet {
   lane: string;
   kind: string;
@@ -12,6 +15,7 @@ export interface Packet {
   packedIds?: Buffer;
   separate?: boolean;
   signatures?: Buffer;
+  envelopes?: Buffer;
   times?: number[];
   pending?: { codec: PayloadCodec; dates?: number[]; ceiling: number };
 
@@ -96,7 +100,7 @@ export class PackedWrites {
 
   run(shard: number, p: Packet, bodies: Buffer[]) {
     if (p.ids.length < this.maxPackItems &&
-        (p.ids.length <= 256 || (p.packedIds && 2 * p.ids.length <= this.maxPackItems)) &&
+        (p.ids.length <= COMBINE_LIMIT || (p.packedIds && 2 * p.ids.length <= this.maxPackItems)) &&
         !p.separate && !p.times &&
         (p.validateOnly ? !p.frames && p.packedIds && !bodies.length : p.frames))
       return this.enqueuePack(shard, p, bodies);

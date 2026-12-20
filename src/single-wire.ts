@@ -1,4 +1,4 @@
-import { TemplateCommand } from './wire.js';
+import { TemplateCommand, digits, writeLength } from './wire.js';
 
 const bulk = (value: string) => '$' + Buffer.byteLength(value) + '\r\n' + value + '\r\n';
 
@@ -9,7 +9,8 @@ export function singleTemplate(sha: string, keys: readonly string[], route: stri
   const text = '*' + (groupKey ? 11 : 9) + '\r\n$7\r\nevalsha\r\n' + args.map(bulk).join('');
   const tail = layout ? bulk(layout) : '';
   return {
-    args, slot: undefined as number | undefined, layout, tail, text, prefix: Buffer.from(text + '$36\r\n'),
+    args, slot: undefined as number | undefined, layout, tail, text, turn: text + '$36\r\n',
+    prefix: Buffer.from(text + '$0\r\n\r\n$43\r\n'),
     end: Buffer.from('\r\n' + tail), worker: new Map<string, string>()
   };
 }
@@ -50,36 +51,37 @@ export function singlePublish(
     throw new TypeError('Invalid event ID, signature, type or schedule');
   const extra = at === false ? 0 : 13;
   const size = extra + 38 + kind.length + payload.length;
-  // SHA-256 in unpadded base64url is always 43 ASCII bytes.
-  const start = header.prefix.length;
-  const body = '\r\n$' + size + '\r\n';
-  const digest = start + 36 + 7;
-  const offset = digest + 43 + body.length;
+  // The row already contains the ID. Leave its old argument empty so the
+  // script can read it from the row without moving the optional shard gate.
+  const digest = header.prefix.length;
+  const offset = digest + 43 + 5 + digits(size);
   const wire = Buffer.allocUnsafe(offset + size + header.end.length);
   wire.set(header.prefix);
-  wire.write(id, start, 36, 'ascii');
-  wire.write('\r\n$43\r\n', start + 36, 'ascii');
   wire.write(signature, digest, 'ascii');
-  wire.write(body, digest + 43, 'ascii');
+  wire[digest + 43] = 13;
+  wire[digest + 44] = 10;
+  writeLength(wire, digest + 45, size);
   if (at !== false) wire.write(String(at), offset, 13, 'ascii');
   const row = offset + extra;
-  wire.copyWithin(row, start, start + 36);
+  wire.write(id, row, 36, 'ascii');
   wire[row + 36] = encoded ? 49 : 48;
   wire[row + 37] = kind.length;
   wire.write(kind, row + 38, kind.length, 'ascii');
   wire.set(payload, row + 38 + kind.length);
   wire.set(header.end, offset + size);
-  return new SingleCommand(header, id, signature, wire.subarray(offset, offset + size), wire);
+  return new SingleCommand(header, '', signature, wire.subarray(offset, offset + size), wire);
 }
 
 export function singleTurn(header: Header, previous: string, next: string, worker: string): SingleCommand {
   let suffix = header.worker.get(worker);
   if (!suffix) {
-    suffix = bulk(worker) + header.tail;
+    suffix = '\r\n' + bulk(worker) + header.tail;
     if (header.worker.size >= 64) header.worker.clear();
     header.worker.set(worker, suffix);
   }
   // Both tokens have passed UUID validation and contain ASCII only.
-  const wire = header.text + '$' + previous.length + '\r\n' + previous + '\r\n$' + next.length + '\r\n' + next + '\r\n' + suffix;
+  const wire = previous.length === 36 && next.length === 36
+    ? header.turn + previous + '\r\n$36\r\n' + next + suffix
+    : header.text + '$' + previous.length + '\r\n' + previous + '\r\n$' + next.length + '\r\n' + next + suffix;
   return new SingleCommand(header, previous, next, worker, wire);
 }

@@ -81,7 +81,7 @@ impl DistributedQueue {
         let ack = if previous.is_empty() {
             0
         } else {
-            self.ack_events(lane, name, previous)?
+            self.ack_deliveries(lane, name, previous, true)?
         };
         if ack != previous.len() {
             return Ok((ack, Vec::new()));

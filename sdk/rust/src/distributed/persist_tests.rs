@@ -99,11 +99,22 @@ fn ack(q: &DistributedQueue, lane: i64, group: &str, d: &Delivery) {
     );
 }
 fn drain(q: &DistributedQueue, lane: i64, group: &str) -> Vec<Delivery> {
+    drain_with_limit(q, lane, group, 1)
+}
+// Drain large recovery fixtures in batches while checking every ACK.
+fn drain_packed(q: &DistributedQueue, group: &str) -> Vec<Delivery> {
+    drain_with_limit(q, 1, group, 64)
+}
+fn drain_with_limit(q: &DistributedQueue, lane: i64, group: &str, limit: usize) -> Vec<Delivery> {
     let mut seen = Vec::new();
     for scheduled in [false, true] {
-        while let Some(d) = q.consume_event(lane, group, scheduled).unwrap() {
-            ack(q, lane, group, &d);
-            seen.push(d);
+        loop {
+            let rows = q.consume_events(lane, group, limit, scheduled).unwrap();
+            if rows.is_empty() {
+                break;
+            }
+            assert_eq!(q.ack_events(lane, group, &rows).unwrap(), rows.len());
+            seen.extend(rows);
         }
     }
     seen
@@ -233,9 +244,10 @@ fn s3_store_survives_a_lost_namespace() {
     let listed = store.list(&format!("{name}-other/")).unwrap();
     assert_eq!(listed, other, "listing follows continuation tokens");
     assert_eq!(store.get("other/missing").unwrap(), None);
-    for k in &other {
-        store.delete(k).unwrap();
-    }
+    let mut keys = other.clone();
+    keys.extend((0..998).map(|i| format!("{name}-other/missing-{i}")));
+    store.delete_many(&keys).unwrap();
+    assert!(store.list(&format!("{name}-other/")).unwrap().is_empty());
     store.delete("other/missing").unwrap();
 }
 
@@ -735,36 +747,28 @@ fn a_scan_moves_past_a_full_window_of_drained_subscriptions() {
     let name = namespace();
     let store = Arc::new(MemoryPersistenceStore::default());
     let q = open(&name, &store);
-    let gids: Vec<String> = (0..600)
+    let groups: Vec<_> = (0..600)
         .map(|i| {
             let g = format!("g{i}");
-            (
-                q.create_consumer_group(1, &g, &Default::default())
-                    .unwrap()
-                    .to_string(),
-                g,
-            )
+            let id = q.create_consumer_group(1, &g, &Default::default()).unwrap();
+            (format!("{id}|"), g)
         })
-        .map(|(gid, g)| format!("{gid}|{g}"))
         .collect();
-    publish(&q, 1, &[job(None)]);
+    let first = job(None);
+    publish(&q, 1, std::slice::from_ref(&first));
     sleep(40);
     q.maintain_persistence(false).unwrap();
     assert_eq!(count(&store), 1);
     // Only the subscription whose base sorts last keeps a waiting job.
-    let last = gids
-        .iter()
-        .max()
-        .unwrap()
-        .split_once('|')
-        .unwrap()
-        .1
-        .to_string();
+    let last = &groups.iter().max().unwrap().1;
     let kept = job(None);
     publish(&q, 1, std::slice::from_ref(&kept));
-    for g in gids.iter().map(|g| g.split_once('|').unwrap().1) {
+    let expected = want([&first, &kept]);
+    for (_, g) in &groups {
         if g != last {
-            drain(&q, 1, g);
+            let rows = q.consume_events(1, g, 3, false).unwrap();
+            assert_eq!(ids(&rows), expected, "subscription {g}");
+            assert_eq!(q.ack_events(1, g, &rows).unwrap(), 2);
         }
     }
     sleep(40);
@@ -1188,13 +1192,17 @@ fn restoring_onto_a_live_event_keeps_the_receipts_of_finished_deliveries() {
     q.close().unwrap();
 }
 
-fn lease_expiry(name: &str) -> i64 {
-    let lease: String = redis::cmd("HGET")
-        .arg(format!("{{tammar:{name}}}:groups"))
+fn lease_state(c: &mut redis::Connection, groups: &str) -> (i64, i64) {
+    let ((seconds, micros), lease): ((i64, i64), String) = redis::pipe()
+        .atomic()
+        .cmd("TIME")
+        .cmd("HGET")
+        .arg(groups)
         .arg("#persist:lease")
-        .query(&mut connection())
+        .query(c)
         .unwrap();
-    lease.rsplit_once('|').unwrap().1.parse().unwrap()
+    let expiry = lease.rsplit_once('|').unwrap().1.parse().unwrap();
+    (seconds * 1000 + micros / 1000, expiry)
 }
 
 #[test]
@@ -1207,10 +1215,50 @@ fn a_quiet_shard_renews_its_lease() {
     // Nothing turns old for a minute, so no pass sends a scan.
     let o = json!({"persistence":{"ageMs":60000,"intervalMs":100,"sweepMs":3600000}});
     let q = open_with(&name, store, o);
-    let first = lease_expiry(&name);
-    sleep(10_500);
-    assert!(lease_expiry(&name) > first + 5000);
+    let worker = q.0.persist.as_ref().unwrap();
+    let (opened_at, first_due) = worker.renewal_schedule(0);
+    let ttl = 30_000;
+    let renewal_interval = ttl / 3;
+    let first_schedule = opened_at + renewal_interval..=now() + renewal_interval;
+    assert!(
+        first_schedule.contains(&first_due),
+        "first renewal scheduled at {first_due} outside {first_schedule:?}"
+    );
+
+    let mut c = connection();
+    let groups = format!("{{tammar:{name}}}:groups");
+    let mut last_worker_time = now();
+    let (mut last_server_time, first_expiry) = lease_state(&mut c, &groups);
+    worker.make_renewal_due(0);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (server_time, expiry) = loop {
+        let worker_time = now();
+        let (server_time, expiry) = lease_state(&mut c, &groups);
+        if expiry > first_expiry {
+            break (server_time, expiry);
+        }
+        (last_worker_time, last_server_time) = (worker_time, server_time);
+        assert!(
+            Instant::now() < deadline,
+            "background pass did not renew the lease"
+        );
+        sleep(10);
+    };
+
+    // Check both clocks against the polls that bracketed the renewal.
+    let (_, next_due) = worker.renewal_schedule(0);
+    let expected_due = last_worker_time + renewal_interval..=now() + renewal_interval;
+    assert!(
+        expected_due.contains(&next_due),
+        "scheduled {next_due} outside {expected_due:?}"
+    );
+    let expected_expiry = last_server_time + ttl..=server_time + ttl;
+    assert!(
+        expected_expiry.contains(&expiry),
+        "lease expires at {expiry} outside {expected_expiry:?}"
+    );
     q.close().unwrap();
+    wipe(&name);
 }
 
 #[test]
@@ -1321,14 +1369,15 @@ fn publish_all(q: &DistributedQueue, lane: i64, jobs: &[Job]) {
 }
 fn read(q: &DistributedQueue, lane: i64, group: &str, n: usize) -> HashSet<Uuid> {
     let rows = q.consume_events(lane, group, n, false).unwrap();
-    rows.iter().for_each(|d| ack(q, lane, group, d));
+    assert_eq!(q.ack_events(lane, group, &rows).unwrap(), rows.len());
     rows.iter().map(|d| d.id).collect()
 }
 fn large(n: usize) -> Vec<Job> {
     (0..n)
         .map(|_| Job {
+            id: Uuid::new_v4(),
             payload: noise(1000),
-            ..job(None)
+            at: None,
         })
         .collect()
 }
@@ -1362,9 +1411,9 @@ fn recovery_restores_frames_as_packets_with_their_payloads() {
         );
         let (a, b) = (drain(&peer, 1, "a"), drain(&peer, 1, "b"));
         assert_eq!((a.len(), b.len()), (200, 190));
+        let payloads: HashMap<_, _> = batch.iter().map(|j| (j.id, j.payload.as_slice())).collect();
         for d in a.iter().chain(&b) {
-            let j = batch.iter().find(|j| j.id == d.id).unwrap();
-            assert_eq!(&d.payload[..], &j.payload[..]);
+            assert_eq!(&d.payload[..], payloads[&d.id]);
         }
         q.close().unwrap();
         peer.close().unwrap();
@@ -1398,11 +1447,11 @@ fn an_interrupted_packed_recovery_continues_without_restoring_a_job_twice() {
     });
     let peer = open();
     assert!(peer.maintain_persistence(false).is_err());
-    let mut seen = drain(&peer, 1, "a");
+    let mut seen = drain_packed(&peer, "a");
     assert_eq!(seen.len(), 1000);
     drop(hook);
     peer.maintain_persistence(false).unwrap();
-    seen.extend(drain(&peer, 1, "a"));
+    seen.extend(drain_packed(&peer, "a"));
     assert_eq!(ids(&seen), want(&batch));
     q.close().unwrap();
     peer.close().unwrap();
@@ -1476,8 +1525,9 @@ fn a_packet_whose_subscriptions_were_saved_in_different_objects_reaches_all_of_t
     wipe(&name);
     let peer = open(&name, &store);
     peer.maintain_persistence(false).unwrap();
-    assert_eq!(ids(&drain(&peer, 1, "a")), want(&batch));
-    assert_eq!(ids(&drain(&peer, 1, "b")), want(&batch));
+    let expected = want(&batch);
+    assert_eq!(ids(&drain_packed(&peer, "a")), expected);
+    assert_eq!(ids(&drain_packed(&peer, "b")), expected);
     q.close().unwrap();
     peer.close().unwrap();
     wipe(&name);
@@ -1523,12 +1573,12 @@ fn a_recovery_interrupted_between_objects_restores_a_split_packet_once_per_subsc
         });
         let peer = open();
         assert!(peer.maintain_persistence(false).is_err());
-        let (mut a, mut b) = (drain(&peer, 1, "a"), drain(&peer, 1, "b"));
+        let (mut a, mut b) = (drain_packed(&peer, "a"), drain_packed(&peer, "b"));
         assert!(!b.is_empty());
         drop(hook);
         peer.maintain_persistence(false).unwrap();
-        a.extend(drain(&peer, 1, "a"));
-        b.extend(drain(&peer, 1, "b"));
+        a.extend(drain_packed(&peer, "a"));
+        b.extend(drain_packed(&peer, "b"));
         assert_eq!(
             ids(&a),
             want(batch.iter().filter(|j| !taken.contains(&j.id)))
@@ -1569,9 +1619,9 @@ fn sharded_recovery_restores_each_shards_packets() {
         after < before * 3 / 2,
         "frames stay packed: {after} of {before}"
     );
-    assert_eq!(ids(&drain(&peer, 1, "a")), want(&batch));
+    assert_eq!(ids(&drain_packed(&peer, "a")), want(&batch));
     assert_eq!(
-        ids(&drain(&peer, 1, "b")),
+        ids(&drain_packed(&peer, "b")),
         want(batch.iter().filter(|j| !taken.contains(&j.id)))
     );
     q.close().unwrap();

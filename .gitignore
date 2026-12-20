@@ -61,6 +61,9 @@ decision-*.md
 .npmrc
 
 # Language SDK build outputs
+!/sdk/python/tests/
+/sdk/python/tests/*
+!/sdk/python/tests/test_*.py
 /sdk/target/
 /sdk/Cargo.lock
 /sdk/dist/

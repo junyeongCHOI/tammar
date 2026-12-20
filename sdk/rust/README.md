@@ -35,7 +35,7 @@ fn main() -> tammar::Result<()> {
 ```
 
 - Reuse one blocking connection per worker. Use `redis://` locally or `rediss://` with verified TLS. For a single cluster slot, use `Queue::with_options` with `Options { cluster: true, ..Default::default() }`. Cluster mode keeps history keys persistent. ElastiCache Serverless requires this mode and the TLS writer endpoint on port 6379.
-- Publish up to 1,000 borrowed payloads per call, 16 MiB each and 64 MiB total. Same-type batches of immediate or scheduled events pack up to 64 per frame. Zstandard runs when enabled and the frame is large enough. Full reads share decoded memory through `Bytes`. Copy a small body before retaining it long term.
+- Publish up to 1,000 borrowed payloads per call, 16 MiB each and 64 MiB total. A same-type batch can mix immediate and scheduled events. Each delivery mode packs up to 64 events per frame. Zstandard runs when enabled and the frame is large enough. Full reads share decoded memory through `Bytes`. Copy a small body before retaining it long term.
 - Set `scheduled_at_ms` to Unix milliseconds. Read due work with `scheduled = true` and immediate work with `false`. TTL starts at the scheduled instant. Use `sweep` periodically for idle namespaces.
 - Use `turn_events` to acknowledge a successful page and fetch the next. Check ACK counts. Use `fail_events` for failures and `dead_letters`, `redrive_events` or `discard_events` to resolve them.
 - Connections close on transport failures. Reconnect after a timeout or cluster topology change. Commands may already have run. Reuse publication IDs and keep side effects idempotent. Default completion history lasts 60 seconds.

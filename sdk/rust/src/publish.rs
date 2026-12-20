@@ -31,6 +31,12 @@ fn time(at: Option<i64>) -> Value {
     at.map_or(Value::Bool(false), Value::from)
 }
 
+enum Bodies {
+    Validate,
+    Encode,
+    Prepared(Option<Vec<u8>>),
+}
+
 impl Queue {
     pub fn publish_event(
         &mut self,
@@ -70,6 +76,7 @@ impl Queue {
         let mut total = 0;
         let mut pack = self.pack && (events.len() > 1 || self.fanout);
         let mut timed = false;
+        let mut immediate = 0;
         for (i, e) in events.iter().enumerate() {
             if !validated {
                 if (i == 0 || e.kind != first.kind) && !check_kind(e.kind) {
@@ -88,21 +95,21 @@ impl Queue {
                     return Err("Batch exceeds 64 MiB".into());
                 }
             }
-            pack &= e.kind == first.kind
-                && e.scheduled_at_ms.is_some() == first.scheduled_at_ms.is_some();
+            pack &= e.kind == first.kind;
+            immediate += usize::from(e.scheduled_at_ms.is_none());
             timed |= e.scheduled_at_ms != first.scheduled_at_ms;
         }
         let lane = lane.to_string();
         let ttl = ttl_ms.map_or(Value::Bool(false), Value::from);
         if pack {
-            if let Some(count) = self.packed(&lane, events, &ttl, timed)? {
+            if let Some(count) = self.packed(&lane, events, &ttl, timed, immediate)? {
                 if let Some(mask) = mask {
                     mask.resize(events.len(), count > 0)
                 }
                 return Ok(count);
             }
         }
-        self.individual(&lane, events, ttl, false, mask)
+        self.individual(&lane, events, ttl, Bodies::Encode, mask)
     }
     fn packed(
         &mut self,
@@ -110,33 +117,50 @@ impl Queue {
         events: &[Event],
         ttl: &Value,
         timed: bool,
+        immediate: usize,
     ) -> Result<Option<usize>> {
         let n = events.len();
+        // Valkey accepts a prefix of immediate frames followed by scheduled
+        // frames. Keep order within each queue and the caller's replay order.
+        let mixed = immediate > 0 && immediate < n;
+        let mut ordered;
+        let events = if mixed
+            && events[..immediate]
+                .iter()
+                .any(|e| e.scheduled_at_ms.is_some())
+        {
+            ordered = Vec::with_capacity(n);
+            ordered.extend(events.iter().filter(|e| e.scheduled_at_ms.is_none()));
+            ordered.extend(events.iter().filter(|e| e.scheduled_at_ms.is_some()));
+            &ordered[..]
+        } else {
+            events
+        };
         let grace = self.options.completion_grace_ms;
         let mut meta = json!({"lane":lane,"kind":events[0].kind,"vector":n,"unique":true,"at":time(events[0].scheduled_at_ms),"ttl":ttl,"grace":grace});
-        let mut packets = Vec::with_capacity(n.div_ceil(64) + 3);
+        let frame_count = immediate.div_ceil(64) + (n - immediate).div_ceil(64);
+        let mut packets = Vec::with_capacity(frame_count + 3);
         let mut ids = Vec::with_capacity(16 * n);
         for e in events {
             ids.extend_from_slice(e.id.as_bytes());
         }
         packets.push(ids);
-        let frame_count = n.div_ceil(64);
         let mut frames = Vec::with_capacity(frame_count);
         let mut clock = Vec::with_capacity(if timed { 3 * n } else { 0 });
         let (mut mins, mut maxes) = if timed {
-            (Vec::with_capacity(frame_count), Vec::with_capacity(frame_count))
+            (
+                Vec::with_capacity(frame_count),
+                Vec::with_capacity(frame_count),
+            )
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut input = events;
-        while !input.is_empty() {
-            let mut count = if input.len() == 65 {
-                63
-            } else {
-                64.min(input.len())
-            };
+        let mut start = 0;
+        while start < n {
+            let left = if start < immediate { immediate } else { n } - start;
+            let mut count = if left == 65 { 63 } else { 64.min(left) };
             let mut size = 20;
-            for (i, e) in input[..count].iter().enumerate() {
+            for (i, e) in events[start..start + count].iter().enumerate() {
                 size += 4 + e.payload.len();
                 if size > MAX_FRAME {
                     count = i;
@@ -146,25 +170,29 @@ impl Queue {
             if count == 0 {
                 return Ok(None);
             }
-            let (chunk, tail) = input.split_at(count);
-            input = tail;
+            let chunk = &events[start..start + count];
+            start += count;
             frames.push((Uuid::new_v4(), count));
+            if mixed && start == immediate {
+                meta["immediateFrames"] = json!(frames.len());
+            }
             packets.push(self.codec.pack(chunk, self.options.compression)?);
             if timed {
-                let mut order = [(0i64, 0usize); 64];
+                // Six low bits retain input order for equal timestamps. The
+                // validated millisecond range fits in the remaining bits.
+                let mut order = [0i64; 64];
                 for (i, e) in chunk.iter().enumerate() {
-                    order[i] = (e.scheduled_at_ms.ok_or(INVALID)?, i);
+                    order[i] = (e.scheduled_at_ms.unwrap_or(0) << 6) | i as i64;
                 }
                 order[..count].sort_unstable();
-                let low = order[0].0;
-                let high = order[count - 1].0;
+                let low = order[0] >> 6;
+                let high = order[count - 1] >> 6;
                 mins.push(low);
                 maxes.push(high);
                 if high - low <= 0x3ffff {
-                    for &(t, i) in &order[..count] {
-                        clock.extend_from_slice(
-                            &((((t - low) as u32) << 6) | i as u32).to_be_bytes()[1..],
-                        );
+                    for &word in &order[..count] {
+                        let delta = (word - (low << 6)) as u32;
+                        clock.extend_from_slice(&delta.to_be_bytes()[1..]);
                     }
                 }
             }
@@ -185,8 +213,12 @@ impl Queue {
                 meta["maxes"] = json!(maxes);
                 packets.push(clock)
             } else {
-                meta["times"] =
-                    Value::Array(events.iter().map(|e| time(e.scheduled_at_ms)).collect());
+                meta["times"] = Value::Array(
+                    events
+                        .iter()
+                        .map(|e| Value::from(e.scheduled_at_ms.unwrap_or(0)))
+                        .collect(),
+                );
             }
         }
         let bodies: Vec<_> = packets.iter().map(Vec::as_slice).collect();
@@ -218,27 +250,49 @@ impl Queue {
             &lane,
             events,
             ttl.map_or(Value::Bool(false), Value::from),
-            true,
+            Bodies::Validate,
             None,
         )?;
         Ok(())
+    }
+    pub(super) fn publish_prepared(
+        &mut self,
+        lane: i64,
+        event: Event<'_>,
+        ttl: Option<u64>,
+        wire: Option<Vec<u8>>,
+    ) -> Result<bool> {
+        Ok(self.individual(
+            &lane.to_string(),
+            &[event],
+            ttl.map_or(Value::Bool(false), Value::from),
+            Bodies::Prepared(wire),
+            None,
+        )? == 1)
     }
     fn individual(
         &mut self,
         lane: &str,
         events: &[Event],
         ttl: Value,
-        validate: bool,
+        mode: Bodies,
         mut mask: Option<&mut Vec<bool>>,
     ) -> Result<usize> {
         let mut items = Vec::with_capacity(events.len());
-        let mut encoded = Vec::with_capacity(events.len());
+        let validate = matches!(mode, Bodies::Validate);
+        let mut encoded = match mode {
+            Bodies::Validate => Vec::new(),
+            Bodies::Encode => Vec::with_capacity(events.len()),
+            Bodies::Prepared(wire) => vec![wire],
+        };
         for (i, e) in events.iter().enumerate() {
-            let wire = if self.options.compression && !validate {
-                self.codec.compress(e.payload)?
-            } else {
-                None
-            };
+            if !validate && i == encoded.len() {
+                encoded.push(if self.options.compression {
+                    self.codec.compress(e.payload)?
+                } else {
+                    None
+                });
+            }
             items.push(json!([
                 e.id,
                 URL_SAFE_NO_PAD.encode(sign(lane, e)),
@@ -246,10 +300,9 @@ impl Queue {
                 time(e.scheduled_at_ms),
                 i + 1,
                 false,
-                wire.is_some(),
+                !validate && encoded[i].is_some(),
                 false
             ]));
-            encoded.push(wire);
         }
         let bodies: Vec<_> = if validate {
             vec![]

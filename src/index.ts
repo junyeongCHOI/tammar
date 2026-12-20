@@ -11,7 +11,7 @@ import { PartialFrames, fanoutBlock, fanoutReceipts, packetSlots, type FanoutBlo
 export type { FanoutBlock, FanoutPage } from './joint-block.js';
 import { fanoutPrevious, fanoutTicket, type FanoutRoute, type FanoutTurn } from './fanout.js';
 export type { FanoutEvent, FanoutTurn } from './fanout.js';
-import { ackTotal, Engine, type SharedClaim } from './engine.js';
+import { ackTotal, Engine, UnknownOutcomeError, type SharedClaim } from './engine.js';
 import { compactSchedule, scheduleWord } from './schedule.js';
 import { isSharedArrayBuffer } from 'node:util/types';
 import { randomInt, randomUUID } from 'node:crypto';
@@ -21,9 +21,10 @@ import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type
 import { BulkBatcher } from './bulk.js';
 import type { Batch } from './auto-batch.js';
 import { linkSignals, pollWorkers, type WorkerPoolOptions } from './workers.js';
-import { eventSignature, PayloadCodec, pooledRawFrame } from './codec.js';
+import { eventSignature, PayloadCodec, pooledRawFrame, reservedRawFrame } from './codec.js';
 import { LegacyQueue } from './legacy.js';
-import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, copyRange, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
+import { COMBINE_LIMIT } from './packed-writes.js';
+import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, FRAME_LIMIT, copyRange, blockFrame, readFrame, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
 import { finishMaintenance } from './shard-router.js';
 import { batchIds, scatter } from './shard-data.js';
 import { laneParam, type LaneId } from './lane.js';
@@ -54,7 +55,7 @@ export { createDeliveryHandler, createValkeyDeliveryFence, DeliveryUncertainErro
 export type { EventBlock } from './event-block.js';
 export type { QueueOptions } from './base.js';
 export { QueueCapacityError } from './admission.js';
-export { UnknownOutcomeError } from './engine.js';
+export { UnknownOutcomeError };
 export { elasticacheServerless } from './endpoint.js';
 export type { LaneId, LanePage } from './lane.js';
 export type {
@@ -143,8 +144,6 @@ type EventRows = [Buffer, Buffer | Buffer[] | null, (Buffer | null)?, Buffer?, B
 // The low six bits of a packed DLQ entry select the frame rank. The rest select the page row.
 type DeadPage = ([Buffer, Buffer | null] | [Buffer, Buffer, Buffer, Buffer | null, number[]])[];
 
-const FRAME_LIMIT = 16 * 1024 * 1024;
-
 function subscriber(lane: LaneId, group: string) {
   return { lane: String(laneParam(lane)), name: consumerName(group) };
 }
@@ -176,6 +175,18 @@ function receipts(ids: readonly string[]): string[] {
     }
   }
   return runs;
+}
+
+function receiptCount(ids: readonly string[]) {
+  let count = 0;
+  for (const id of ids) count += id[34] === '#' ? Number(id.slice(35)) : 1;
+  return count;
+}
+
+function checkedAck(count: number, expected: number, operation = 'e:ack') {
+  if (!Number.isInteger(count) || count < 0 || count > expected)
+    throw new UnknownOutcomeError(operation, new Error('Invalid ACK count'));
+  return count;
 }
 
 function digits(row: Buffer, offset: number, length = 13) {
@@ -421,10 +432,12 @@ export class Queue extends LegacyQueue {
 
   async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<number> {
     if (this.closing) throw new Error('Queue closed');
-    const direct = !this.auto && this.pack && this.engine instanceof Engine;
-    const input = prepareEvents(events, this.encoder, this.shardCount, direct);
+    // Large single-shard requests go straight to packIds, which validates
+    // the whole vector. Smaller writes may be combined with other callers.
+    const vectorAbove = this.pack ? (this.auto ? COMBINE_LIMIT : 64) : Infinity;
+    const input = prepareEvents(events, this.encoder, this.shardCount, vectorAbove);
     return this.submit(input.ids.length, input.bytes, () => {
-      const batch = eventBatch(lane, input, ttl(ttlMs), this.shardCount, this.pack, this.bulk);
+      const batch = eventBatch(lane, input, ttl(ttlMs), this.shardCount, this.pack, this.bulk, this.auto?.pool);
       if (batch instanceof Promise) return batch;
       return batch instanceof Map ? this.publishPartitions(batch) : this.accepted(batch, true);
     });
@@ -567,7 +580,10 @@ export class Queue extends LegacyQueue {
       const source = b.frames ?? [b.bodies];
       // Keep the caller's immutable snapshot until adjacent writes can share compression.
       const ceiling = this.fanoutGroups ? 1048576 : 65536;
-      const pending = explicit && this.auto && !b.frames && count <= 32 && b.bodies.length <= ceiling
+      // Independent readers often turn one explicit page at a time. Keep larger pages
+      // intact so one ACK retains one history entry, even in a shared write command.
+      const mergeLimit = this.fanoutGroups || !this.engine.grace ? 32 : 15;
+      const pending = explicit && this.auto && !b.frames && count <= mergeLimit && b.bodies.length <= ceiling
         ? { codec: this.frame, dates: b.timestamps, ceiling } : undefined;
       for (const group of source) {
         if (group.length > FRAME_LIMIT) break;
@@ -586,7 +602,8 @@ export class Queue extends LegacyQueue {
         let storage: Buffer[] | undefined;
         if (plain) for (let i = 0; i < frames.length; i++) {
           if (frames[i] !== source[i]) continue;
-          frames[i] = pool && source[i].length >= 4096 && source[i].length <= 65536
+          frames[i] = b.envelopes ? reservedRawFrame(source[i], b.envelopes)
+            : pool && source[i].length >= 4096 && source[i].length <= 65536
             ? pooledRawFrame(source[i], pool, storage ??= [])
             : this.frame.rawFrame(source[i]);
         }
@@ -598,6 +615,7 @@ export class Queue extends LegacyQueue {
             lane,
             ids: b.ids,
             packedIds: b.packedIds,
+            envelopes: plain === count ? b.envelopes : undefined,
             signatures: this.engine.grace === 0 ? undefined : signatures(),
             kind,
             at,
@@ -613,7 +631,10 @@ export class Queue extends LegacyQueue {
           frames
         );
         // A fallback may still need the envelopes. Only recycle confirmed writes.
-        if (storage && (accepted === 1 || accepted === 2)) for (const buf of storage) pool!.put(buf);
+        if (!validateOnly && (accepted === 1 || accepted === 2)) {
+          if (b.envelopes) pool!.put(b.envelopes);
+          if (storage) for (const buf of storage) pool!.put(buf);
+        }
         if (accepted === 1 && validateOnly) return [];
         if (accepted === 1 || accepted === 2) return new Array<boolean>(count).fill(accepted === 1);
         if (Array.isArray(accepted)) return b.splitOnRetry ?? verifyReplay(accepted, this.frame);
@@ -676,14 +697,21 @@ export class Queue extends LegacyQueue {
       : (this.#partial ??= new PartialFrames()).decode(this.frame!, wire, last);
   }
 
-  private readBodies(wire: Buffer, n = 0, slots?: number[], last = false, shared?: SharedClaim['source'], plain?: Buffer) {
-    let decoded: Buffer;
-    if (plain) decoded = plain;
-    else if (shared) {
+  private decodeBodies(wire: Buffer, shared?: SharedClaim['source']) {
+    if (shared) {
       // Decode once. Each subscriber gets a writable frame of its own.
       const plain = shared.plain ??= this.frame!.decodeFrame(wire);
-      decoded = --shared.remaining ? copyRange(plain, 0, plain.length) : plain;
-    } else decoded = slots ? this.partialFrame(wire, last) : this.frame!.decodeFrame(wire);
+      return --shared.remaining ? copyRange(plain, 0, plain.length) : plain;
+    }
+    return this.frame!.decodeFrame(wire);
+  }
+
+  private readBodies(wire: Buffer, n = 0, slots?: number[], last = false, shared?: SharedClaim['source'], plain?: Buffer) {
+    const decoded = plain ?? (slots ? this.partialFrame(wire, last) : this.decodeBodies(wire, shared));
+    return this.checkedBodies(decoded, n, slots);
+  }
+
+  private checkedBodies(decoded: Buffer, n = 0, slots?: number[]) {
     const bodies = slots ? selectBodies(decoded, n, slots) : unpackBodies(decoded, true);
     // Each validated body fits when the entire decoded frame fits.
     if (decoded.length > this.decoder!.max) {
@@ -692,10 +720,15 @@ export class Queue extends LegacyQueue {
     return bodies;
   }
 
+  // Keep only a count, never a reference to a previously returned block.
+  private blockReads?: { eager: number };
+
   private unpack(rows: EventRows, dead: boolean, blocks = false) {
-    let frames: Map<string, { bodies: Buffer[]; seen: Set<number> }> | undefined;
-    const output: (DeliveredEvent | DeadLetter | ClaimedBlock)[] = [];
-    let partial: { key: string; event: { payload: Buffer } | Buffer[] }[] | undefined;
+    type Frame = { bodies: (Buffer | undefined)[]; used: ({ payload: Buffer } | Buffer[])[] };
+    let frames: Map<string, Frame> | undefined;
+    type Result = DeliveredEvent | DeadLetter | ClaimedBlock;
+    const output = new Array<Result>(rows.length);
+    let written = 0;
     for (let j = 0; j < rows.length; j++) {
       const row = rows[j];
       const data = row[1], id = row[2];
@@ -710,14 +743,14 @@ export class Queue extends LegacyQueue {
         if (m[4] && !this.decoder) throw new Error('Compressed events require a decoder');
         if (!m[4]) this.decoder?.checkSize(data);
         const payload = m[4] ? this.decoder!.decode(data) : data;
-        if (blocks) output.push(claimedBlock(id.toString(), [payload], m[1], 1, m[2] === false ? null : m[2],
-          m[3] === false ? null : m[3], m[7], m[6]));
-        else output.push({
+        if (blocks) output[written++] = claimedBlock(id.toString(), payload, m[1], 1, m[2] === false ? null : m[2],
+          m[3] === false ? null : m[3], m[7], m[6]);
+        else output[written++] = {
           eventId: id.toString(), type: m[1], payload,
           scheduledAt: m[2] === false ? null : new Date(m[2]),
           expiresAt: m[3] === false ? null : new Date(m[3]),
           attempt: 1, receipt: m[6], ackDueAt: new Date(m[7]),
-        });
+        };
         continue;
       }
       const cached = !data && m.frame ? rows.cache?.get(m.frame) : undefined;
@@ -743,7 +776,7 @@ export class Queue extends LegacyQueue {
         let bodies: Buffer[];
         const mixed = schedule || m.times;
         const project = count < n && (!(schedule || m.map) || count <= SCATTERED_ID_LIMIT);
-        m.ids = shared ? (shared.ids ??= leaseIds(ids)) : leaseIds(ids, project || !mixed ? slots : undefined);
+        const text = shared ? (shared.ids ??= leaseIds(ids)) : leaseIds(ids, project || !mixed ? slots : undefined);
         if (m.separate) {
           if (!Array.isArray(data) || data.length !== count || !data.every(Buffer.isBuffer))
             throw new Error('Invalid packet bodies');
@@ -766,6 +799,32 @@ export class Queue extends LegacyQueue {
               }
             }
             bodies = this.readBodies(wire, n, slots!, last, undefined, plain);
+          } else if (!mixed && !slots) {
+            if (text.length !== 36 * n) throw new Error('Invalid packet ID count');
+            const decoded = this.decodeBodies(wire, shared);
+            if (!blocks) {
+              const base = written;
+              if (j === 0 && n === 64) output.length = Math.min(1000, rows.length * n);
+              readFrame(decoded, n, this.decoder!, (payload, i) => {
+                output[base + i] = {
+                  eventId: text.slice(36 * i, 36 * i + 36), payload, type: m.kind, attempt: 1,
+                  scheduledAt: m.at === false ? null : new Date(m.at),
+                  expiresAt: m.ex === false ? null : new Date(m.ex),
+                  receipt: m.root + ordinals[i], ackDueAt: new Date(m.due),
+                };
+              });
+              written += n;
+              continue;
+            }
+            const hint = this.blockReads ??= { eager: 0 };
+            if (hint.eager === 0) {
+              const indexed = blockFrame(decoded, n, this.decoder!, hint);
+              output[written++] = claimedBlock(text, indexed, m.kind, 1, m.at === false ? null : m.at,
+                m.ex === false ? null : m.ex, m.due, n === 1 ? m.root + '00' : m.root);
+              continue;
+            }
+            hint.eager--;
+            bodies = this.checkedBodies(decoded);
           } else {
             const raw = this.readBodies(wire, 0, undefined, false, shared);
             if (raw.length !== n) throw new Error('Invalid packet ID count');
@@ -773,29 +832,30 @@ export class Queue extends LegacyQueue {
           }
         }
         if (mixed) {
+          if (blocks) m.ids = text;
           for (let i = 0; i < count; i++) {
             const pos = slots ? slots[i] : start + i;
             const at = schedule ? m.at + (scheduleWord(schedule, start + i) >>> 6) : m.times[pos];
             const payload = bodies[m.separate || count < n ? i : pos];
             const id = project ? i : pos;
-            if (blocks) output.push(scheduledBlock(m, payload, id, i, at));
-            else output.push({
-              eventId: m.ids.slice(36 * id, 36 * id + 36), payload, type: m.kind, attempt: 1,
+            if (blocks) output[written++] = scheduledBlock(m, payload, id, i, at);
+            else output[written++] = {
+              eventId: text.slice(36 * id, 36 * id + 36), payload, type: m.kind, attempt: 1,
               scheduledAt: new Date(at), expiresAt: m.ttl ? new Date(at + m.ttl) : null,
               receipt: m.root + ordinals[i], ackDueAt: new Date(m.due)
-            });
+            };
           }
           continue;
         }
-        if (m.ids.length !== 36 * bodies.length) throw new Error('Invalid packet ID count');
+        if (text.length !== 36 * bodies.length) throw new Error('Invalid packet ID count');
         if (blocks) {
-          output.push(claimedBlock(m.ids, bodies, m.kind, 1, m.at === false ? null : m.at,
-            m.ex === false ? null : m.ex, m.due, bodies.length === 1 ? m.root + '00' : m.root));
+          output[written++] = claimedBlock(text, bodies, m.kind, 1, m.at === false ? null : m.at,
+            m.ex === false ? null : m.ex, m.due, bodies.length === 1 ? m.root + '00' : m.root);
           continue;
         }
         for (let i = 0; i < bodies.length; i++) {
-          output.push({
-            eventId: m.ids.slice(36 * i, 36 * i + 36),
+          output[written++] = {
+            eventId: text.slice(36 * i, 36 * i + 36),
             payload: bodies[i],
             type: m.kind,
             attempt: 1,
@@ -803,12 +863,13 @@ export class Queue extends LegacyQueue {
             expiresAt: m.ex === false ? null : new Date(m.ex),
             receipt: m.root + ordinals[i],
             ackDueAt: new Date(m.due),
-          });
+          };
         }
         continue;
       }
       if (Array.isArray(data)) throw new Error('Unexpected body array');
       let payload: Buffer;
+      let frame: Frame | undefined;
       if (m.pos === false) {
         if (!data) throw new Error('Missing event body');
         if (m.enc && !this.decoder) throw new Error('Compressed events require a decoder');
@@ -820,42 +881,41 @@ export class Queue extends LegacyQueue {
         if (data) {
           if (frames.has(m.body)) throw new Error('Duplicate frame');
           const bodies = this.readBodies(data);
-          frames.set(m.body, { bodies, seen: new Set() });
+          frames.set(m.body, { bodies, used: [] });
         }
-        const frame = frames.get(m.body);
-        if (!frame || !Number.isInteger(m.pos) || !frame.bodies[m.pos] || frame.seen.has(m.pos))
+        frame = frames.get(m.body);
+        if (!frame || !Number.isInteger(m.pos) || m.pos < 0 || m.pos >= frame.bodies.length || !frame.bodies[m.pos])
           throw new Error('Invalid frame member');
-        frame.seen.add(m.pos);
-        payload = frame.bodies[m.pos];
+        // A claimed slot cannot appear twice in the same response.
+        payload = frame.bodies[m.pos]!;
+        frame.bodies[m.pos] = undefined;
       }
       if (blocks) {
-        const bodies = [payload];
-        output.push(claimedBlock(m.id, bodies, m.kind, Number(m.attempt), m.at === false ? null : m.at,
-          m.ex === false ? null : m.ex, m.due, m.receipt));
-        if (m.pos !== false) (partial ??= []).push({ key: m.body, event: bodies });
+        const bodies = frame ? [payload] : payload;
+        output[written++] = claimedBlock(m.id, bodies, m.kind, Number(m.attempt), m.at === false ? null : m.at,
+          m.ex === false ? null : m.ex, m.due, m.receipt);
+        if (Array.isArray(bodies)) frame!.used.push(bodies);
         continue;
       }
-      const event = {
-        eventId: m.id as string,
-        type: m.kind as string,
-        payload,
-        attempt: Number(m.attempt),
-        scheduledAt: m.at === false ? null : new Date(m.at),
-        expiresAt: m.ex === false ? null : new Date(m.ex),
-      };
+      const attempt = Number(m.attempt);
+      const scheduledAt = m.at === false ? null : new Date(m.at);
+      const expiresAt = m.ex === false ? null : new Date(m.ex);
       const delivered = dead
-        ? { ...event, reason: m.reason, failedAt: new Date(m.failed), worker: m.worker ?? null }
-        : { ...event, receipt: m.receipt, ackDueAt: new Date(m.due) };
-      output.push(delivered);
-      if (m.pos !== false) (partial ??= []).push({ key: m.body, event: delivered });
+        ? { eventId: m.id, type: m.kind, payload, attempt, scheduledAt, expiresAt,
+            reason: m.reason, failedAt: new Date(m.failed), worker: m.worker ?? null }
+        : { eventId: m.id, type: m.kind, payload, attempt, scheduledAt, expiresAt,
+            receipt: m.receipt, ackDueAt: new Date(m.due) };
+      output[written++] = delivered;
+      frame?.used.push(delivered);
     }
-    if (!partial) return output;
-    for (const { key, event } of partial) {
-      const f = frames!.get(key)!;
-      if (f.seen.size === f.bodies.length) continue;
-      if (Array.isArray(event)) event[0] = Buffer.from(event[0]);
-      else event.payload = Buffer.from(event.payload);
+    if (frames) for (const { bodies, used } of frames.values()) {
+      if (used.length === bodies.length) continue;
+      for (const event of used) {
+        if (Array.isArray(event)) event[0] = Buffer.from(event[0]);
+        else event.payload = Buffer.from(event.payload);
+      }
     }
+    output.length = written;
     return output;
   }
 
@@ -915,7 +975,7 @@ export class Queue extends LegacyQueue {
   ): Promise<DeliveredEvent | null> {
     if (options.readShard === undefined && this.fastSingle && this.decoder)
       return (await this.turnEvent(lane, group, null, options)).event;
-    return (await this.consumeEvents(lane, group, 1, options))[0] ?? null;
+    return (await this.claim(lane, group, 1, options))![0] ?? null;
   }
 
   async consumeEvents(
@@ -924,6 +984,11 @@ export class Queue extends LegacyQueue {
     limit: number,
     options: EventReadOptions = {}
   ): Promise<DeliveredEvent[]> {
+    // A general claim would expand the entire compact queue for one item.
+    if (limit === 1 && this.fastSingle && this.decoder && options.readShard === undefined) {
+      const { event } = await this.turnEvent(lane, group, null, options);
+      return event ? [event] : [];
+    }
     return (await this.claim(lane, group, limit, options))!;
   }
 
@@ -956,19 +1021,27 @@ export class Queue extends LegacyQueue {
     const route = subscriber(lane, group);
     const label = worker === undefined ? undefined : consumerName(worker);
     const ids = previous.length ? ClaimedBlock.receipts(previous, new Map()) : [];
-    let expected = 0;
-    for (const id of ids) expected += id[34] === '#' ? Number(id.slice(35)) : 1;
-    // Smaller reads can be coalesced with independent claims. Keep their ACK separate.
-    if (expected && limit > 64 && this.engine instanceof Engine && this.frame &&
-        ids.length <= PAGE_FRAMES && ids.every(id => id[34] === '#')) {
+    const expected = receiptCount(ids);
+    // A combined claim must run on the owner of every prior receipt.
+    const fixed = readShard ?? (this.engine instanceof Engine ? undefined : this.engine.readShard);
+    if (expected && limit > 1 && this.frame && ids.length <= PAGE_FRAMES &&
+        ids.every(id => id[34] === '#' && (this.shardCount === 1 ||
+          Number.parseInt(id.slice(0, 2), 16) % this.shardCount === fixed))) {
+      const frames = limit < 64 && this.#partial?.frames(route.lane, scheduled, true);
+      const cache = frames && frames.size ? frames : undefined;
       const rows = await this.engine.run('e:claim', {
-        ...route, ids, expected, limit, scheduled, worker: label, seed: randomUUID(), decode: true
+        ...route, ids, expected, limit, scheduled, worker: label, seed: randomUUID(), decode: true,
+        readShard: this.engine instanceof Engine ? undefined : fixed ?? 0,
+        cache: cache && Array.from(cache.keys())
       });
-      if (Array.isArray(rows)) return { acknowledged: expected, blocks: this.eventBlocks(rows) };
+      if (Array.isArray(rows)) {
+        if (cache && rows.length) Object.assign(rows, { cache });
+        return { acknowledged: expected, blocks: this.eventBlocks(rows) };
+      }
       if (Number.isInteger(rows) && rows >= 0 && rows < expected) return { acknowledged: rows, blocks: [] };
       if (rows !== -4) throw new Error('Unexpected block turn reply');
     }
-    const acknowledged = expected ? await this.engine.run('e:ack', { ...route, ids, turn: true }) : 0;
+    const acknowledged = expected ? checkedAck(await this.engine.run('e:ack', { ...route, ids, turn: true }), expected) : 0;
     if (acknowledged !== expected) return { acknowledged, blocks: [] };
     const blocks = await this.consumeEventBlocks(lane, group, limit, { scheduled, worker: label, readShard });
     return { acknowledged, blocks };
@@ -1124,12 +1197,15 @@ export class Queue extends LegacyQueue {
     if (!entries.length) return 0;
     if (batch && entries.length > 1 && packed) {
       const count = await this.engine.run('e:acks', { name, lanes, ids });
-      if (count !== -4) return count;
+      if (count !== -4) return checkedAck(count, prior.total, 'e:acks');
     }
     // Only a preflight refusal can fall back. Never replay an uncertain write.
-    if (entries.length === 1) return this.engine.run('e:ack', entries[0]);
-    // Do not regroup a refused batch.
-    const results = await Promise.allSettled(entries.map(entry => this.engine.run('e:ack', { ...entry, individual: true })));
+    if (entries.length === 1) return checkedAck(await this.engine.run('e:ack', entries[0]), prior.total);
+    // Check each lane before adding. An overcount must not hide a short ACK elsewhere.
+    const results = await Promise.allSettled(entries.map(async entry => {
+      const count = await this.engine.run('e:ack', { ...entry, individual: true });
+      return checkedAck(count, receiptCount(entry.ids));
+    }));
     let total = 0;
     const errors: unknown[] = [];
     for (const result of results) {
@@ -1638,8 +1714,16 @@ export class Queue extends LegacyQueue {
     const leaseClock = rows.pop();
     if (typeof leaseClock !== 'number' || !Number.isFinite(leaseClock)) throw new Error('Invalid claim clock');
     const events = this.unpack(rows, false) as DeliveredEvent[];
-    const deadlines = events.map((event) => leaseClock + event.ackDueAt.getTime());
-    const tickets = events.map((e) => e.receipt);
+    // Snapshot before invoking handlers, which may mutate their event objects.
+    const deadlines = new Array<number>(events.length);
+    const tickets = new Array<string>(events.length);
+    let earliest = Infinity;
+    for (let i = 0; i < events.length; i++) {
+      const event = events[i];
+      tickets[i] = event.receipt;
+      deadlines[i] = leaseClock + event.ackDueAt.getTime();
+      earliest = Math.min(earliest, deadlines[i]);
+    }
     const rejected = new Map<string, string[]>();
     const errors: unknown[] = [];
     let successes = new Array<string>(events.length);
@@ -1656,7 +1740,7 @@ export class Queue extends LegacyQueue {
     };
     const flushBeforeDeadline = () => {
       if (timer) return;
-      const remaining = Math.min(...deadlines) - performance.now();
+      const remaining = earliest - performance.now();
       if (remaining <= 1) return;
       const headroom = Math.min(1000, remaining / 4);
       timer = setTimeout(() => {
@@ -1691,11 +1775,18 @@ export class Queue extends LegacyQueue {
       }
     };
     try {
-      await Promise.all(Array.from({ length: Math.min(events.length, concurrency) }, work));
+      // A synchronous handler can drain the batch in the first call.
+      const first = work();
+      if (concurrency === 1 || next === events.length) await first;
+      else {
+        const active = [first];
+        while (active.length < concurrency && next < events.length) active.push(work());
+        await Promise.all(active);
+      }
     } finally {
       clearTimeout(timer);
     }
-    await earlyAck;
+    if (earlyAck) await earlyAck;
     if (skipped) errors.push(new Error('ACK deadline passed before starting ' + skipped + ' event handler(s)'));
     await acknowledge(earlyAck || rejected.size || skipped ? successes.filter(Boolean) : successes);
     for (const [reason, receipts] of rejected) {
@@ -1775,10 +1866,13 @@ export class Queue extends LegacyQueue {
   }
 
   protected override async maintenance(): Promise<void> {
-    await finishMaintenance<unknown>([
-      this.maintainConsumerEvents(2048),
-      this.engine.run('g:maintain', { limit: 256, background: true }),
-      this.maintainLegacy(1000),
-    ]);
+    if (!(this.engine instanceof Engine)) return this.engine.maintainAssigned();
+    const due = await this.engine.maintenanceDue();
+    if (!due) return;
+    const tasks: Promise<unknown>[] = [];
+    if (due & 1) tasks.push(this.maintainConsumerEvents(2048));
+    if (due & 2) tasks.push(this.engine.run('g:maintain', { limit: 256, background: true }));
+    if (due & 4) tasks.push(this.maintainLegacy(1000));
+    await finishMaintenance(tasks);
   }
 }

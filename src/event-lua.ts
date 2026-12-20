@@ -6,7 +6,7 @@ import { EVENT_PAGE_BYTES, PAGE_FRAMES } from './events.js';
 import { MAX_FANOUT } from './fanout.js';
 import { dispatchLua } from './dispatch-lua.js';
 import { jointLua } from './joint-lua.js';
-import { frameLua, packetLua } from './packet-lua.js';
+import { frameLua, leaseLua, packetLua } from './packet-lua.js';
 import { publicationChecks, publicationDigests } from './publication-lua.js';
 
 const hexDigits = Array.from({ length: 255 }, (_, i) => "'" + (i + 1).toString(16).padStart(2, '0') + "'").join(',');
@@ -14,13 +14,64 @@ const hexDigits = Array.from({ length: 255 }, (_, i) => "'" + (i + 1).toString(1
 // Settle ordinary live receipts before building the claim and packet helpers.
 export const sharedAck = String.raw`
 -- The last ACK also runs idle(), which deletes state or schedules history expiry.
-local function canRelease(ok)
+local eventState={}
+function eventState.canRelease(ok)
     return ok('HDEL',S,'x') and ok('HDEL',B,'x') and ok('ZREM',T,'x')
         and ok('HLEN',B) and ok('ZCARD',H) and ok('DEL',S)
         and (p.persist or (ok('PEXPIREAT',S,now) and ok('PEXPIREAT',H,now) and ok('ZREVRANGE',H,0,0)))
 end
+function eventState.canSettle(ok,sweeps)
+    return eventState.canRelease(ok) and ok('HGET',S,'x') and ok('HGET',C,'x')
+        and ok('HSET',S,'x','x') and ok('HINCRBY',S,'x',1)
+        and ok('ZADD',D,0,'x') and ok('ZADD',T,0,'x') and ok('ZADD',H,0,'x')
+        and ok('ZREM',R,'x') and ok('ZADD',R,0,'x')
+        and (not sweeps or (ok('ZREM',H,'x') and ok('ZRANGEBYSCORE',T,'-inf',now)
+            and ok('ZRANGEBYSCORE',H,'-inf',now)))
+end
+if A then
+    function eventState.canDispatch(ok)
+        return ok('ZADD',A,0,'x') and ok('ZREM',A,'x')
+            and ok('ZRANGEBYSCORE',A,'-inf',now) and ok('DEL',A)
+    end
+end
+if op=='e:stats' then
+    function eventState.stats()
+        local function logical(index,key)
+            return call('ZCARD',index)+tonumber(call('HGET',S,key) or 0)
+        end
+        return encode({ready=logical(R,'ready'),dead=call('ZCARD',D),bodies=call('HLEN',B),
+            history=logical(H,'history'),timers=logical(T,'timers'),legacyBodies=call('HLEN',LB),
+            legacyHistory=call('ZCARD',LR)})
+    end
+end
+
+-- A retained history need not slow empty polls. Check the shard gate and
+-- compact queue before skipping coordination, expansion and quota setup.
+local emptyClaim=op=='e:claim' and p.limit>1 and not p.previous and not p.ids and redis.pcall('ZCARD',R)==0
+if (emptyClaim or op=='e:stats' or op=='e:sweep') and not p.rev and not p.ticket
+    and not p.blocked and not p.coalesced and (not p.layout or call('HGET',G,'#gate')==p.layout) then
+    singleRoute=call('HGET',F,'p')
+    local ok=redis.acl_check_cmd
+    if not singleRoute and ok('HGET',S,'#bin') and (not A or eventState.canDispatch(ok)) then
+        local bin=call('HGET',S,'#bin')
+        if bin and bin~='2' then return redis.error_reply('ERR unsupported ID layout') end
+        if op=='e:stats' then return eventState.stats() end
+        if eventState.canSettle(ok,true)
+            and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+            and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
+            if op=='e:sweep' then return 0 end
+            -- Missing permissions fall back to the normal claim checks.
+            if ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
+                and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x') then
+                local gid=call('HGET',C,'n:'..p.lane..':'..p.name)
+                if not gid or not call('HGET',C,'g:'..gid) then return redis.error_reply('ERR unknown consumer group') end
+                return p.probe and -11 or {}
+            end
+        end
+    end
+end
 -- Expanded signatures hold a 43-byte digest followed by receipt UUIDs.
-local ackRecords={}
+local ackRecords=eventState
 function ackRecords.drop(id,key,record,k,token)
     local fields={key,'e:'..id}
     if token then fields[3]='d:'..k; fields[4]='t:'..token end
@@ -55,7 +106,7 @@ local function ackShared(token,gid)
             local v=decode(string.sub(a[3],45))
             if v[6] or v[7]~=token or v[8]<=now or v[1]..':'..id~=k then return end
             local grace=v[10] or 0
-            if not gid and (not canRelease(ok) or (grace>0 and not (ok('HSET',S,'x','x') and ok('ZADD',H,0,'x')))) then
+            if not gid and (not eventState.canRelease(ok) or (grace>0 and not (ok('HSET',S,'x','x') and ok('ZADD',H,0,'x')))) then
                 return redis.error_reply('NOPERM delivery permissions required')
             end
             ackRecords.single(k,id,key,string.sub(a[3],1,43),token,grace)
@@ -72,7 +123,7 @@ local function ackShared(token,gid)
                 if not e.parent and not e.pos and e.body==id and e.refs and (e.refs>1 or (e.refs==1 and e.grace==0)) then refs=e.refs end
             end
             if refs and refs>=1 and refs<=64 then
-                if not gid and (not canRelease(ok) or (refs>1 and not ok('HSET',S,'x','x'))) then
+                if not gid and (not eventState.canRelease(ok) or (refs>1 and not ok('HSET',S,'x','x'))) then
                     return redis.error_reply('NOPERM delivery permissions required')
                 end
                 if refs>1 then
@@ -101,6 +152,7 @@ end
 // All index changes, quota charges and state transitions run in one slot.
 // S contains metadata only; B owns each body or compressed frame exactly once.
 export const eventLua = String.raw`
+local canSettle=eventState.canSettle
 if p.denied and ((op=='e:ready' and #p.lanes==0)
     or (op=='e:pages' and not p.ids and #p.scan==0)) then
     if not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
@@ -215,8 +267,7 @@ end
 if not redis.acl_check_cmd('HGET',S,'#bin') or (op=='e:pack' and not redis.acl_check_cmd('HLEN',S)) then
     return redis.error_reply('NOPERM state read permissions required')
 end
-if A and not (redis.acl_check_cmd('ZADD',A,0,'x') and redis.acl_check_cmd('ZREM',A,'x')
-    and redis.acl_check_cmd('ZRANGEBYSCORE',A,'-inf',now) and redis.acl_check_cmd('DEL',A)) then
+if A and not eventState.canDispatch(redis.acl_check_cmd) then
     return redis.error_reply('NOPERM active lane index permissions required')
 end
 local function ts(t) return string.format('%016.0f',math.max(0,t)) end
@@ -266,14 +317,6 @@ local function shortage()
         if redis.acl_check_cmd('HSET',G,'#refill',now) then call('HSET',G,'#refill',now) end
     end
     return -7
-end
-local function canSettle(ok,sweeps)
-    return canRelease(ok) and ok('HGET',S,'x') and ok('HGET',C,'x')
-        and ok('HSET',S,'x','x') and ok('HINCRBY',S,'x',1)
-        and ok('ZADD',D,0,'x') and ok('ZADD',T,0,'x') and ok('ZADD',H,0,'x')
-        and ok('ZREM',R,'x') and ok('ZADD',R,0,'x')
-        and (not sweeps or (ok('ZREM',H,'x') and ok('ZRANGEBYSCORE',T,'-inf',now)
-            and ok('ZRANGEBYSCORE',H,'-inf',now)))
 end
 -- With no overdue timers, a new shared delivery needs only a lease and a charge.
 local firstDue,firstGroup,layout
@@ -334,11 +377,16 @@ if op=='e:claim' and p.limit==1 and p.decode and (not p.previous or string.byte(
     end
 end
 
+local counters
 if layout==nil then
-    layout=call('HGET',S,'#bin')
+    if op=='e:pack' and redis.acl_check_cmd('HMGET',S,'seq') then
+        counters=call('HMGET',S,'seq','ready','timers','history','#bin')
+        layout=counters[5]
+    else layout=call('HGET',S,'#bin') end
     if layout and layout~='2' then return err('unsupported ID layout') end
 end
 if firstDue and not firstDue[1] and not p.previous then return {} end
+if op=='e:stats' then return eventState.stats() end
 local rawIds=layout=='2' or (not layout and op=='e:pack' and not p.separate and call('HLEN',S)==0)
 local function skey(id)
     if not rawIds then return 's:'..id end
@@ -347,6 +395,221 @@ local function skey(id)
         tonumber(d,16),tonumber(e,16),tonumber(f,16))
 end
 
+local lastSignal,lastDue,requeued
+local function signal(lane,at,due)
+    if not A or not lane then return end
+    local hint=(at and '1' or '0')..lane
+    due=math.max(now,due)
+    if op=='e:fail' and hint==lastSignal and due>=lastDue then return end
+    call('ZADD',A,'LT',due,hint)
+    lastSignal,lastDue=hint,due
+end
+local share,routing,recipients,rememberRoute
+local publishedRoute,remembered
+if op=='e:publish' or op=='e:pack' or op=='e:prime' or op=='e:renew' then
+    -- Store each payload once. Register all matching subscribers in three commands.
+    function share(id,sig,e,dest,due,order)
+        -- Shared header: #, subscriber count, body UUID, then [type, schedule, expiry, codec].
+        local compact=not e.pos and not e.lane and e.grace==0 and e.body==id
+        local value=compact and '#'..string.char(#dest)..id..encode({e.kind,e.at,e.ex,e.enc or false}) or encode(e)
+        local fields={skey(id),sig,'e:'..id,value}
+        local entries,timers={},e.ex and {}
+        local suffix=(e.at and '1|' or '0|')..stampMs(due)..':'..order
+        local v='r'..suffix
+        for i,gid in ipairs(dest) do
+            local k=row(gid,id)
+            local j=i*2
+            fields[j+3]='d:'..k; fields[j+4]=v
+            entries[j-1]=0; entries[j]=gid..'|'..suffix..':'..id
+            if timers then timers[j-1]=e.ex; timers[j]=k end
+        end
+        call('HSET',S,unpack(fields))
+        if timers then call('ZADD',T,unpack(timers)) end
+        call('ZADD',R,unpack(entries))
+        signal(e.lane,e.at,due)
+    end
+    local function matches(filters,kind)
+        for _,f in ipairs(filters) do
+            if f=='*' or kind==f or (string.sub(f,-2)=='.*' and string.sub(kind,1,#f-1)==string.sub(f,1,-2)) then
+                return true
+            end
+        end
+        return false
+    end
+    -- Membership and filter edits replace the snapshot in the same script.
+    local function filterLists(lane)
+        local ids=config('a:'..lane) or {}
+        local filters,common,entries={},true,0
+        local raw
+        if #ids>=2 and #ids<=${MAX_FANOUT} and redis.acl_check_cmd('HMGET',C,'x') then
+            local keys={}
+            for i,gid in ipairs(ids) do keys[i]='f:'..gid end
+            raw=call('HMGET',C,unpack(keys))
+        end
+        for i,gid in ipairs(ids) do
+            local row=filtersFor(gid,raw and raw[i])
+            filters[i]=row
+            entries=entries+#row
+            if common and i>1 then
+                if #row~=#filters[1] then common=false
+                else
+                    for j,f in ipairs(row) do if f~=filters[1][j] then common=false; break end end
+                end
+            end
+        end
+        if common then return {ids,filters[1] or {}},#(filters[1] or {}) end
+        return {ids,{},filters},entries
+    end
+    function routing(lane,stored)
+        local route
+        if stored==nil then route=config('route:'..lane)
+        elseif stored then route=decode(stored) end
+        if route then return route end
+        local filters,n=filterLists(lane)
+        if p.validateOnly or #filters[1]==0 or #filters[1]>${MAX_FANOUT} then return filters end
+        if n<=64 then return filters,filters end
+        return {recent={},lists=filters}
+    end
+    local function selected(route,kind)
+        if not route[3] then return matches(route[2],kind) and route[1] or {} end
+        local dest={}
+        for i,filters in ipairs(route[3]) do
+            if matches(filters,kind) then dest[#dest+1]=route[1][i] end
+        end
+        return dest
+    end
+    -- For wide filters, cache only sixteen concrete matches. Quotas and pauses stay live.
+    function recipients(route,kind,lane)
+        local recent=route.recent
+        if not recent then return selected(route,kind) end
+        for _,entry in ipairs(recent) do
+            if entry[1]==kind then return entry[2] end
+        end
+        route.lists=route.lists or filterLists(lane)
+        local dest=selected(route.lists,kind)
+        if #dest>0 and not p.validateOnly then
+            if #recent>=16 then table.remove(recent,1) end
+            recent[#recent+1]={kind,dest}
+            route.update={recent=recent}
+        end
+        return dest
+    end
+    function rememberRoute(lane,route)
+        if route and redis.acl_check_cmd('HSET',C,'x','x') then configure('route:'..lane,route) end
+    end
+    ${primeSingle}
+end
+${publicationChecks}
+-- Only publication can change the body count between preflight and wake.
+local publicationBodies
+-- These probes also prove whether the publication sweep has any work.
+local dueWork=false
+local function dueError(key)
+    local head=redis.pcall('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)
+    if head.err then return head end
+    if head[1] then dueWork=true end
+end
+local function eventKeysError(sweep,ttl)
+    publicationBodies=redis.pcall('HLEN',B)
+    if type(publicationBodies)=='table' then return publicationBodies end
+    return keyError('ZCARD',R)
+        or (not sweep and ttl and keyError('ZCARD',T))
+        or (sweep and (dueError(T) or dueError(H) or keyError('ZCARD',D)))
+        or (A and keyError('ZCARD',A))
+end
+local function packetCounters()
+    if counters then return unpack(counters,1,4) end
+    if redis.acl_check_cmd('HMGET',S,'seq') then
+        return unpack(call('HMGET',S,'seq','ready','timers','history'))
+    end
+    return call('HGET',S,'seq'),call('HGET',S,'ready'),call('HGET',S,'timers'),call('HGET',S,'history')
+end
+if op=='e:publish' and #p.items==1 and not p.validateOnly then
+    local ok=redis.acl_check_cmd
+    if not (ok('HSET',S,'x','x') and ok('HSET',B,'x','x') and ok('HINCRBY',S,'seq',1)
+        and ok('ZADD',R,0,'x') and (not p.ttl or ok('ZADD',T,0,'x'))
+        and ok('PERSIST',S) and ok('PERSIST',H)) then
+        return redis.error_reply('NOPERM publication permissions required')
+    end
+end
+if op=='e:publish' and not p.validateOnly and #p.items==1 and not A and not p.packed then
+    local x=p.items[1]
+    local id=x[1]
+    publishedRoute,remembered=routing(p.lane)
+    local dest=recipients(publishedRoute,x[3],p.lane)
+    local sigKey=skey(id)
+    if #dest>0 and #dest<=64 and call('HEXISTS',S,sigKey)==0 then
+        local gid=dest[1]
+        local invalid=eventKeysError(false,p.ttl)
+        if invalid then return invalid end
+        if not canPublish(p.lane) then return err('lane closed to publishing') end
+        local serial=redis.pcall('HINCRBY',S,'seq',1)
+        if type(serial)=='table' then return serial end
+        rememberRoute(p.lane,remembered or publishedRoute.update)
+        wake(B,S,H,nil,publicationBodies)
+        local due=x[4] or now
+        local ex=p.ttl and due+p.ttl or false
+        call('HSET',B,id,body(1))
+        if #dest>1 then
+            share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7]},dest,due,ts(serial)..'0001')
+        else
+            local order=stampMs(due)..':'..ts(serial)..'0001'
+            local a={gid,x[3],x[4],ex,x[7],order}
+            if p.grace>0 then a[7]=false; a[8]=false; a[9]=false; a[10]=p.grace end
+            call('HSET',S,sigKey,x[2]..'!'..encode(a))
+            call('ZADD',R,0,prefix(gid,x[4])..order..':'..id)
+            if ex then call('ZADD',T,ex,row(gid,id)) end
+        end
+        return {1}
+    end
+end
+
+-- Wide packets keep one JSON object. Literal newlines isolate the member map
+-- and each lease. Encoded names and worker strings cannot contain those bytes.
+local wide='{\n"lane":"'
+local groupStart=',\n"groups":'
+local packetOps
+${leaseLua}
+-- A request for one complete frame can return before constructing the retry,
+-- sparse delivery and publication helpers. A short/partial frame still uses
+-- the ordinary page loop, with the same first candidate and timer snapshot.
+local firstPacket,firstPolicy,firstLimit
+if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64
+    and not p.previous and not p.ids then
+    local ok=redis.acl_check_cmd
+    if canSettle(ok,true) and ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
+        and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')
+        and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+        and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
+        firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
+        firstPolicy=firstGroup and call('HGET',C,'g:'..firstGroup)
+        if not firstPolicy then return err('unknown consumer group') end
+        local pre='['..prefix(firstGroup,p.scheduled)
+        firstDue=call('ZRANGEBYLEX',R,pre,pre..stampMs(now)..'~','LIMIT',0,1)
+        local entry=firstDue[1]
+        if not entry then return {} end
+        if string.byte(entry,-37)==64 then
+            local key=string.sub(entry,-37)
+            firstPacket=call('HGET',S,'P:'..key)
+            if firstPacket and string.byte(firstPacket,2)==p.limit then
+                local g=decode(firstPolicy)
+                local open,policy=activePolicy(g,firstPolicy)
+                if not open then return {} end
+                local n=allowance(p.lane,available(g,p.limit))
+                if n==0 then return needsCredit and shortage() or {} end
+                firstLimit=n
+                if n==p.limit then
+                    local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
+                    local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,n,nil,root)
+                    if reply then
+                        chargeClaim(firstGroup,g,policy,n)
+                        return {reply}
+                    end
+                end
+            end
+        end
+    end
+end
 -- Reuse the hexadecimal byte strings within a page of UUIDs.
 local hex
 local function textId(raw)
@@ -375,10 +638,6 @@ local function unpackTimes(f)
     end
     return times
 end
--- Wide packets keep one JSON object. Literal newlines isolate the member map
--- and each lease. Encoded names and worker strings cannot contain those bytes.
-local wide='{\n"lane":"'
-local groupStart=',\n"groups":'
 -- A literal tab marks the completion mask at the start of each partial lease.
 local function masks(part)
     return '\t{"lo":'..(part.lo or 0)..',"hi":'..(part.hi or 0)..','
@@ -596,15 +855,6 @@ local function field(k,d)
     if d.kind then return 'e:'..d.id end
     return 'd:'..k
 end
-local lastSignal,lastDue,requeued
-local function signal(lane,at,due)
-    if not A or not lane then return end
-    local hint=(at and '1' or '0')..lane
-    due=math.max(now,due)
-    if op=='e:fail' and hint==lastSignal and due>=lastDue then return end
-    call('ZADD',A,'LT',due,hint)
-    lastSignal,lastDue=hint,due
-end
 local function ready(k,d,e,due,seq,sig)
     -- Retry and redrive can add an earlier head without advancing the publish sequence.
     if not requeued and (seq=='retry' or seq=='redrive') then
@@ -618,161 +868,6 @@ local function ready(k,d,e,due,seq,sig)
     call('ZADD',R,0,d.key)
     signal(e.lane,e.at,due)
     if e.ex then call('ZADD',T,e.ex,k) end
-end
--- Store each payload once. Register all matching subscribers in three commands.
-local function share(id,sig,e,dest,due,order)
-    -- Shared header: #, subscriber count, body UUID, then [type, schedule, expiry, codec].
-    local compact=not e.pos and not e.lane and e.grace==0 and e.body==id
-    local value=compact and '#'..string.char(#dest)..id..encode({e.kind,e.at,e.ex,e.enc or false}) or encode(e)
-    local fields={skey(id),sig,'e:'..id,value}
-    local entries,timers={},e.ex and {}
-    local suffix=(e.at and '1|' or '0|')..stampMs(due)..':'..order
-    local v='r'..suffix
-    for i,gid in ipairs(dest) do
-        local k=row(gid,id)
-        local j=i*2
-        fields[j+3]='d:'..k; fields[j+4]=v
-        entries[j-1]=0; entries[j]=gid..'|'..suffix..':'..id
-        if timers then timers[j-1]=e.ex; timers[j]=k end
-    end
-    call('HSET',S,unpack(fields))
-    if timers then call('ZADD',T,unpack(timers)) end
-    call('ZADD',R,unpack(entries))
-    signal(e.lane,e.at,due)
-end
-local function matches(filters,kind)
-    for _,f in ipairs(filters) do
-        if f=='*' or kind==f or (string.sub(f,-2)=='.*' and string.sub(kind,1,#f-1)==string.sub(f,1,-2)) then
-            return true
-        end
-    end
-    return false
-end
--- Membership and filter edits replace the snapshot in the same script.
-local function filterLists(lane)
-    local ids=config('a:'..lane) or {}
-    local filters,common,entries={},true,0
-    local raw
-    if #ids>=2 and #ids<=${MAX_FANOUT} and redis.acl_check_cmd('HMGET',C,'x') then
-        local keys={}
-        for i,gid in ipairs(ids) do keys[i]='f:'..gid end
-        raw=call('HMGET',C,unpack(keys))
-    end
-    for i,gid in ipairs(ids) do
-        local row=filtersFor(gid,raw and raw[i])
-        filters[i]=row
-        entries=entries+#row
-        if common and i>1 then
-            if #row~=#filters[1] then common=false
-            else
-                for j,f in ipairs(row) do if f~=filters[1][j] then common=false; break end end
-            end
-        end
-    end
-    if common then return {ids,filters[1] or {}},#(filters[1] or {}) end
-    return {ids,{},filters},entries
-end
-local function routing(lane,stored)
-    local route
-    if stored==nil then route=config('route:'..lane)
-    elseif stored then route=decode(stored) end
-    if route then return route end
-    local filters,n=filterLists(lane)
-    if p.validateOnly or #filters[1]==0 or #filters[1]>${MAX_FANOUT} then return filters end
-    if n<=64 then return filters,filters end
-    return {recent={},lists=filters}
-end
-local function selected(route,kind)
-    if not route[3] then return matches(route[2],kind) and route[1] or {} end
-    local dest={}
-    for i,filters in ipairs(route[3]) do
-        if matches(filters,kind) then dest[#dest+1]=route[1][i] end
-    end
-    return dest
-end
--- For wide filters, cache only sixteen concrete matches. Quotas and pauses stay live.
-local function recipients(route,kind,lane)
-    local recent=route.recent
-    if not recent then return selected(route,kind) end
-    for _,entry in ipairs(recent) do
-        if entry[1]==kind then return entry[2] end
-    end
-    route.lists=route.lists or filterLists(lane)
-    local dest=selected(route.lists,kind)
-    if #dest>0 and not p.validateOnly then
-        if #recent>=16 then table.remove(recent,1) end
-        recent[#recent+1]={kind,dest}
-        route.update={recent=recent}
-    end
-    return dest
-end
-local function rememberRoute(lane,route)
-    if route and redis.acl_check_cmd('HSET',C,'x','x') then configure('route:'..lane,route) end
-end
-local publishedRoute,remembered
-${primeSingle}
-${publicationChecks}
--- Only publication can change the body count between preflight and wake.
-local publicationBodies
--- These probes also prove whether the publication sweep has any work.
-local dueWork=false
-local function dueError(key)
-    local head=redis.pcall('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)
-    if head.err then return head end
-    if head[1] then dueWork=true end
-end
-local function eventKeysError(sweep,ttl)
-    publicationBodies=redis.pcall('HLEN',B)
-    if type(publicationBodies)=='table' then return publicationBodies end
-    return keyError('ZCARD',R)
-        or (not sweep and ttl and keyError('ZCARD',T))
-        or (sweep and (dueError(T) or dueError(H) or keyError('ZCARD',D)))
-        or (A and keyError('ZCARD',A))
-end
-local function packetCounters()
-    if redis.acl_check_cmd('HMGET',S,'seq') then
-        return unpack(call('HMGET',S,'seq','ready','timers','history'))
-    end
-    return call('HGET',S,'seq'),call('HGET',S,'ready'),call('HGET',S,'timers'),call('HGET',S,'history')
-end
-if op=='e:publish' and #p.items==1 and not p.validateOnly then
-    local ok=redis.acl_check_cmd
-    if not (ok('HSET',S,'x','x') and ok('HSET',B,'x','x') and ok('HINCRBY',S,'seq',1)
-        and ok('ZADD',R,0,'x') and (not p.ttl or ok('ZADD',T,0,'x'))
-        and ok('PERSIST',S) and ok('PERSIST',H)) then
-        return redis.error_reply('NOPERM publication permissions required')
-    end
-end
-if op=='e:publish' and not p.validateOnly and #p.items==1 and not A and not p.packed then
-    local x=p.items[1]
-    local id=x[1]
-    publishedRoute,remembered=routing(p.lane)
-    local dest=recipients(publishedRoute,x[3],p.lane)
-    local sigKey=skey(id)
-    if #dest>0 and #dest<=64 and call('HEXISTS',S,sigKey)==0 then
-        local gid=dest[1]
-        local invalid=eventKeysError(false,p.ttl)
-        if invalid then return invalid end
-        if not canPublish(p.lane) then return err('lane closed to publishing') end
-        local serial=redis.pcall('HINCRBY',S,'seq',1)
-        if type(serial)=='table' then return serial end
-        rememberRoute(p.lane,remembered or publishedRoute.update)
-        wake(B,S,H,nil,publicationBodies)
-        local due=x[4] or now
-        local ex=p.ttl and due+p.ttl or false
-        call('HSET',B,id,body(1))
-        if #dest>1 then
-            share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7]},dest,due,ts(serial)..'0001')
-        else
-            local order=stampMs(due)..':'..ts(serial)..'0001'
-            local a={gid,x[3],x[4],ex,x[7],order}
-            if p.grace>0 then a[7]=false; a[8]=false; a[9]=false; a[10]=p.grace end
-            call('HSET',S,sigKey,x[2]..'!'..encode(a))
-            call('ZADD',R,0,prefix(gid,x[4])..order..':'..id)
-            if ex then call('ZADD',T,ex,row(gid,id)) end
-        end
-        return {1}
-    end
 end
 -- A retired packet keeps its 32-byte digest in binary until a duplicate needs it.
 local function forget(id,record)
@@ -887,7 +982,7 @@ if op=='e:ack' and #p.ids==1 and string.byte(p.ids[1],15)==52 then
     if d and e and d.gid==gid and d.state=='i' and d.receipt==token and d.due>now
         and not e.parent and not e.pos and e.body==id then
         local ok=redis.acl_check_cmd
-        if not canRelease(ok) or ((e.refs>1 or e.grace>0) and not ok('HSET',S,'x','x'))
+        if not eventState.canRelease(ok) or ((e.refs>1 or e.grace>0) and not ok('HSET',S,'x','x'))
             or (e.refs==1 and e.grace>0 and not ok('ZADD',H,0,'x')) then
             return redis.error_reply('NOPERM delivery permissions required')
         end
@@ -937,7 +1032,7 @@ local function expire(k,d,e,g)
 end
 
 -- Keep full-frame reads and ACKs independent of retry, sweep and joint helpers.
-local packetOps,digests
+local digests
 ${publicationDigests}
 ${frameLua}
 -- Keep the packet factory within Lua's captured variable limit.
@@ -955,7 +1050,7 @@ packets=function(writing)
         settleMany=settleMany,
         replay=replay,dispatch=dispatch,readPages=readPages,settlePages=settlePages,joint=readJoint,jointAck=jointAck,
         availableInPacket=availableInPacket,fitPacket=fitPacket,
-        logical=logical,forgetHistory=forgetHistory,forgetExpired=forgetExpired,packetKey=packetKey,packetSlot=packetSlot,packetDigest=packetDigest,
+        forgetHistory=forgetHistory,forgetExpired=forgetExpired,packetKey=packetKey,packetSlot=packetSlot,packetDigest=packetDigest,
         expiredDelivery=expiredDelivery,discardExpired=discardExpired,ticket=ticket,settleLoaded=settleLoaded,claimPacket=claimPacket,expirePacket=expirePacket,
         claimSparse=claimSparse,finishSparse=finishSparse}
     return packetOps
@@ -1012,18 +1107,12 @@ if op=='e:sweep' or (op=='e:dead' and not p.keys) then
     end
 end
 if op=='e:sweep' then return sweep(p.limit,true) end
-if op=='e:stats' then
-    return encode({ready=packets().logical(R,'ready'),dead=call('ZCARD',D),bodies=call('HLEN',B),
-        history=packets().logical(H,'history'),timers=packets().logical(T,'timers'),legacyBodies=call('HLEN',LB),
-        legacyHistory=call('ZCARD',LR)})
-end
-
 -- Check permissions before an ACK, a sweep or a claim can mutate any packet.
 local pageRead=op=='e:pages'
 local jointOp=op=='e:joint' or op=='e:jointAck' or op=='e:dispatch' or pageRead or op=='e:acks'
 local deadOp=op=='e:discard' or op=='e:redrive'
 local discover=op=='e:ready'
-if discover or jointOp or deadOp or op=='e:claim' or op=='e:ack' or op=='e:fail' then
+if discover or jointOp or deadOp or (op=='e:claim' and not firstPolicy) or op=='e:ack' or op=='e:fail' then
     local ok=redis.acl_check_cmd
     if op=='e:joint' and p.coalesced and not (ok('HMGET',C,'x') and ok('HMGET',G,'x')
         and ok('HSET',C,'x','x') and ok('HSET',G,'x','x')) then return -4 end
@@ -1449,9 +1538,10 @@ if op=='e:pack' then
             local extra,timers=addPackets(dest,ts(tonumber(seq)+1),keys,true)
             if extra then
                 -- No intervening counter edits in the guarded write. Persist one absolute update.
-                if extra>0 and timers>0 and #seq<14 and #(readyCount or '')<14 and #(timerCount or '')<14 then
-                    call('HSET',S,'seq',tonumber(seq)+1,'ready',tonumber(readyCount or 0)+extra,
-                        'timers',tonumber(timerCount or 0)+timers)
+                if extra>0 and #seq<14 and #(readyCount or '')<14 and (timers==0 or #(timerCount or '')<14) then
+                    local nextSeq,nextReady=tonumber(seq)+1,tonumber(readyCount or 0)+extra
+                    if timers==0 then call('HSET',S,'seq',nextSeq,'ready',nextReady)
+                    else call('HSET',S,'seq',nextSeq,'ready',nextReady,'timers',tonumber(timerCount or 0)+timers) end
                     if dueWork then sweep(math.min(128,count)) end
                     return settle(1)
                 end
@@ -1461,8 +1551,10 @@ if op=='e:pack' then
             if p.routes then return 0 end
         end
     end
-    local old=call('HMGET',S,unpack(keys))
-    for index=1,count do
+    -- Only a new binary layout proves the state hash (including retained IDs) is empty.
+    local fresh=rawIds and not layout and redis.acl_check_cmd('HMGET',S,'x')
+    local old=not fresh and call('HMGET',S,unpack(keys))
+    for index=1,old and count or 0 do
         if old[index] then
             if p.restore then return 0 end
             if index==1 and old[count] and rawIds and p.validateOnly and not p.frames
@@ -1646,7 +1738,7 @@ if op=='e:publish' then
 end
 
 local gid=firstGroup or call('HGET',C,'n:'..p.lane..':'..p.name)
-local raw=gid and call('HGET',C,'g:'..gid)
+local raw=firstPolicy or gid and call('HGET',C,'g:'..gid)
 if not raw then return err('unknown consumer group') end
 -- Full-range receipts carry their deadline. Only individual ACKs need the retry policy.
 local g=op~='e:ack' and decode(raw)
@@ -1659,8 +1751,8 @@ local function emit(out,d,e,data)
 end
 if op=='e:claim' then
     local ok=redis.acl_check_cmd
-    if (g.capacity and not ok('HSET',C,'x','x'))
-        or (not (ok('HMGET',G,'x') and ok('HSET',G,'x','x')) and #bindings(p.lane)>0) then
+    if not firstPolicy and ((g.capacity and not ok('HSET',C,'x','x'))
+        or (not (ok('HMGET',G,'x') and ok('HSET',G,'x','x')) and #bindings(p.lane)>0)) then
         return redis.error_reply('NOPERM quota permissions required')
     end
     if p.ids then
@@ -1699,7 +1791,7 @@ if op=='e:claim' then
         head=call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,1)
         if #head==0 then return {} end
     end
-    local n=allowance(p.lane,available(g,p.limit))
+    local n=firstLimit or allowance(p.lane,available(g,p.limit))
     if n==0 then
         if needsCredit and (head or call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,1)[1]) then
             return shortage()
@@ -1761,8 +1853,9 @@ if op=='e:claim' then
     end
     -- Retry once if expired records hid a due event.
     local expanded=0
-    -- A 512-event claim often needs only eight entries in the ready index.
-    local first=(p.layout or rawIds) and p.decode and n>=128 and 0 or 1
+    -- Even a small claim can fit in one packet. Avoid reading a full page of
+    -- headers for it. The next pass covers short packets and single events.
+    local first=p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
     for page=first,2 do
         local limit=page==0 and math.ceil(n/64) or (page==2 and claimed==0) and 64 or n-claimed
         -- Estimate the remaining packets from page zero, then fall back to singles.
@@ -1804,7 +1897,8 @@ if op=='e:claim' then
             if claimed>=n then break end
             if string.sub(key,-37,-37)=='@' then
                 local body=string.sub(key,-37)
-                local raw=records and records[i] or call('HGET',S,'P:'..body)
+                local raw=firstPacket or records and records[i] or call('HGET',S,'P:'..body)
+                firstPacket=nil
                 local t=token()
                 local root=string.sub(t,1,14)..'8'..string.sub(t,16,34)
                 local reply,count,size
@@ -1932,10 +2026,10 @@ if op=='e:dead' then
 end
 if op=='e:ack' or op=='e:fail' then
     local done=0
-    if op=='e:ack' and #p.ids>1 and #p.ids<=${PAGE_FRAMES} and string.byte(p.ids[1],35)==35 then
-        local n=settleBlocks(gid)
+    if op=='e:ack' and (#p.ids>1 or rawIds) and #p.ids<=${PAGE_FRAMES} and string.byte(p.ids[1],35)==35 then
+        local n=settleBlocks(gid,#p.ids==1)
         if n then
-            sweep(math.min(#p.ids,128))
+            if #p.ids>1 then sweep(math.min(#p.ids,128)) end
             return n
         end
     end

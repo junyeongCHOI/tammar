@@ -9,6 +9,7 @@ interface Binding {
   routeId(id: string, shards: number): number;
   packMany(...ids: readonly string[]): Buffer;
   uniqueVector(bytes: Buffer): boolean;
+  eventSignature?(prefix: string, payload: Buffer): string;
   sha256Frames?(count: number, clock: boolean | Float64Array, prefixes: Buffer, ...frames: Buffer[]): Buffer;
   unpackIds(bytes: Buffer): string;
 }
@@ -20,6 +21,7 @@ export const native: Binding | undefined = (() => {
     const addon = createRequire(import.meta.url)('./tammar-zstd.node');
     const api = ['compress', 'decompress', 'packMany', 'unpackIds', 'receiptFlags', 'routeId', 'uniqueVector'];
     if (addon.supportsFavorSpeed === true && api.every(key => typeof addon[key] === 'function') &&
+        (addon.eventSignature === undefined || typeof addon.eventSignature === 'function') &&
         (addon.sha256Frames === undefined || typeof addon.sha256Frames === 'function')) return addon;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;

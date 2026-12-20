@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { Readable, Transform, Writable } from 'node:stream';
 import { finished, pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createGunzip, createGzip } from 'node:zlib';
-import { archiveHeader, archiveSource, bundleMagic, defaultMaxPageBytes, encodePage, pageMagic,
+import { promisify } from 'node:util';
+import { createGunzip, createGzip, gzip } from 'node:zlib';
+import { ArchivePageLimitError, archiveHeader, archiveSource, bundleMagic, defaultMaxPageBytes, encodePage, pageMagic,
   validatePageLimit } from './archive-format.js';
 
 export { readArchivePage, type ArchiveReadPage } from './archive-format.js';
@@ -142,6 +143,7 @@ const PAGE_PATH = /^(?:group|dlq|bundle)\/[a-f0-9]{64}\/[a-f0-9]{64}\.tma\.gz$/;
 const SHA256 = /^[A-Za-z0-9+/]{43}=$/;
 const ETAG = /^"[^"\r\n]+"$/;
 const WRITE_ATTEMPTS = 3;
+const zip = promisify(gzip);
 
 let commands: Promise<S3Commands> | undefined;
 function s3Commands(): Promise<S3Commands> {
@@ -198,6 +200,38 @@ function hashStream(max: number) {
   return { stream, length: () => size, checksum: () => hash.digest('base64') };
 }
 
+export class ArchiveIntegrityError extends Error {}
+
+// Copy a known-size response into one bounded allocation, releasing incoming
+// chunks as they arrive. Older receipts need the length-independent path.
+export async function readS3Bytes(body: Readable, expected: number | undefined, limit = Infinity): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const target = expected !== undefined && Number.isSafeInteger(expected) && expected > 0 &&
+    expected <= Math.min(limit, defaultMaxPageBytes) ? Buffer.allocUnsafeSlow(expected) : undefined;
+  for await (const chunk of body) {
+    if (!(chunk instanceof Uint8Array)) throw new TypeError('Expected S3 response bytes');
+    size += chunk.length;
+    if (expected !== undefined && size > expected)
+      throw new ArchiveIntegrityError('S3 object exceeds expected length');
+    if (size > limit) throw new ArchivePageLimitError('Compressed archive exceeds page limits');
+    if (target) target.set(chunk, size - chunk.length);
+    else chunks.push(chunk);
+  }
+  if (expected !== undefined && size !== expected)
+    throw new ArchiveIntegrityError('S3 object length mismatch');
+  return target ?? Buffer.concat(chunks, size);
+}
+
+// The SDK's checksum verifies the current response. The receipt identifies
+// the exact bytes the queue committed before removing the archived jobs.
+export async function readS3ArchiveBody(body: Readable, receipt: ArchiveReceipt, maxPageBytes = defaultMaxPageBytes): Promise<Buffer> {
+  const bytes = await readS3Bytes(body, receipt.length, 2 * maxPageBytes + 64);
+  if (createHash('sha256').update(bytes).digest('base64') !== receipt.checksumSHA256)
+    throw new ArchiveIntegrityError('Archive object checksum mismatch');
+  return bytes;
+}
+
 export class S3ArchiveSink implements ArchiveSink {
   readonly maxPageBytes: number;
   readonly bundleBytes: number;
@@ -227,10 +261,14 @@ export class S3ArchiveSink implements ArchiveSink {
   }
 
   writePage(page: ArchivePage, signal?: AbortSignal): Promise<ArchiveReceipt> {
-    return this.writeStreamPage(page, signal);
+    return this.write(page, true, signal);
   }
 
-  async writeStreamPage(page: ArchiveStreamPage, signal?: AbortSignal): Promise<ArchiveReceipt> {
+  writeStreamPage(page: ArchiveStreamPage, signal?: AbortSignal): Promise<ArchiveReceipt> {
+    return this.write(page, false, signal);
+  }
+
+  private async write(page: ArchiveStreamPage, inline: boolean, signal?: AbortSignal): Promise<ArchiveReceipt> {
     signal?.throwIfAborted();
     const source = archiveSource(page.source);
     if (typeof page.id !== 'string' || !page.id) throw new TypeError('Invalid archive page identity');
@@ -242,31 +280,19 @@ export class S3ArchiveSink implements ArchiveSink {
     const duration = expiryDuration(page.retentionHours);
     const aws = await s3Commands();
     const directory = await mkdtemp(join(this.temporaryDirectory, 'tammar-archive-'));
-    const path = join(directory, 'page.gz');
-
     try {
-      const compressed = hashStream(2 * this.maxPageBytes + 64);
-      const uncompressed = hashStream(this.maxPageBytes);
-      const format = page.bundle ? bundleMagic : pageMagic;
-      await pipeline(Readable.from(encodePage(page, source, format, header, directory, this.maxPageBytes, signal),
-        { objectMode: false }),
-        uncompressed.stream, createGzip({ level: 3 }), compressed.stream,
-        createWriteStream(path, { mode: 0o600 }), { signal });
-      const encoded = {
-        length: compressed.length(),
-        checksum: compressed.checksum(),
-        uncompressedChecksum: uncompressed.checksum(),
-      };
+      const encoded = await this.compress(page, source, header, directory, inline, signal);
+      signal?.throwIfAborted();
       const target = { Bucket: this.bucket, Key: key };
       await page.beforeUpload?.({
         bucket: this.bucket, key, length: encoded.length, checksumSHA256: encoded.checksum,
-        sourceChecksumSHA256: encoded.uncompressedChecksum, sourceLength: uncompressed.length(),
+        sourceChecksumSHA256: encoded.uncompressedChecksum, sourceLength: encoded.sourceLength,
       });
       let cause: unknown;
       for (let attempt = 0; attempt < WRITE_ATTEMPTS; ++attempt) {
         signal?.throwIfAborted();
         try {
-          await this.put(aws, target, path, encoded, signal);
+          await this.put(aws, target, encoded.body, encoded, signal);
         } catch (error) {
           signal?.throwIfAborted();
           if (!retryable(error)) throw error;
@@ -332,12 +358,11 @@ export class S3ArchiveSink implements ArchiveSink {
     const aws = await s3Commands();
     try {
       const { Body } = await this.client.send(new aws.GetObjectCommand({
-        Bucket: this.bucket, Key: key, VersionId: versionId, IfMatch: versionId ? undefined : etag, ChecksumMode: 'ENABLED',
+        Bucket: this.bucket, Key: key, VersionId: versionId,
+        IfMatch: versionId && versionId !== 'null' ? undefined : etag, ChecksumMode: 'ENABLED',
       }), { abortSignal: signal }) as { Body?: Readable };
       if (!(Body instanceof Readable)) throw new Error(`Could not read archive object ${key}`);
-      const chunks: Buffer[] = [];
-      for await (const chunk of Body) chunks.push(chunk);
-      return Buffer.concat(chunks);
+      return await readS3ArchiveBody(Body, receipt, this.maxPageBytes);
     } catch (error) {
       if (missing(error) || status(error) === 412) return undefined;
       throw error;
@@ -373,16 +398,51 @@ export class S3ArchiveSink implements ArchiveSink {
     }
   }
 
-  private async put(aws: S3Commands, target: Record<string, string>, path: string,
+  private async compress(page: ArchiveStreamPage, source: ArchiveSource, header: Buffer, directory: string,
+    inline: boolean, signal?: AbortSignal): Promise<EncodedPage & { body: Buffer | string; sourceLength: number }> {
+    const format = page.bundle ? bundleMagic : pageMagic;
+    const chunks = encodePage(page, source, format, header, directory, this.maxPageBytes, signal);
+    const maxCompressed = 2 * this.maxPageBytes + 64;
+    const input = Readable.from(chunks, { objectMode: false });
+    // A single encoder chunk (at most 64 KiB) is already in memory. Keep its
+    // gzip bytes for retries. Never prefetch from a user-supplied async stream.
+    if (inline && !page.bundle && !(Symbol.asyncIterator in page.records)) {
+      const first = await chunks.next();
+      if (first.done) throw new Error('Missing archive header');
+      const second = await chunks.next();
+      if (second.done) {
+        const plain = first.value;
+        const body = await zip(plain, { level: 3, maxOutputLength: maxCompressed });
+        return {
+          body, length: body.length, sourceLength: plain.length,
+          checksum: createHash('sha256').update(body).digest('base64'),
+          uncompressedChecksum: createHash('sha256').update(plain).digest('base64'),
+        };
+      }
+      input.unshift(second.value);
+      input.unshift(first.value);
+    }
+    const path = join(directory, 'page.gz');
+    const compressed = hashStream(maxCompressed);
+    const uncompressed = hashStream(this.maxPageBytes);
+    await pipeline(input, uncompressed.stream, createGzip({ level: 3 }), compressed.stream,
+      createWriteStream(path, { mode: 0o600 }), { signal });
+    return {
+      body: path, length: compressed.length(), sourceLength: uncompressed.length(),
+      checksum: compressed.checksum(), uncompressedChecksum: uncompressed.checksum(),
+    };
+  }
+
+  private async put(aws: S3Commands, target: Record<string, string>, data: string | Buffer,
     encoded: EncodedPage, signal?: AbortSignal): Promise<void> {
-    const body = createReadStream(path, { signal });
-    const closed = finished(body, { cleanup: true });
+    const body = typeof data === 'string' ? createReadStream(data, { signal }) : undefined;
+    const closed = body && finished(body, { cleanup: true });
     // Observe failures both before and during the request without leaking the file descriptor.
-    void closed.catch(() => {});
+    void closed?.catch(() => {});
     try {
       await this.client.send(new aws.PutObjectCommand({
         ...target,
-        Body: body,
+        Body: body ?? data,
         IfNoneMatch: '*',
         ContentType: TYPE,
         ContentEncoding: 'gzip',
@@ -392,8 +452,8 @@ export class S3ArchiveSink implements ArchiveSink {
         Metadata: { [SOURCE_CHECKSUM_FIELD]: encoded.uncompressedChecksum },
       }), { abortSignal: signal });
     } finally {
-      body.destroy();
-      await closed.catch(() => {});
+      body?.destroy();
+      await closed?.catch(() => {});
     }
   }
 

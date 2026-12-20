@@ -2,8 +2,8 @@ package tammar
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
-	"fmt"
 	"github.com/google/uuid"
 	"github.com/junyeongCHOI/tammar/sdk/internal/protocol"
 	"github.com/valkey-io/valkey-go"
@@ -21,6 +21,9 @@ func (q *DistributedClient) fast() bool {
 	return q.opts.Extra["fastSingle"] == true || q.opts.Extra["fastSingle"] == nil && len(q.opts.FanoutGroups) > 0
 }
 func (c *Client) compact(ctx context.Context, op, route, a, b, d string) (message, error) {
+	if err := ctx.Err(); err != nil {
+		return message{}, err
+	}
 	program := turnScript
 	if op == "offer" {
 		program = offerScript
@@ -28,23 +31,20 @@ func (c *Client) compact(ctx context.Context, op, route, a, b, d string) (messag
 		program = fanoutScript
 	}
 	keys := c.control[len(c.control)-2:]
-	args := []string{route, a, b, d}
-	if layout := c.distributed.layout; layout != "" {
+	args := []string{route, a, b, d, c.distributed.layout}
+	if c.distributed.layout != "" {
 		keys = []string{keys[0], keys[1], c.control[4]}
-		args = append(args, layout)
+	} else {
+		args = args[:4]
 	}
-	result := program.Exec(ctx, c.db, keys, args)
-	if err := result.NonValkeyError(); err != nil {
-		return message{}, fmt.Errorf("%w: %w", ErrUnknownOutcome, err)
-	}
-	return result.ToMessage()
+	return c.exec(ctx, program, keys, args, op != "offer" && c.distributed.opts.WorkerGroup != "")
 }
 
 func (q *DistributedClient) offer(ctx context.Context, l int64, e Event, ttl int64) (int, error) {
 	if !q.fast() || q.nodes[0].grace != 0 || ttl >= 1e12 {
 		return -1, nil
 	}
-	if len(e.ID) != 36 || uuid.Validate(e.ID) != nil || !eventType.MatchString(e.Type) || len(e.Type) > 128 || len(e.Payload) > q.nodes[0].bodyLimit() || ttl < 0 {
+	if len(e.ID) != 36 || uuid.Validate(e.ID) != nil || !validEventType(e.Type) || len(e.Payload) > q.nodes[0].bodyLimit() || ttl < 0 {
 		return 0, errInvalid
 	}
 	scheduled := !e.ScheduledAt.IsZero()
@@ -62,28 +62,34 @@ func (q *DistributedClient) offer(ctx context.Context, l int64, e Event, ttl int
 	}
 	lane := decimal(l)
 	id := strings.ToLower(e.ID)
-	var expiry any = false
+	expiry := "false"
 	if ttl > 0 {
-		expiry = ttl
+		expiry = decimal(ttl)
 	}
-	fields := []any{lane, e.Type, scheduled, expiry}
-	if len(q.opts.FanoutGroups) > 0 {
-		fields = append(fields, q.opts.FanoutGroups)
+	// The signature and row are separate immutable arguments backed by one buffer.
+	var digest [sha256.Size]byte
+	n := base64.RawURLEncoding.EncodedLen(len(digest))
+	header := 36 + 2
+	if scheduled {
+		header += 13
 	}
-	row := make([]byte, 0, len(body)+len(e.Type)+51)
+	signature := make([]byte, n, n+len(body)+len(e.Type)+header)
+	base64.RawURLEncoding.Encode(signature, appendSignatures(digest[:0], lane, []Event{e}))
+	row := signature[n:]
 	prefix := "I"
 	if scheduled {
 		prefix = "S"
 		row = strconv.AppendInt(row, e.ScheduledAt.UnixMilli(), 10)
 	}
-	route := prefix + string(canonical(fields))
+	// The decimal lane and validated ASCII event type need no JSON escaping.
+	route := prefix + `["` + lane + `","` + e.Type + `",` + strconv.FormatBool(scheduled) + "," + expiry + q.singleGroups + "]"
 	row = append(row, id...)
 	row = append(row, flag, byte(len(e.Type)))
 	row = append(row, e.Type...)
 	row = append(row, body...)
-	sig := base64.RawURLEncoding.EncodeToString(signatures(lane, []Event{e}))
+	sig := valkey.BinaryString(signature)
 	for i := 0; i < 2; i++ {
-		m, err := c.compact(ctx, "offer", route, id, sig, valkey.BinaryString(row))
+		m, err := c.compact(ctx, "offer", route, "", sig, valkey.BinaryString(row))
 		if err != nil {
 			return 0, err
 		}
@@ -146,6 +152,40 @@ func singleDelivery(raw []byte, seed string, scheduled bool) (Delivery, error) {
 	return d, e
 }
 
+func singleReader(lane, group string, scheduled bool) string {
+	if scheduled {
+		return lane + "|1|" + group
+	}
+	return lane + "|0|" + group
+}
+
+// A compact reply is either a delivery or a status. Renew the grant at
+// most once before retrying the read, preserving the same receipt seed.
+func (c *Client) compactRead(ctx context.Context, kind, who, token, seed, worker string, scheduled bool) (Delivery, int64, error) {
+	for attempt := 0; ; attempt++ {
+		m, err := c.compact(ctx, kind, who, token, seed, worker)
+		if err != nil {
+			return Delivery{}, 0, err
+		}
+		if !m.IsInt64() {
+			b, err := m.AsBytes()
+			if err != nil {
+				return Delivery{}, 0, err
+			}
+			d, err := singleDelivery(b, seed, scheduled)
+			return d, 1, err
+		}
+		status, _ := m.AsInt64()
+		if status != -3 || attempt != 0 {
+			return Delivery{}, status, nil
+		}
+		n, err := c.count(ctx, "e:renew", params{})
+		if err != nil || n != 1 {
+			return Delivery{}, -3, err
+		}
+	}
+}
+
 func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token string, p Object, joint bool) (Object, error) {
 	width := 1
 	who := decimal(lane)
@@ -162,12 +202,7 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 		return nil, errInvalid
 	}
 	scheduled := p["scheduled"] == true
-	if scheduled {
-		who += "|1|"
-	} else {
-		who += "|0|"
-	}
-	who += g
+	who = singleReader(who, g, scheduled)
 	worker := str(p["worker"])
 	if worker != "" && !validName(worker) {
 		return nil, errInvalid
@@ -176,11 +211,17 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 	if joint {
 		out["fallback"] = false
 	}
+	var previousShard int
 	if token != "" {
 		if len(token) != width*36 {
 			return nil, errInvalid
 		}
-		for i := 0; i < len(token); i += 36 {
+		ix, err := q.receiptShard(token[:36])
+		if err != nil {
+			return nil, err
+		}
+		previousShard = ix
+		for i := 36; i < len(token); i += 36 {
 			if uuid.Validate(token[i:i+36]) != nil {
 				return nil, errInvalid
 			}
@@ -195,11 +236,7 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 				}
 				roots += token[i : i+34]
 			}
-			index, e := q.receiptShard(token[:36])
-			if e != nil {
-				return nil, e
-			}
-			n, e := q.nodes[index].count(ctx, "e:jointAck", params{"lane": decimal(lane), "groups": q.opts.FanoutGroups, "ids": []string{roots + "1"}})
+			n, e := q.nodes[previousShard].count(ctx, "e:jointAck", params{"lane": decimal(lane), "groups": q.opts.FanoutGroups, "ids": []string{roots + "1"}})
 			if e != nil {
 				return nil, e
 			}
@@ -230,14 +267,10 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 		return nil, e
 	}
 	if token != "" {
-		ix, e := q.receiptShard(token[:36])
-		if e != nil {
-			return nil, e
-		}
-		start = slices.Index(ids, ix)
+		start = slices.Index(ids, previousShard)
 		if start < 0 {
 			if joint {
-				m, e := q.nodes[ix].call(ctx, "e:fanout", params{"lane": decimal(lane), "groups": q.opts.FanoutGroups, "who": who, "previous": token, "force": true, "scheduled": scheduled})
+				m, e := q.nodes[previousShard].call(ctx, "e:fanout", params{"lane": decimal(lane), "groups": q.opts.FanoutGroups, "who": who, "previous": token, "force": true, "scheduled": scheduled})
 				if e != nil {
 					return nil, e
 				}
@@ -246,8 +279,8 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 				out["fallback"] = true
 				return out, nil
 			}
-			ok, e := q.AckEvent(ctx, lane, g, token)
-			if e != nil || !ok {
+			n, e := q.settle(ctx, lane, g, "e:ack", []string{token}, "", true)
+			if e != nil || n != 1 {
 				return out, e
 			}
 			out["acknowledged"] = true
@@ -258,50 +291,38 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 	for j := range ids {
 		ix := ids[(start+j)%len(ids)]
 		c := q.nodes[ix]
-		tickets := make([]string, width)
-		for i := range tickets {
-			tickets[i] = q.seed(ix)
-		}
-		seed := strings.Join(tickets, "")
-		status := int64(-1)
-		if q.fast() || joint {
-			for k := 0; k < 2; k++ {
-				m, e := c.compact(ctx, kind, who, token, seed, worker)
-				if e != nil {
-					return nil, e
-				}
-				if !m.IsInt64() {
-					b, e := m.AsBytes()
-					if e != nil {
-						return nil, e
-					}
-					d, e := singleDelivery(b, seed, scheduled)
-					if e != nil {
-						return nil, e
-					}
-					event := deliveryObject(d)
-					if joint {
-						event["receipts"] = tickets
-					}
-					out["event"] = event
-					if token != "" {
-						out["acknowledged"] = true
-					}
-					return out, nil
-				}
-				status, _ = m.AsInt64()
-				if status != -3 {
-					break
-				}
-				status = -1
-				n, e := c.count(ctx, "e:renew", params{})
-				if e != nil {
-					return nil, e
-				}
-				if n != 1 {
-					break
-				}
+		var tickets []string
+		var seed string
+		if joint {
+			tickets = make([]string, width)
+			for i := range tickets {
+				tickets[i] = q.seed(ix)
 			}
+			seed = strings.Join(tickets, "")
+		} else {
+			seed = q.seed(ix)
+		}
+		status := int64(-1)
+		cold := false
+		if q.fast() || joint {
+			var d Delivery
+			d, status, e = c.compactRead(ctx, kind, who, token, seed, worker, scheduled)
+			if e == errAssignmentLost {
+				status = -4
+			} else if e != nil {
+				return nil, e
+			} else if d.Receipt != "" {
+				event := deliveryObject(d)
+				if joint {
+					event["receipts"] = tickets
+				}
+				out["event"] = event
+				if token != "" {
+					out["acknowledged"] = true
+				}
+				return out, nil
+			}
+			cold = status == -1 && token == "" && !joint
 		}
 		if status < 0 && status != -2 {
 			args := params{"lane": decimal(lane), "scheduled": scheduled}
@@ -320,17 +341,30 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 				}
 			} else {
 				args["limit"], args["decode"], args["seed"], args["name"] = 1, true, seed, g
+				// A publisher can prime a compact route after the miss. Do not
+				// expand that new route to satisfy the earlier empty poll.
+				if cold {
+					args["cold"] = true
+				}
 				if worker != "" {
 					args["worker"] = worker
 				}
+				cache := c.offerFrame(args, 1)
 				m, e := c.call(ctx, "e:claim", args)
+				if e == errAssignmentLost {
+					if token != "" && args["previous"] == nil {
+						out["acknowledged"] = true
+						token = ""
+					}
+					continue
+				}
 				if valkey.IsValkeyNil(e) {
 					return out, nil
 				}
 				if e != nil {
 					return nil, e
 				}
-				rows, e := c.deliveries(m, 1, false, nil)
+				rows, e := c.deliveries(m, 1, false, cache)
 				if e != nil {
 					return nil, e
 				}

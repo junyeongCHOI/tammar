@@ -4,46 +4,36 @@
 
 # Tammar · Valkey ジョブキュー
 
-**Millions of jobs/sec. Ready to scale.**<br>
-Valkey. Packed jobs. Native speed.
-
-Tammar は Valkey でバックグラウンドジョブを処理するキューです。ジョブを一度登録すれば、言語の異なるワーカーがグループごとに独立して処理できます。
+Tammar は Valkey を使うバックグラウンドジョブキューです。Node.js から一度登録したジョブを、Go と Python のサービスが別々のコンシューマーグループで処理できます。
 
 [Node.js](docs/guide.md) · [Bun](sdk/bun/README.md) · [Go](sdk/go/README.md) · [Python](sdk/python/README.md) · [Rust](sdk/rust/README.md)
 
-[ローカルの短時間テスト](#ベンチマーク)では、本文が32バイトのジョブを使い、登録から最後の処理確認まで **毎秒293万件** を記録しました。Valkey の4つのシャードに、Rust の発行側と受信側を1つずつ配置した構成です。
-
-## アーキテクチャ
-
-- **登録** — SDK は UUID で保存先のシャードを選び、条件が合うジョブを最大64件ずつまとめます。サイズが小さくなる場合は Zstandard で圧縮します。複数のグループが購読しても、本文は1つだけ保存します。
-- **受信** — 同じグループのワーカーはジョブを分担します。グループごとに種類を絞り込み、処理確認、再試行、失敗したジョブを個別に管理します。Valkey はジョブの取得時に共有レート制限を適用します。
-- **予約** — 即時ジョブと予約ジョブは別々に取得します。予約ジョブの有効期間は指定時刻から始まります。キューグループの一時停止と再開、[停止中のジョブの S3 保管](docs/archive.md)と再開時の復元にも対応します。必要に応じて[長く待っているジョブを S3 に保存](docs/guide.md#saving-waiting-jobs-to-s3)し、データ消失後に復元できます。
-
-既定では、全グループの処理が完了してからさらに1分間、同じ ID の重複登録を防ぎます。登録の再試行には元の ID を使ってください。[外部処理の二重実行対策](docs/reliability.md)は別途必要です。
-
-[シャードとワーカーの割り当て](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [セキュリティ](SECURITY.md)
+[Node.js で始める](#nodejs-で始める) · [機能と API](#機能と-api) · [ベンチマーク](#ベンチマーク)
 
 ## Node.js で始める
 
-`VALKEY_URL` に Valkey 9 の接続先を設定するか、[ローカルで Valkey を起動](docs/guide.md#run-locally)します。Node.js 22.x では 22.15 以上、それ以降では 23.8 以上を使います。以下のコードを `demo.mjs` に保存し、`node demo.mjs` を実行すると `HELLO` と表示されます。
+Node.js 22.x では 22.15 以上、それ以降では 23.8 以上を使います。`VALKEY_URL` に Valkey 9 の接続先を設定するか、[ローカルで Valkey を起動](docs/guide.md#run-locally)してください。
 
 ```sh
 npm install git+https://github.com/junyeongCHOI/tammar.git#main
 ```
 
+以下のコードを `demo.mjs` に保存して `node demo.mjs` を実行します。`workers` グループがキュー 1 を購読し、登録したジョブを処理して `HELLO` と表示します。
+
 ```js
 import { randomUUID } from 'node:crypto'
 import { Queue } from 'tammar'
 
-const queue = new Queue({ url: process.env.VALKEY_URL })
+const queue = new Queue({ url: process.env.VALKEY_URL, namespace: 'demo' })
+const lane = 1
 try {
-  await queue.createConsumerGroup(1, 'workers', { filters: ['text.uppercase'] })
-  await queue.publishEvent(1, {
+  await queue.createConsumerGroup(lane, 'workers', { filters: ['text.uppercase'] })
+  await queue.publishEvent(lane, {
     eventId: randomUUID(),
     type: 'text.uppercase',
     payload: Buffer.from('hello')
   })
-  await queue.processEvents(1, 'workers', event => {
+  await queue.processEvents(lane, 'workers', event => {
     console.log(event.payload.toString().toUpperCase())
   })
 } finally {
@@ -51,11 +41,40 @@ try {
 }
 ```
 
+## 機能と API
+
+Node.js と Bun の `Queue` で使う主なメソッドと設定です。例の `lane` はキューを識別する番号です。他の言語については [SDK 別ガイド](sdk/README.md)をご覧ください。
+
+| 機能 | API と設定 | 動作 |
+| --- | --- | --- |
+| [購読設定](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | 登録前にグループを作成し、受け取るジョブの種類を指定します。 |
+| [単件・一括登録](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 一度に最大1,000件を登録できます。一括登録では新規登録数を返します。 |
+| [予約実行](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 時刻を `Date` で指定し、即時ジョブとは別に取得します。有効期間は予約時刻から始まります。 |
+| [自動処理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` は1回分を処理し、`runEventWorkers` は取得を続けます。どちらも成功時に完了を通知します。 |
+| [手動処理](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 受信ごとに発行される `receipt` で成功または失敗を通知します。 |
+| [連続処理](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | 前回の完了通知と次のジョブまたはブロックの取得を1回の呼び出しで行います。 |
+| [複数購読の一括取得](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | 同じ本文を一度だけ読み、完了は購読ごとに管理します。 |
+| [再試行](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | 自動再試行は既定で0回です。最終的に失敗したジョブは有効期限内なら ID で再投入できます。 |
+| [レート制限](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 購読ごとに取得件数を制限するか、複数のキューで上限を共有します。 |
+| [一時停止と再開](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | 新たな取得を止めても、受信済みのジョブは完了できます。 |
+| [分散処理](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | ジョブを複数のシャードに分散し、ワーカーの担当シャードを確認します。 |
+| [S3 アーカイブ](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | `S3ArchiveSink` で停止中のジョブを保管し、再開時に `{ restore: true }` で復元します。 |
+| [データ消失時の復旧](docs/guide.md#saving-waiting-jobs-to-s3) | `persistence`, `S3PersistenceStore` | 長く待機しているジョブを S3 に保存し、シャードのデータ消失時にワーカーが復元します。 |
+| [状態確認と終了](docs/guide.md#rate-limits-and-storage) | `storageStats`, `flush`, `close` | 待機・失敗件数の確認、登録処理の完了待ち、接続の終了に使います。 |
+
+## アーキテクチャ
+
+- **配信** — 同じグループのワーカーはジョブを分担します。各グループが完了確認（ACK）、再試行、失敗を個別に管理します。ACK の既定の期限は15分です。
+- **保存** — SDK は UUID で保存先のシャードを選び、条件が合うジョブを最大64件ずつまとめます。サイズが小さくなる場合は Zstandard で圧縮します。複数のグループが購読しても、本文は1つだけ保存します。
+- **重複登録の防止** — 再試行には元と同じ ID と内容を使ってください。既定では全グループの処理完了からさらに1分間、ID を保持します。[外部処理の二重実行対策](docs/reliability.md)は別途必要です。
+
+[シャードとワーカーの割り当て](sdk/README.md) · [Amazon ElastiCache](docs/elasticache.md) · [セキュリティ](SECURITY.md)
+
 ## ベンチマーク
 
-**発行側、受信側、Valkey を各1台**、それぞれ 1 vCPU、メモリ 1 GiB の独立したコンテナで実行しました。ジョブの登録開始から最後の処理確認（ACK）までの処理件数です。
+Valkey の4シャード構成で行った2回のローカル測定で、Rust は登録から最後の ACK まで **毎秒293万件と189万件** を処理しました。
 
-### Valkey 1台での SDK 比較
+以下の SDK 比較では、発行側、受信側、Valkey 各1台を別々のコンテナで実行しました。各コンテナの上限は 1 vCPU、メモリ 1 GiB です。
 
 | SDK | 即時（件/秒） | 予約（件/秒） |
 | :--- | ---: | ---: |
@@ -78,7 +97,8 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 </details>
 
-### Node.js ジョブキューの比較
+<details>
+<summary>Node.js ジョブキューの比較（Tammar 1.2.0）</summary>
 
 | ライブラリ | 即時（件/秒） | 発行側（MiB） | 受信側（MiB） |
 | :--- | ---: | ---: | ---: |
@@ -90,22 +110,9 @@ Node.js 22.23.2 · Bun 1.4.5 · Go 1.25.14 · Python 3.12.16 · Rust 1.100.1
 
 Tammar は最大1,000件をまとめて取得し、一括で完了を通知しました。Bee-Queue と BullMQ は64件を並行処理し、1件ずつ完了を通知しました。
 
-<details>
-<summary>テストとベンチマークの実行方法</summary>
-
-[単体テスト](test/)には Node.js を使います。結合テストと[ベンチマーク](bench/run.py)には Docker と Python 3.9 以上も必要です。下のベンチマークは順に Node.js のライブラリ、5つの SDK、単発と一括の処理、Rust の4シャード構成を測定します。
-
-```sh
-npm ci
-npm test
-npm run test:integration
-npm run bench -- compare
-npm run bench -- sdks
-npm run bench -- modes
-npm run bench -- scale
-```
-
 </details>
+
+[テストとベンチマークの実行方法](docs/benchmarks.md)
 
 ## ロードマップ
 

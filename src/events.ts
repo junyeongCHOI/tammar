@@ -3,7 +3,8 @@ import type { BulkBatcher } from './bulk.js';
 import type { Batch } from './auto-batch.js';
 import { owner, partition, routeId } from './shard-data.js';
 import type { PayloadCodec } from './codec.js';
-import { bodyFrames, byteaArray, normalizedUuid } from './arrays.js';
+import { bodyFrames, byteaArray, FRAME_LIMIT, normalizedUuid, reserveFrames } from './arrays.js';
+import type { FramePool } from './frame-pool.js';
 import { rateParams } from './groups.js';
 import { laneParam, type LaneId } from './lane.js';
 
@@ -177,10 +178,10 @@ export function failureReason(error: string): string {
 }
 
 /** Read each event once so admission and encoding use the same payloads. */
-export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1, vector = false) {
+export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1, vectorAbove = Infinity) {
   if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
   const length = eventLimit(events.length);
-  vector = vector && width === 1 && length > 64;
+  const vector = width === 1 && length > vectorAbove;
   let bytes = 0;
   const ids = new Array<string>(length);
   let firstType = '';
@@ -232,7 +233,8 @@ export function eventBatch(
   ttl: number | null,
   shards = 1,
   pack = false,
-  bulk?: BulkBatcher
+  bulk?: BulkBatcher,
+  pool?: FramePool
 ): Batch | Map<number, Batch> | Promise<number> {
   laneParam(lane);
   const { ids, firstType, payloads, times } = input;
@@ -280,7 +282,9 @@ export function eventBatch(
         if (timestamps) timestamps[slot] = times![i];
       }
     }
-    return packEventBatch(lane, ttl, keys, kinds ?? firstType, timestamps, rows, later, pack);
+    const envelopes = pool && pack && !indices && !later && !types && n > 64
+      ? reserveFrames(pool, n, input.bytes) : undefined;
+    return packEventBatch(lane, ttl, keys, kinds ?? firstType, timestamps, rows, later, pack, input.bytes, envelopes);
   };
   if (!groups) return snapshot();
   const parts = new Map<number, Batch>();
@@ -290,12 +294,14 @@ export function eventBatch(
 
 export function packEventBatch(
   lane: LaneId, ttl: number | null, ids: string[], types: string[] | string, timestamps: number[] | undefined,
-  rows: Buffer[], later: Buffer[] | undefined, pack: boolean
+  rows: Buffer[], later: Buffer[] | undefined, pack: boolean, bytes = rows.reduce((n, row) => n + row.length, 0),
+  envelopes?: Buffer
 ): Batch {
-  const frames = pack && (rows.length > 64 || later) ? bodyFrames(rows) : undefined;
+  const frames = pack && (rows.length > 64 || later || bytes + 20 + rows.length * 4 > FRAME_LIMIT)
+    ? bodyFrames(rows, envelopes) : undefined;
   const immediateFrames = later ? frames!.length : undefined;
   if (later) frames!.push(...bodyFrames(later));
   const commonType = typeof types === 'string' ? types : undefined;
   return { kind: 'event', lane, ttl, ids, commonType, types: Array.isArray(types) ? types : undefined,
-    timestamps, bodies: frames?.[0] ?? byteaArray(rows), frames, immediateFrames };
+    timestamps, bodies: frames?.[0] ?? byteaArray(rows), frames, envelopes, immediateFrames };
 }

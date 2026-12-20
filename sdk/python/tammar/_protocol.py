@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 from functools import lru_cache
@@ -9,9 +10,15 @@ from uuid import uuid4
 
 import orjson
 from redis.asyncio import Redis, RedisCluster
+from redis.asyncio.connection import Connection, SSLConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import NoScriptError, RedisError
+
+try:
+    from hiredis import pack_command as _pack_command
+except ImportError:  # redis-py also runs without its optional native extension.
+    _pack_command = None
 
 _EVENT = "state bodies history timers groups subscriptions ready dead"
 _CONTROL = _EVENT + " groupTimers legacy legacyTimers legacyBodies legacyHistory members"
@@ -19,6 +26,30 @@ _CHANGE = {"g:state", "g:rate", "g:detach", "g:groups", "g:quotas", "g:fair", "e
 _WEEK = 604800000
 KIND = re.compile(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*")
 UUID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+class _ScriptCommands:
+    __slots__ = ()
+
+    def pack_command(self, *args):
+        # redis.asyncio packs every field in Python. Use hiredis for small
+        # scripts, leaving large bodies in redis-py's zero-copy chunks.
+        if args and args[0] == "EVALSHA":
+            try:
+                if sum(map(len, args[3:])) <= 65536:
+                    return [_pack_command(args)]
+            except TypeError:
+                pass  # Non-string arguments use the driver's normal validation.
+        return super().pack_command(*args)
+
+
+class _Connection(_ScriptCommands, Connection):
+    __slots__ = ()
+
+
+class _SSLConnection(_ScriptCommands, SSLConnection):
+    __slots__ = ()
 
 
 @lru_cache(10)
@@ -37,6 +68,12 @@ def number(value, low, high):
     return value
 
 
+def ack_count(value, expected):
+    if type(value) is not int or not 0 <= value <= expected:
+        raise RuntimeError("Invalid acknowledgement count")
+    return value
+
+
 def flag(value):
     if type(value) is not bool:
         raise TypeError("Expected a boolean")
@@ -49,7 +86,7 @@ def lane_id(value):
 
 def name(value):
     if (not value or value.strip() != value or len(value.encode()) > 128
-            or re.search(r"[\x00-\x1f\x7f-\x9f]", value)):
+            or _CONTROL_CHARS.search(value)):
         raise ValueError("Invalid consumer group or worker name")
     return value
 
@@ -134,6 +171,13 @@ class Engine:
         self.client = driver.from_url(url, protocol=2, retry=Retry(NoBackoff(), 0),
             max_connections=number(max_connections, 1, 1024), socket_timeout=timeout,
             socket_connect_timeout=min(connect_timeout or timeout, timeout), **tls)
+        if not cluster and _pack_command is not None:
+            pool = self.client.connection_pool
+            if pool.connection_class is Connection:
+                pool.connection_class = _Connection
+            elif pool.connection_class is SSLConnection:
+                pool.connection_class = _SSLConnection
+        self._inflight = asyncio.Semaphore(max_connections)
         self._persist = flag(persistent_history) or cluster
         self._lua, self._sha = script()
         prefix = "{tammar:" + namespace + "}:"
@@ -151,10 +195,11 @@ class Engine:
         if self._persist:
             params["persist"] = True
         args = (*keys, op, orjson.dumps(params), *bodies)
-        try:
-            reply = await self.client.evalsha(self._sha, len(keys), *args)
-        except NoScriptError:
-            reply = await self.client.eval(self._lua, len(keys), *args)
+        async with self._inflight:
+            try:
+                reply = await self.client.evalsha(self._sha, len(keys), *args)
+            except NoScriptError:
+                reply = await self.client.eval(self._lua, len(keys), *args)
         return orjson.loads(reply) if keys is self._control and isinstance(reply, bytes) else reply
 
     async def create_consumer_group(self, lane, group, *, filters=("*",), ack_timeout_ms=900000,

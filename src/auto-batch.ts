@@ -3,7 +3,7 @@ import type { PayloadCodec } from './codec.js';
 import { Admission, QueueCapacityError } from './admission.js';
 import { laneParam, type LaneId } from './lane.js';
 import { millis } from './types.js';
-import { writeArrayHeader } from './arrays.js';
+import { FRAME_LIMIT, splitLargeFrame, writeArrayHeader } from './arrays.js';
 import { routeId } from './shard-data.js';
 
 export interface AutoBatchOptions {
@@ -33,6 +33,8 @@ export interface Batch {
   timestamps?: number[];
   bodies: Buffer;
   frames?: Buffer[];
+  /** Reserved only for an explicit batch sent to one shard. */
+  envelopes?: Buffer;
   immediateFrames?: number;
   /** Returned by identity only when the packed command declined without writing. */
   splitOnRetry?: boolean[];
@@ -126,9 +128,25 @@ function overlap(a: Bucket, b: Bucket): boolean {
 const HEADER = 20;
 const MAX_ARRAY = 0x3fffffff;
 
+// maxBytes excludes the first header. Above one frame, leave room for
+// additional headers at seal time, at most one per remaining body.
+export function packedByteLimit(bytes: number, items: number) {
+  return bytes <= FRAME_LIMIT - HEADER ? bytes
+    : Math.max(FRAME_LIMIT - HEADER, bytes - HEADER * (items - 1));
+}
+
 export function finishFrames(b: Batch & { size: number; cuts?: number[]; tail?: number }) {
-  const cuts = b.cuts!;
+  const cuts = b.cuts;
   const data = b.bodies;
+  if (!cuts) {
+    writeArrayHeader(data, b.ids.length);
+    b.bodies = data.subarray(0, b.size);
+    if (b.commonType && b.size > FRAME_LIMIT && b.ids.length > 1) {
+      b.frames = splitLargeFrame(b.bodies);
+      b.bodies = b.frames[0];
+    }
+    return;
+  }
   const remainder = b.ids.length % 64;
   // Move one body into the final frame to avoid a singleton.
   if (remainder === 1) {
@@ -148,8 +166,8 @@ export function finishFrames(b: Batch & { size: number; cuts?: number[]; tail?: 
     frames[i] = frame;
     start = end;
   }
-  b.frames = frames;
-  b.bodies = frames[0];
+  b.frames = b.size <= FRAME_LIMIT ? frames : frames.flatMap(splitLargeFrame);
+  b.bodies = b.frames[0];
 }
 
 // Leave immediate slots empty. Only scheduled timestamps need a copy.
@@ -177,7 +195,9 @@ export class AutoBatcher {
   private readonly immediateItems: number;
   private readonly targets?: Uint16Array;
   private readonly wait: number;
+  private readonly releaseSingle: boolean;
   private readonly bytes: number;
+  private readonly packedBytes: number;
   private readonly maxPendingBytes: number;
   private lastLane: LaneId = 0;
   private laneSlot = 0;
@@ -217,7 +237,9 @@ export class AutoBatcher {
     if (options.adaptive ?? (options.maxItems === undefined))
       this.targets = new Uint16Array(slots).fill(Math.min(64, this.items));
     this.wait = bound(options.maxWaitMs ?? 2, 2147483647, 'maxWaitMs');
+    this.releaseSingle = !!this.targets && options.maxWaitMs === undefined && !joint;
     this.bytes = bound(options.maxBytes ?? 1048576, MAX_ARRAY - HEADER, 'maxBytes');
+    this.packedBytes = packedByteLimit(this.bytes, Math.max(this.items, this.immediateItems));
     if (options.maxPending !== undefined && bound(options.maxPending, 1000000, 'maxPending') < this.items)
       throw new RangeError('autoBatch.maxPending must cover maxItems');
     this.maxPendingBytes = options.maxPendingBytes ?? Math.max(admission.maxBytes, 67108864);
@@ -294,7 +316,7 @@ export class AutoBatcher {
     // Separate repeated IDs so each call gets its own result.
     this.admission.reserve(1, length);
     let boundary = grouped && !!bucket && bucket.ids.length % 64 === 0;
-    if (bucket && (bucket.size + 4 + length - (boundary ? 0 : HEADER) > this.bytes ||
+    if (bucket && (bucket.size + 4 + length - (boundary ? 0 : HEADER) > (grouped ? this.packedBytes : this.bytes) ||
         duplicate(bucket, id, this.indexes))) {
       this.dispatch(bucket);
       bucket = undefined;
@@ -373,6 +395,8 @@ export class AutoBatcher {
     } else if (!b.deadline) {
       b.deadline = Math.floor(performance.now()) + this.wait;
       this.timer ??= setTimeout(this.expire, this.wait);
+      if (this.releaseSingle && this.queued === 1 && !this.sends.size)
+        queueMicrotask(this.flushSingle);
     }
     if (grouped && this.shards > 1 && !this.checking && this.queued >= this.items &&
         this.buckets.size > 1 && this.buckets.size <= this.shards) {
@@ -381,6 +405,14 @@ export class AutoBatcher {
     }
     return promise;
   }
+
+  // A sequential publisher awaiting its only send cannot fill a window. Give
+  // synchronous bursts the whole turn and leave active producers on the timer.
+  private readonly flushSingle = () => {
+    if (this.queued !== 1 || this.sends.size) return;
+    const b = this.buckets.values().next().value;
+    if (b) this.dispatch(b);
+  };
 
   // Let synchronous callers fill shard frames before releasing a complete logical batch.
   private readonly flushBurst = () => {
@@ -488,11 +520,7 @@ export class AutoBatcher {
     this.queued -= b.ids.length;
     const storage = b.bodies;
     if (b.ids.length >= 16 || (storage.length >= 4096 && !this.preferred[b.tuning])) this.preferred[b.tuning] = b.size;
-    if (b.cuts) finishFrames(b);
-    else {
-      writeArrayHeader(storage, b.ids.length);
-      b.bodies = storage.subarray(0, b.size);
-    }
+    finishFrames(b);
     // Pair selection has finished. Keep at most 16 KiB of cleared positions.
     if (!this.closed && b.unique instanceof Uint16Array && b.unique.length === 512 && this.indexes.length < 16)
       this.indexes.push(b.unique.fill(0));

@@ -116,8 +116,13 @@ end
     end
 end
 
--- The last ACK also runs idle(), which deletes state or schedules history expiry.
+-- Single writes never sweep pending deliveries. Dispatch still checks its index permissions.
+local singlePublish=op=='e:publish' and #p.items==1
 local eventState={}
+local ackRecords,ackShared=eventState
+if not singlePublish or A then
+
+-- The last ACK also runs idle(), which deletes state or schedules history expiry.
 function eventState.canRelease(ok)
     return ok('HDEL',S,'x') and ok('HDEL',B,'x') and ok('ZREM',T,'x')
         and ok('HLEN',B) and ok('ZCARD',H) and ok('DEL',S)
@@ -174,7 +179,6 @@ if (emptyClaim or op=='e:stats' or op=='e:sweep') and not p.rev and not p.ticket
     end
 end
 -- Expanded signatures hold a 43-byte digest followed by receipt UUIDs.
-local ackRecords=eventState
 function ackRecords.drop(id,key,record,k,token)
     local fields={key,'e:'..id}
     if token then fields[3]='d:'..k; fields[4]='t:'..token end
@@ -196,7 +200,7 @@ function ackRecords.single(k,id,key,signature,token,grace)
     freed=true
 end
 -- A turn has already resolved the subscriber and checked settlement permissions.
-local function ackShared(token,gid)
+function ackShared(token,gid)
     local k=call('HGET',S,'t:'..token)
     local ok=redis.acl_check_cmd
     if k and string.byte(k)~=43 and string.sub(k,1,#k-37)==(gid or call('HGET',C,'n:'..p.lane..':'..p.name))
@@ -249,6 +253,8 @@ if op=='e:ack' and #p.ids==1 and not singleRoute and not A and string.byte(p.ids
     and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     local reply=ackShared(p.ids[1])
     if reply then return reply end
+end
+
 end
 
 local hints,hintWindow
@@ -2084,7 +2090,10 @@ end
 local function prefix(gid,scheduled) return gid..(scheduled and '|1|' or '|0|') end
 local function row(gid,id) return gid..':'..id end
 
-local function activePolicy(g,raw)
+local activePolicy,chargeClaim,lease,leaseSingle,shortage
+if not singlePublish then
+
+function activePolicy(g,raw)
     if g.paused or (g.capacity and g.hold and now<g.hold) then return false end
     local start=window(g)
     if g.start and start<g.start then return false end
@@ -2092,11 +2101,11 @@ local function activePolicy(g,raw)
     return true,raw
 end
 
-local function chargeClaim(gid,g,raw,count)
+function chargeClaim(gid,g,raw,count)
     charge(p.lane,count)
     if g.capacity then call('HSET',C,'g:'..gid,chargedPolicy(g,raw,count)) end
 end
-local function lease(k,id,gid,e,receipt,deadline,data,compact)
+function lease(k,id,gid,e,receipt,deadline,data,compact)
     local v='i'..receipt..stampMs(deadline)..(p.worker or '')
     call('HSET',S,'d:'..k,v,'t:'..receipt,k)
     call('ZADD',T,deadline,k)
@@ -2105,7 +2114,7 @@ local function lease(k,id,gid,e,receipt,deadline,data,compact)
     end
     return {encode({gid,e.kind,e.at,e.ex,e.enc,false,receipt,deadline}),data,id}
 end
-local function leaseSingle(k,id,key,sigKey,sig,a,receipt,deadline,data)
+function leaseSingle(k,id,key,sigKey,sig,a,receipt,deadline,data)
     a[6]=false; a[7]=receipt; a[8]=deadline; a[9]=p.worker or false
     local value=encode(a)
     call('ZREM',R,key)
@@ -2115,13 +2124,15 @@ local function leaseSingle(k,id,key,sigKey,sig,a,receipt,deadline,data)
 end
 
 -- One contender starts the transfer. This per-shard hint never grants a permit.
-local function shortage()
+function shortage()
     if not p.rebalanced then
         local last=tonumber(call('HGET',G,'#refill'))
         if last and now>=last and now<last+16 then return -10 end
         if redis.acl_check_cmd('HSET',G,'#refill',now) then call('HSET',G,'#refill',now) end
     end
     return -7
+end
+
 end
 -- With no overdue timers, a new shared delivery needs only a lease and a charge.
 local firstDue,firstGroup,layout
@@ -2404,7 +2415,7 @@ local function packetCounters()
     end
     return call('HGET',S,'seq'),call('HGET',S,'ready'),call('HGET',S,'timers'),call('HGET',S,'history')
 end
-if op=='e:publish' and #p.items==1 and not p.validateOnly then
+if singlePublish and not p.validateOnly then
     local ok=redis.acl_check_cmd
     if not (ok('HSET',S,'x','x') and ok('HSET',B,'x','x') and ok('HINCRBY',S,'seq',1)
         and ok('ZADD',R,0,'x') and (not p.ttl or ok('ZADD',T,0,'x'))
@@ -2412,7 +2423,7 @@ if op=='e:publish' and #p.items==1 and not p.validateOnly then
         return redis.error_reply('NOPERM publication permissions required')
     end
 end
-if op=='e:publish' and not p.validateOnly and #p.items==1 and not A and not p.packed then
+if singlePublish and not p.validateOnly and not A and not p.packed then
     local x=p.items[1]
     local id=x[1]
     publishedRoute,remembered=routing(p.lane)
@@ -2438,8 +2449,8 @@ if op=='e:publish' and not p.validateOnly and #p.items==1 and not A and not p.pa
             share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7]},dest,due,ts(serial)..'0001')
         else
             local order=stampMs(due)..':'..ts(serial)..'0001'
-            local a={gid,x[3],x[4],ex,x[7],order}
-            if p.grace>0 then a[7]=false; a[8]=false; a[9]=false; a[10]=p.grace end
+            local a=p.grace>0 and {gid,x[3],x[4],ex,x[7],order,false,false,false,p.grace}
+                or {gid,x[3],x[4],ex,x[7],order}
             call('HSET',S,sigKey,x[2]..'!'..encode(a))
             call('ZADD',R,0,prefix(gid,x[4])..order..':'..id)
             if ex then call('ZADD',T,ex,row(gid,id)) end

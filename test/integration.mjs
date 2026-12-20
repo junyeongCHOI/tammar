@@ -94,6 +94,23 @@ test('a primed fast single route cannot bypass required groups', async t => {
   assert.equal((await q.consumeEvents(1, 'first', 10)).length, 2)
 })
 
+test('single publication rechecks subscriptions before reusing expired receipt history', async t => {
+  const completionGraceMs = 30
+  const q = open(t, {
+    url: undefined, shards: [url], autoBatch: false, persistentHistory: true, completionGraceMs
+  })
+  const event = job()
+  await q.createConsumerGroup(1, 'files')
+  assert.equal(await q.publishEvent(1, event), true)
+  const delivery = await q.consumeEvent(1, 'files')
+  assert.equal(await q.ackEvent(1, 'files', delivery.receipt), true)
+  await waitUntil(Date.now() + completionGraceMs)
+  await assert.rejects(q.publishEvent(1, event, { requiredGroups: ['missing'] }), missingGroup)
+  assert.equal(await q.publishEvent(1, event, { requiredGroups: ['files'] }), true)
+  assert.equal((await q.consumeEvent(1, 'files')).eventId, event.eventId)
+  assert.equal((await q.storageStats()).history, 0)
+})
+
 test('required groups are rechecked after a packed replay probe and may be paused', async t => {
   const q = open(t, { completionGraceMs: 0 })
   const options = { requiredGroups: ['file-reader'] }

@@ -11,6 +11,28 @@ import run
 
 
 class RunnerTests(unittest.TestCase):
+    def test_publish_only_measures_fresh_sessions_without_a_subscriber(self):
+        proc = Mock(stdin=io.BytesIO())
+        proc.wait.return_value = 0
+        # Each session starts with one initial call and one unmeasured round.
+        warm = [[b"READY"], [0, 100, 99, 1], [0, 100, 99, 1]]
+        first = warm + [[0, 1_000_000, 8, 0], [0, 4_000_000, 12, 0], [b"RSS", 1024]]
+        second = warm + [[0, 1_000_000, 4, 0], [0, 2_000_000, 8, 0], [b"RSS", 1024]]
+        with patch("run.docker", return_value="OK"), patch("run.client", return_value=proc) as client, \
+                patch("run.receive", side_effect=first + second), patch("builtins.print"), run.ExitStack() as stack:
+            cluster = run.Cluster(stack, "image", 1, publish_only=True)
+            self.assertFalse(cluster.sub)
+            cluster.counters = Mock(side_effect=[(0, 0, 0, 1, 5), (0, 0, 0, 5, 33),
+                                                 (0, 0, 0, 9, 60), (0, 0, 0, 13, 80)])
+            stats = cluster.run("rust", "rust", mode="single", width=1, n=2, warm=1,
+                                rounds=2, sessions=2, measure=True)
+        self.assertEqual([c.args[-1]["ROLE"] for c in client.call_args_list], ["pub", "pub"])
+        self.assertIsNone(stats["receiver"])
+        self.assertEqual((stats["jobs"], stats["total_jobs_s"]), (8, 1000))
+        self.assertEqual(stats["pub_throttled_rounds"], [])
+        self.assertEqual([(s["total_jobs_s"], s["median_jobs_s"], s["pub_us_job"], s["script_us_job"])
+                          for s in stats["sessions"]], [(800, 1250, 5, 7), (1333, 1500, 3, 5)])
+
     def test_reply_handles_adjacent_lines_and_stalled_partial_output(self):
         read, write = os.pipe()
         with os.fdopen(read, "rb") as pipe, os.fdopen(write, "wb", buffering=0) as writer:

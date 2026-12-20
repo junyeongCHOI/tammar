@@ -141,11 +141,15 @@ def integration(cluster):
 
 
 class Cluster:
-    def __init__(self, stack, image, count, *, subscriber_only=False, checking=False):
+    def __init__(self, stack, image, count, *, subscriber_only=False, publish_only=False, checking=False):
         self.input = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         self.dataset = None
         self.ports = [str(6379 + i) for i in range(count)]
         self.db, self.pub, self.sub = [], [], []
+        self.publish_only = publish_only
+        roles = (self.sub,) if subscriber_only else (self.pub, self.sub)
+        if publish_only:
+            roles = (self.pub,)
 
         def start(*args, cpus=1):
             network = "container:" + self.db[0] if self.db else "none"
@@ -157,7 +161,7 @@ class Cluster:
         for port in self.ports:
             self.db.append(start("valkey/valkey:9.2.2", "valkey-server", "--port", port,
                                  "--bind", "127.0.0.1", "--save", "", "--appendonly", "no"))
-            for role in ((self.sub,) if subscriber_only else (self.pub, self.sub)):
+            for role in roles:
                 # Only the non-benchmark check runs Python and JS side by side.
                 role.append(start("-v", f"{self.input}:/input:ro", image, "sleep", "infinity",
                                   cpus=2 if checking and role is self.sub else 1))
@@ -180,6 +184,13 @@ class Cluster:
             size=32, rounds=5, warm=2, sessions=1, concurrency=1, measure=False):
         library = sender in LIBRARIES
         shards = len(self.db)
+        roles = [("pub", sender, self.pub)]
+        if self.publish_only:
+            receiver = None
+            measure = True
+        else:
+            roles.insert(0, ("sub", receiver, self.sub))
+        session_stats = []
         dataset = (shards, width + (rounds + warm) * n, size, library)
         if self.dataset != dataset:
             fixtures(self.input, *dataset)
@@ -198,13 +209,23 @@ class Cluster:
                 if docker("exec", db, "valkey-cli", "-p", port, "FLUSHDB", "SYNC") != "OK":
                     raise RuntimeError("Could not reset test database")
             env["NS"] = "bench" + uuid.uuid4().hex
+            if self.publish_only:
+                # Register on every shard and exit before the publisher starts.
+                docker("exec", self.pub[0], "node", "--input-type=module", "-e", """
+                    import { Queue } from './dist/index.js'
+                    const [shards, namespace] = process.argv.slice(1)
+                    const q = new Queue({shards: shards.split(','), namespace,
+                        maintenanceIntervalMs: 0, completionGraceMs: 60000})
+                    try { await q.createConsumerGroup(1, 'bench') } finally { await q.close() }
+                """, env["SHARDS"], env["NS"])
+                pub_before = client_us["pub"]
             with ExitStack() as stack:
                 processes = []
                 for i in range(shards):
-                    for role, sdk, cid in (("sub", receiver, self.sub[i]), ("pub", sender, self.pub[i])):
+                    for role, sdk, containers in roles:
                         key = "node" if sdk == "tammar" else sdk
                         args = CLIENTS.get(key, ["node", "bench/competitors.mjs"])
-                        processes.append((role, client(stack, cid, args, dict(env, ROLE=role, INDEX=i))))
+                        processes.append((role, client(stack, containers[i], args, dict(env, ROLE=role, INDEX=i))))
                 # Launch every role before waiting, without including startup
                 # in the measured rounds. Never issue GO until all are ready.
                 for _, proc in processes:
@@ -232,6 +253,14 @@ class Cluster:
                     memory += after[2] - before[2]
                     scripts += after[3] - before[3]
                     script_us += after[4] - before[4]
+                    if self.publish_only:
+                        jobs = n * shards * rounds
+                        session_stats.append(dict(
+                            total_jobs_s=round(jobs * 1e9 / sum(elapsed[-rounds:])),
+                            median_jobs_s=statistics.median(rates[-rounds:]),
+                            pub_us_job=round((client_us["pub"] - pub_before) / jobs, 3),
+                            server_us_job=round((after[0] - before[0]) * 1e6 / jobs, 3),
+                            script_us_job=round((after[4] - before[4]) / jobs, 3)))
                 for role, proc in processes:
                     label, peak = receive(proc)
                     if label != b"RSS" or proc.wait(timeout=10):
@@ -250,9 +279,11 @@ class Cluster:
                          script_us_job=round(script_us / jobs, 3),
                          server_us_job=round(cpu * 1e6 / jobs, 3), net_bytes_job=round(net / jobs, 2),
                          memory_delta_bytes_job=round(memory / jobs, 2), scripts_1k=round(scripts * 1000 / jobs, 2),
-                         pub_peak_mib=round(max(rss["pub"]), 1), sub_peak_mib=round(max(rss["sub"]), 1),
+                         pub_peak_mib=round(max(rss["pub"]), 1), sub_peak_mib=round(max(rss["sub"], default=0), 1),
                          pub_throttled_rounds=throttled["pub"], sub_throttled_rounds=throttled["sub"],
                          samples=rates)
+            if self.publish_only:
+                stats.update(publish_only=True, sessions=session_stats)
             print(json.dumps(stats), flush=True)
             return stats
         print(f"{sender}->{receiver} {shards}x {queue} {mode}/{width} {size}B "
@@ -264,7 +295,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", default="compare", choices=["check", "compare", "sdks", "modes", "scale", "paths", "limits"])
     parser.add_argument("--clients", nargs="+", choices=CLIENTS, default=list(CLIENTS))
-    parser.add_argument("--modes", nargs="+", choices=LIMITS, default=list(LIMITS))
+    parser.add_argument("--modes", nargs="+", choices=LIMITS)
+    parser.add_argument("--publish-only", action="store_true", help="measure single publishes without a consumer in limits")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 2, 4, 8, 16])
     parser.add_argument("--shards", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--rounds", type=int, default=5)
@@ -276,6 +308,9 @@ def main():
     parser.add_argument("--scheduled", action="store_true")
     opts = parser.parse_args()
     suite = opts.suite
+    opts.modes = opts.modes or (["single"] if opts.publish_only else list(LIMITS))
+    if opts.publish_only and (suite != "limits" or opts.modes != ["single"]):
+        parser.error("use --publish-only with limits --modes single")
     if min(*opts.concurrency, opts.rounds, opts.size) < 1 or max(opts.concurrency) > 256:
         parser.error("choose concurrency 1..256 and positive rounds and size")
     if opts.warmup < 0 or opts.sessions < 1:
@@ -300,7 +335,8 @@ def main():
     image = docker("build", "-q", "--target", target, "-f", "bench/Dockerfile", ".")
     with ExitStack() as stack:
         count = opts.shards if suite == "limits" else 4 if suite == "scale" else 1
-        cluster = Cluster(stack, image, count, subscriber_only=suite == "paths", checking=suite == "check")
+        cluster = Cluster(stack, image, count, subscriber_only=suite == "paths", checking=suite == "check",
+                          publish_only=opts.publish_only)
         if suite == "limits":
             # Keep identical inputs together, including across languages.
             for mode in opts.modes:

@@ -44,3 +44,13 @@ npm run bench -- limits --clients node --modes bulk turn --width 512 --jobs 1638
 - To compare `bulk` and `turn` with the same batch size and input, set both `--width` (1 to 1,000 jobs per call) and `--jobs` (jobs per round). A turn acknowledges all blocks from the previous read together. Use individual receipts for jobs that can finish independently.
 - `pub_throttled_rounds` and `sub_throttled_rounds` list the one-based positions in `samples` where the CPU quota throttled at least one publisher or subscriber container. The aggregate includes those rounds. Node.js and Bun subscribers check each ID and compare payloads directly against the input file in memory.
 - Each JSON line includes the median and aggregate jobs per second, round times at the 95th percentile, CPU microseconds and Valkey network bytes per original, change in server memory per original, script calls per 1,000 originals and peak client memory. CPU covers the client containers during the rounds and the servers across the measurement window. The separate `pub_us_job`, `sub_us_job` and `server_us_job` counters show how the total splits between publishing, consuming and Valkey. The `script_us_job` field reports elapsed Valkey script time and is excluded from the CPU sum to avoid double counting. Server counters include a small monitoring overhead. Client peaks include startup, fixtures and warmup. Round time covers all jobs in a round. These resource measurements do not include cloud prices.
+
+### Single publishes without a consumer
+
+```sh
+npm run bench -- limits --publish-only --clients rust --modes single --shards 1 --concurrency 1 --size 32 --jobs 224 --warmup 9 --rounds 45 --sessions 12
+```
+
+`--publish-only` supports all five SDKs in `single` mode. Each session registers the `bench` group on lane 1 before starting the publishers. No consumer runs during measurement. Jobs remain queued until the session ends, so allow enough Valkey memory for the full session.
+
+The example measures 120,960 publications. The JSON includes `receiver: null` and a `sessions` array with each session's throughput, publisher CPU, Valkey CPU and script time. Compare `total_jobs_s` (jobs divided by total measured time) alongside `median_jobs_s` (median of round rates). Check `samples` for speed changes during a session.

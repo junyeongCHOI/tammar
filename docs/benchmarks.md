@@ -54,3 +54,13 @@ npm run bench -- limits --publish-only --clients rust --modes single --shards 1 
 `--publish-only` supports all five SDKs in `single` mode. Each session registers the `bench` group on lane 1 before starting the publishers. No consumer runs during measurement. Jobs remain queued until the session ends, so allow enough Valkey memory for the full session.
 
 The example measures 120,960 publications. The JSON includes `receiver: null` and a `sessions` array with each session's throughput, publisher CPU, Valkey CPU and script time. Compare `total_jobs_s` (jobs divided by total measured time) alongside `median_jobs_s` (median of round rates). Check `samples` for speed changes during a session.
+
+In a local run of this command, Rust 1.7.0 published 19,490 jobs/s overall. The median round rate was 19,739 jobs/s. The command measures the current checkout only.
+
+The README comparison used a separate run that rotated the order of three Rust builds on the same Valkey 9.2.2 server. Each build published 241,920 jobs over 24 sessions. In 12 sessions the operating system assigned CPUs. In the other 12 the publisher and Valkey each ran on a separate fixed virtual CPU. The aggregate includes all measured rounds, including slow ones.
+
+| Rust build | Published jobs/s | Valkey script time (µs/job) |
+| --- | ---: | ---: |
+| [1.5.0](https://github.com/junyeongCHOI/tammar/commit/f1afa2ccd428544f3ee5a35193e0302b1dc0a9b6) | 16,473 | 27.15 |
+| [1.6.0 before the single-event optimization](https://github.com/junyeongCHOI/tammar/commit/bcb9dda82f732ef5144382fa779450717dc5bfef) | 16,543 | 26.99 |
+| [Optimized code included in 1.7.0](https://github.com/junyeongCHOI/tammar/commit/a48718c6602e5d2d321a0fe3716bab6a30448b02) | 16,662 | 26.43 |

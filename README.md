@@ -113,6 +113,12 @@ Tammar claimed and acknowledged up to 1,000 jobs at once. Bee-Queue and BullMQ r
 
 </details>
 
+### Single-event publishing
+
+With the optimization included in 1.7.0, Rust published **16,662 jobs/s** in a local comparison, up 1.15% from 16,473 in 1.5.0. One publisher sent 32-byte jobs one at a time to one Valkey shard. One group was registered, and no consumer ran. Each rate covers 241,920 jobs across 24 sessions.
+
+All five SDKs support [`--publish-only`](docs/benchmarks.md#single-publishes-without-a-consumer). Use `total_jobs_s` for jobs divided by total measured time and `median_jobs_s` for the median of round rates.
+
 [Run tests and benchmarks](docs/benchmarks.md)
 
 ## Roadmap

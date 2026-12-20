@@ -113,6 +113,12 @@ Tammar 每次最多领取 1,000 条并批量确认。Bee-Queue 和 BullMQ 并发
 
 </details>
 
+### 逐条发布性能
+
+在本地对比测试中，采用 1.7.0 所含优化的 Rust SDK **每秒发布 16,662 条任务**，比 1.5.0 的每秒 16,473 条提高了 1.15%。一个生产者向一个 Valkey 分片逐条发送 32 字节的任务。测试注册了一个消费组，未启动消费者。每个版本测试 24 次，共计 241,920 条任务。
+
+五种 SDK 均支持使用 [`--publish-only`](docs/benchmarks.md#single-publishes-without-a-consumer) 单独测量发布性能。`total_jobs_s` 是任务总数除以总测量时间，`median_jobs_s` 是各轮每秒发布量的中位数。
+
 [运行测试和基准测试](docs/benchmarks.md)
 
 ## 路线图

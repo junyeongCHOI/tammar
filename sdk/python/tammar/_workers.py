@@ -80,9 +80,9 @@ async def process(queue, lane, group, handler, limit, concurrency, options):
     return len(rows)
 
 
-async def poll(queue, callback, stop, controller, interval_ms, idle_ms, read_load, on_sample):
-    number(interval_ms, 1, 2147483647)
-    number(idle_ms, 1, 2147483647)
+async def poll(queue, callback, stop, controller, interval_ms, idle_ms, max_idle_ms, read_load, on_sample):
+    for value in (interval_ms, idle_ms, max_idle_ms):
+        number(value, 1, 2147483647)
     if any(fn is not None and not callable(fn) for fn in (read_load, on_sample)):
         raise TypeError("Expected worker callbacks")
     control = Controller(controller)
@@ -90,11 +90,12 @@ async def poll(queue, callback, stop, controller, interval_ms, idle_ms, read_loa
     loop = asyncio.get_running_loop()
     started = loop.time()
     polls = hits = completed = latency = 0
+    wait, cap = idle_ms, max(idle_ms, max_idle_ms)
     running, idle = set(), set()
     signals = {asyncio.create_task(signal.wait()) for signal in (queue._stop, stop) if signal is not None}
 
     async def once():
-        nonlocal polls, hits, completed, latency
+        nonlocal polls, hits, completed, latency, wait
         before = loop.time()
         count = await callback()
         polls += 1
@@ -102,11 +103,13 @@ async def poll(queue, callback, stop, controller, interval_ms, idle_ms, read_loa
             hits += 1
             completed += count
             latency += (loop.time() - before) * 1000
+            wait = idle_ms
         else:
+            delay, wait = wait, min(wait * 2, cap)
             task = asyncio.current_task()
             idle.add(task)
             try:
-                await asyncio.sleep(idle_ms / 1000)
+                await asyncio.sleep(delay / 1000)
             finally:
                 idle.discard(task)
 

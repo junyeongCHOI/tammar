@@ -139,7 +139,9 @@ impl DistributedQueue {
         let halted = AtomicBool::new(false);
         let done = || stop.load(Ordering::Acquire) || halted.load(Ordering::Acquire);
         let stats = std::sync::Mutex::new([0u64; 4]);
+        let cap = pool.max_idle.max(pool.idle);
         let worker = |i| {
+            let mut wait = pool.idle;
             while !done() {
                 if i >= width.load(Ordering::Relaxed) {
                     thread::park_timeout(Duration::from_secs(1));
@@ -163,7 +165,10 @@ impl DistributedQueue {
                     }
                 }
                 if n == 0 {
-                    thread::park_timeout(pool.idle)
+                    thread::park_timeout(wait);
+                    wait = (wait * 2).min(cap);
+                } else {
+                    wait = pool.idle;
                 }
             }
             Ok(())
@@ -220,7 +225,9 @@ pub struct WorkerPool<'a> {
     pub min: usize,
     pub max: usize,
     pub limit: usize,
+    /// Empty polls wait `idle`, doubling up to `max_idle` until a poll finds work.
     pub idle: Duration,
+    pub max_idle: Duration,
     pub target_latency_ms: u32,
 }
 impl Default for WorkerPool<'_> {
@@ -231,6 +238,7 @@ impl Default for WorkerPool<'_> {
             max: 16,
             limit: 64,
             idle: Duration::from_millis(10),
+            max_idle: Duration::from_secs(1),
             target_latency_ms: 25,
         }
     }

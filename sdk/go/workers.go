@@ -145,12 +145,14 @@ func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group
 	return len(rows), nil
 }
 
+// WorkerOptions: empty polls wait Idle (default 25ms), doubling up to MaxIdle (default 1s)
+// until a poll finds work.
 type WorkerOptions struct {
 	ProcessOptions
-	Adaptive       Object // min, max, initial, targetLatencyMs, workersPerUnit
-	Interval, Idle time.Duration
-	ReadLoad       func() (Object, error)
-	OnSample       func(Object, int) error
+	Adaptive                Object // min, max, initial, targetLatencyMs, workersPerUnit
+	Interval, Idle, MaxIdle time.Duration
+	ReadLoad                func() (Object, error)
+	OnSample                func(Object, int) error
 }
 
 // RunEventWorkers stops admitting new polls on cancellation and drains in-flight handlers.
@@ -161,9 +163,13 @@ func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, gro
 	if o.Idle == 0 {
 		o.Idle = 25 * time.Millisecond
 	}
-	if handle == nil || o.Interval < time.Millisecond || o.Idle < time.Millisecond {
+	if o.MaxIdle == 0 {
+		o.MaxIdle = time.Second
+	}
+	if handle == nil || o.Interval < time.Millisecond || o.Idle < time.Millisecond || o.MaxIdle < 0 {
 		return errInvalid
 	}
+	o.MaxIdle = max(o.MaxIdle, o.Idle)
 	pool, err := q.object(ctx, "adaptiveWorkers", o.Adaptive)
 	if err != nil {
 		return err
@@ -186,22 +192,23 @@ func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, gro
 	start := time.Now()
 	var total, hits, polls, running int
 	var busy time.Duration
+	wait := o.Idle
 	var faults []error
 	for ctx.Err() == nil && len(faults) == 0 {
 		for running < width {
 			running++
-			go func() {
+			go func(wait time.Duration) {
 				t := time.Now()
 				n, e := q.ProcessEvents(steady, lane, group, handle, o.ProcessOptions)
 				elapsed := time.Since(t)
 				if n == 0 && e == nil {
 					select {
 					case <-ctx.Done():
-					case <-time.After(o.Idle):
+					case <-time.After(wait):
 					}
 				}
 				done <- poll{n, elapsed, e}
-			}()
+			}(wait)
 		}
 		select {
 		case <-ctx.Done():
@@ -212,6 +219,9 @@ func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, gro
 				total += p.n
 				hits++
 				busy += p.elapsed
+				wait = o.Idle
+			} else {
+				wait = min(2*wait, o.MaxIdle)
 			}
 			if p.err != nil {
 				faults = append(faults, p.err)

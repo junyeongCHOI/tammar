@@ -56,6 +56,7 @@ asyncio.run(main())
 ```
 
 - Keep the endpoint order, shard count and namespace settings identical on every client. Workers in one pool share shards. Pass `stop=asyncio.Event()` to control shutdown, then set the event and await the worker task. Use `process_events` for one poll. Both accept sync or async callbacks and settle each result. Close outside callbacks.
+- Empty polls wait `idle_ms` (default 25), doubling up to `max_idle_ms` (default 1000) until a poll finds work.
 - Existing UUIDs route by suffix. `new_event_ids(n)` allocates fresh UUIDs on a single shard and rotates the shard per call. Persist IDs before publishing. Enable `fast_single=True`, `auto_batch=False` and `completion_grace_ms=0` for compact single events when immediate reuse after ACK is safe.
 - Automatic packing starts at 64 events with a 2 ms flush deadline. Set `auto_batch={"max_items": 64, "max_wait_ms": 1}` to fix the batch size. The default pending limits are 16,384 events and 64 MiB. Use `max_connections` to cap each endpoint pool.
 - Configure `fanout_groups=["a", "b"]` and `ready_fanout=True` on all clients in a dedicated namespace to use `consume_ready_fanout_pages`. ACK intact pages with `ack_ready_fanout_pages`. For fallback pages, consume each subscription separately. Settle blocks on their originating queue. `release(*blocks)` invalidates local handles without sending ACKs.

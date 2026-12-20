@@ -14,6 +14,10 @@ include = ["rust/**", "internal/protocol/*.lua", "Cargo.toml", "LICENSE"]
 [lib]
 path = "rust/src/lib.rs"
 
+[[test]]
+name = "workers"
+path = "rust/workers_test.rs"
+
 [dependencies]
 base64 = "0.22"
 bytes = "1"

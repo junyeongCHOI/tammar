@@ -382,7 +382,7 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
         return await self._track(process(self, lane, group, handler, limit, concurrency, options))
 
     async def run_event_workers(self, lane, group, handler, *, stop=None, interval_ms=1000, idle_ms=25,
-                                min_workers=1, max_workers=16, initial=None, workers_per_unit=1,
+                                max_idle_ms=1000, min_workers=1, max_workers=16, initial=None, workers_per_unit=1,
                                 target_latency_ms=25, read_load=None, on_sample=None, limit=64,
                                 concurrency=1, **options):
         controller = dict(min=min_workers, max=max_workers, workersPerUnit=workers_per_unit,
@@ -393,7 +393,7 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
         def claim():
             return process(self, lane, group, handler, limit, concurrency, options)
 
-        await self._track(poll(self, claim, stop, controller, interval_ms, idle_ms, read_load, on_sample))
+        await self._track(poll(self, claim, stop, controller, interval_ms, idle_ms, max_idle_ms, read_load, on_sample))
 
 
     async def workers_for_capacity(self, capacity, workers_per_unit=1, minimum=1, maximum=16):

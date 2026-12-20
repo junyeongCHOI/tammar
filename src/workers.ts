@@ -177,7 +177,9 @@ export function linkSignals(a: AbortSignal, b: AbortSignal): { signal: AbortSign
 export interface WorkerPoolOptions extends WorkerOptions {
   signal?: AbortSignal;
   intervalMs?: number;
+  /** Empty polls wait `idleMs` (default 25), doubling up to `maxIdleMs` (default 1000) until a poll finds work. */
   idleMs?: number;
+  maxIdleMs?: number;
   /** Supply cached measurements. Called once per interval, outside the polling path. */
   readLoad?: () => WorkerLoad | Promise<WorkerLoad>;
   onSample?: (sample: WorkerSample, concurrency: number) => void | Promise<void>;
@@ -201,17 +203,18 @@ export async function pollWorkers(
   options: WorkerPoolOptions,
   striped: boolean
 ): Promise<void> {
-  const { signal, intervalMs = 1000, idleMs = 25, readLoad, onSample } = options;
+  const { signal, intervalMs = 1000, idleMs = 25, maxIdleMs = 1000, readLoad, onSample } = options;
   if (typeof handle !== 'function' || (readLoad !== undefined && typeof readLoad !== 'function') ||
       (onSample !== undefined && typeof onSample !== 'function'))
     throw new TypeError('Expected worker callbacks');
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('Expected an AbortSignal');
-  for (const delay of [intervalMs, idleMs]) {
+  for (const delay of [intervalMs, idleMs, maxIdleMs]) {
     if (!Number.isInteger(delay) || delay < 1 || delay > 2147483647) throw new RangeError('Invalid worker timer');
   }
   const controller = new AdaptiveWorkers(options);
   if (signal?.aborted) return;
   const ready = new Float64Array(SHARDS);
+  const waits = new Float64Array(SHARDS).fill(idleMs), cap = Math.max(idleMs, maxIdleMs);
   let cursor = 0,
     inFlight = 0,
     measuring = false,
@@ -280,7 +283,8 @@ export async function pollWorkers(
           hits++;
           latency += now - since;
         }
-        ready[shard] = n ? 0 : now + idleMs;
+        ready[shard] = n ? 0 : now + waits[shard];
+        waits[shard] = n ? idleMs : Math.min(waits[shard] * 2, cap);
       } catch (error) {
         fail(error);
       } finally {

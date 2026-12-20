@@ -61,6 +61,8 @@ For [independent discovery](guide.md#find-due-events), allow normal claim permis
 
 Larger ready polls can reduce round trips and increase per-command work. Test `maxPages` against the busiest slot. This setting does not track ECPUs or adjust itself.
 
+Every poll runs a script and consumes ECPUs, even when it finds nothing. An idle worker backs off to one poll per `maxIdleMs` (default 1 second). Raise it to cut idle cost, or lower it for faster first delivery after a quiet period.
+
 For joint reads and ACKs, allow `HGET` on state and subscription keys. Joint reads also need it on group and body keys. Multi-page polls need `HMGET` on group keys. A turn that confirms previous pages also checks `ZRANGEBYSCORE` on ready-lane, timer and history indexes. Test both empty and populated polls with the worker's credentials.
 
 Before a discard or redrive, Tammar checks permissions to update state, remove dead letters and settle expired work. A role limited to deleting individual dead letters may now receive `NOPERM`. Test both operations with partial and expired packs. Check `HINCRBY` on state, `ZSCORE` on timers, `ZREM` on the dead-letter index and the normal settlement commands above.

@@ -87,6 +87,7 @@ return q.RunEventWorkers(ctx, 1, "work", handler, tammar.WorkerOptions{
 ```
 
 - Keep the same ordered endpoints and `NamespaceSlots` on every client. For cluster mode repeat the TLS writer URL and set `Cluster: true`. Use a new namespace when changing layouts.
+- Empty polls wait `Idle` (default 25 ms), doubling up to `MaxIdle` (default 1 second) until a poll finds work.
 - Check `AssignedShards` or await `RefreshAssignment`. A handler receives `(context.Context, tammar.Delivery)` and returns an error on failure. Cancel the worker context before closing the queue.
 - Use `PublishEvents`, `ConsumeEvents` and `AckEvents` for binary batches. Copy a payload with `bytes.Clone` if keeping it beyond the batch. Settle returned blocks or call `Release` on unused handles.
 - Pass additional queue settings in `Extra`. For [S3 archival](../../docs/archive.md), use the AWS SDK for Go default credential chain and set `S3: &tammar.S3Options{Bucket: bucket, Region: region}`. Configure `SetRetention(ctx, tammar.Object{"kind":"dlq", "lane":1, "group":"work"}, tammar.RetentionPolicy{Action:"archive"})`. The default delay is one hour.

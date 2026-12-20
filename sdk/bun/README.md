@@ -23,5 +23,6 @@ await queue.drainEventBlocks(1, 'workers', blocks => {
 
 - `tammar/bun` exposes the [TypeScript API](../../docs/guide.md) and supports `await using` for cleanup. Keep a queue open across calls.
 - Pass a `Buffer`, `Uint8Array` or `ArrayBuffer`. Typed array views preserve offsets. Use `publishEvents` for batches that are already available.
+- Set [`requiredGroups`](../../docs/guide.md#required-consumer-groups) on an event or pass `{ requiredGroups: ['workers'] }` as the third argument to either publish method. The group must already subscribe to the job type.
 - `drainEventBlocks` runs one handler at a time, up to 512 events by default. It acknowledges a successful batch with the next read when possible. It returns the acknowledged count on the first empty read or after an abort. Use `{ scheduled: true }` for due jobs.
 - An exception leaves that batch unacknowledged. Finish before the ACK deadline. Use `processEvents` for per-event failures and `block.copyPayload(i)` to retain one payload. Close the queue outside the handler.

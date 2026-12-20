@@ -6,7 +6,7 @@ from base64 import urlsafe_b64encode
 
 import orjson
 
-from . import Event, _digest, _ttl, _uuid
+from . import Event, _digest, _required_groups, _ttl, _uuid
 from ._codec import Delivery
 from ._pages import event_dict
 from ._protocol import flag, lane_id, name
@@ -26,13 +26,16 @@ class Single:
                 return await _eval(node.client, file, node.compact, route, first, second, body, self._layout)
             return await _eval(node.client, file, node.compact, route, first, second, body)
 
-    async def publish_event(self, lane, event, *, ttl_ms=None):
+    async def publish_event(self, lane, event, *, ttl_ms=None, required_groups=None):
         if self._auto:
-            return await super().publish_event(lane, event, ttl_ms=ttl_ms)
+            return await super().publish_event(lane, event, ttl_ms=ttl_ms, required_groups=required_groups)
         if self._closing:
             raise RuntimeError("Queue closing")
         if type(event) is not Event:
             raise TypeError("Expected an Event")
+        groups = event.required_groups
+        if required_groups is not None:
+            groups = _required_groups(required_groups, groups)
         size = len(event.payload)
         if self._count >= self._max_pending or self._bytes + size > self._max_bytes:
             raise BufferError("Await outstanding publishes before adding more")
@@ -42,9 +45,9 @@ class Single:
         self._bytes += size
         try:
             async with self._writers:
-                if not self._fast or self._grace:
+                if not self._fast or self._grace or groups:
                     route = lane_id(lane)
-                    accepted = await self._publish_one(route, event, _ttl(ttl_ms))
+                    accepted = await self._publish_one(route, event, _ttl(ttl_ms), groups)
                 else:
                     accepted = await self._offer(lane, event, ttl_ms)
                 if accepted and self._width > 1:
@@ -62,7 +65,7 @@ class Single:
         at, kind, uid = event.scheduled_at_ms, event.type, event.event_id
         scheduled = at is not None
         wire = self._codec.encode(event.payload)
-        signature = urlsafe_b64encode(_digest(f"{key}|{kind}|".encode(), event))[:-1]
+        signature = urlsafe_b64encode(_digest(key, event))[:-1]
         if (len(wire) <= 4096 and (not scheduled or 10**12 <= at < 9 * 10**12) and ttl < 10**12):
             # Keep just the last route. IDs, timestamps and bodies remain per event.
             args = (key, kind, scheduled, ttl)
@@ -85,7 +88,7 @@ class Single:
             if answer not in (-1, -2):
                 raise RuntimeError("Invalid offer response")
         # A full or incompatible compact queue can reuse the same body and signature.
-        return await self._publish_one(key, event, ttl, wire, signature)
+        return await self._publish_one(key, event, ttl, wire=wire, signature=signature)
 
     def _decode_single(self, row, seed, scheduled):
         if len(row) < 87 or row[84] not in (48, 49) or not 1 <= row[85] <= 128 or len(row) < 86 + row[85]:

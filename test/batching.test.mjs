@@ -13,6 +13,60 @@ import { shardIndex } from '../dist/shard-data.js'
 const hex = n => (n >>> 0).toString(16).padStart(8, '0')
 const uuid = (n, suffix = n) => hex(n) + '-abcd-4000-8000-0000' + hex(suffix)
 
+test('plain publishes keep their wire shape and group requirements share one command per type', async t => {
+  const q = new Queue({ url: 'redis://127.0.0.1:1', maintenanceIntervalMs: 0 })
+  t.after(() => q.close())
+  const calls = []
+  q.engine.run = async (op, args) => {
+    calls.push([op, args])
+    return op === 'e:pack' ? 1 : args.items.map(() => 1)
+  }
+  const job = i => ({ eventId: uuid(i), type: 'job', payload: Buffer.of(i) })
+  const batch = Array.from({ length: 512 }, (_, i) => job(i))
+  assert.equal(await q.publishEvent(1, job(1)), true)
+  assert.equal(await q.publishEvents(1, batch, 60_000), 512)
+  assert.equal(await q.publishEvents(1, batch, { requiredGroups: [] }), 512)
+  assert.deepEqual(calls.map(([op]) => op), ['e:publish', 'e:pack', 'e:pack'])
+  for (const [, args] of calls) assert.equal('requiredGroups' in args, false)
+  assert.equal(calls[0][1].items[0].length, 8)
+  assert.equal(calls[1][1].ttl, 60_000)
+
+  const names = ['b', 'a', 'a']
+  const writes = [
+    q.publishEvent(1, { ...job(1), requiredGroups: names }),
+    q.publishEvent(1, job(2), { requiredGroups: ['a', 'b'] }),
+    q.publishEvent(1, job(3)),
+    q.publishEvent(1, job(4), { requiredGroups: ['a'] })
+  ]
+  names.length = 0
+  await q.flush()
+  assert.deepEqual(await Promise.all(writes), [true, true, true, true])
+  assert.deepEqual(calls.slice(3).map(([op, args]) => [op, args.requiredGroups]), [
+    ['e:pack', ['a', 'b']], ['e:publish', undefined], ['e:publish', ['a']]
+  ])
+  calls.length = 0
+  batch[511].requiredGroups = ['b']
+  await q.publishEvents(1, batch, { requiredGroups: ['a'], ttlMs: 100 })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], 'e:pack')
+  assert.deepEqual(calls[0][1].requiredGroups, ['a', 'b'])
+  assert.equal(calls[0][1].ttl, 100)
+})
+
+test('malformed required groups fail before any publication', async t => {
+  const q = new Queue({ url: 'redis://127.0.0.1:1', maintenanceIntervalMs: 0 })
+  t.after(() => q.close())
+  const event = { eventId: uuid(1), type: 'job', payload: Buffer.of(1) }
+  let count = 0
+  q.engine.run = async () => { count++; return [1] }
+  for (const requiredGroups of ['a', null, {}, [''], [' x'], ['x\0y'], ['가'.repeat(43)], [42], Array(1)]) {
+    await assert.rejects(q.publishEvent(1, { ...event, requiredGroups }), TypeError)
+    await assert.rejects(q.publishEvents(1, [event], { requiredGroups }), TypeError)
+    await assert.rejects(q.publishEvents(1, [{ ...event, requiredGroups }]), TypeError)
+  }
+  assert.equal(count, 0)
+})
+
 test('mixed schedules and large lane IDs retain their original data and results', async () => {
   const lanes = [5, 5n + (1n << 32n), 5n - (1n << 32n), (1n << 63n) - 1n]
   const seen = new Set()

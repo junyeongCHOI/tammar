@@ -33,6 +33,8 @@ import { millis, ttl, type ProcessEventsOptions } from './types.js';
 import {
   consumerArgs,
   consumerName,
+  groupNames,
+  publishOptions,
   eventBatch,
   eventBuffer,
   prepareEvents,
@@ -44,6 +46,7 @@ import {
   eventUuids,
   failureReason,
   type EventToPublish,
+  type PublishOptions,
   type ConsumerGroupOptions,
   type ConsumeEventOptions,
   type DeliveredEvent,
@@ -69,6 +72,7 @@ export type {
 } from './groups.js';
 export type {
   EventToPublish,
+  PublishOptions,
   ConsumerGroupOptions,
   ConsumeEventOptions,
   DeliveredEvent,
@@ -143,6 +147,12 @@ type EventRows = [Buffer, Buffer | Buffer[] | null, (Buffer | null)?, Buffer?, B
 
 // The low six bits of a packed DLQ entry select the frame rank. The rest select the page row.
 type DeadPage = ([Buffer, Buffer | null] | [Buffer, Buffer, Buffer, Buffer | null, number[]])[];
+
+// Keep the existing request shape on the unguarded publication path.
+function publication<T extends object>(args: T & { requiredGroups?: string[] }, groups?: string[]) {
+  if (groups) args.requiredGroups = groups;
+  return args;
+}
 
 function subscriber(lane: LaneId, group: string) {
   return { lane: String(laneParam(lane)), name: consumerName(group) };
@@ -368,32 +378,40 @@ export class Queue extends LegacyQueue {
     return this.lastType = entry;
   }
 
-  publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number): Promise<boolean> {
+  publishEvent(lane: LaneId, event: EventToPublish, ttlMs?: number | PublishOptions): Promise<boolean> {
     try {
+      const names = event.requiredGroups;
+      let requiredGroups = names === undefined ? undefined : groupNames(names);
+      if (typeof ttlMs === 'object') {
+        const options = publishOptions(ttlMs);
+        ttlMs = options.ttlMs;
+        if (options.groups) requiredGroups = requiredGroups
+          ? [...new Set(requiredGroups.concat(options.groups))].sort() : options.groups;
+      }
       const body = eventBuffer(event.payload);
-      if (!this.auto) return this.submit(1, body.length, () => this.publishSingle(lane, event, body, ttlMs));
+      const life = ttl(ttlMs);
+      if (!this.auto) return this.submit(1, body.length, () => this.publishSingle(lane, event, body, life, requiredGroups));
       const id = event.eventId;
       const scheduled = event.scheduledAt ?? null;
-      const life = ttl(ttlMs);
       const type = this.checkedType(event.type);
-      return this.auto.push('event', lane, id, body, scheduled, life, type.name, type.hash);
+      return this.auto.push('event', lane, id, body, scheduled, life, type.name, type.hash, requiredGroups);
     } catch (error) {
       return Promise.reject(error);
     }
   }
 
-  private async publishSingle(lane: LaneId, event: EventToPublish, input: Buffer, ttlMs?: number): Promise<boolean> {
+  private async publishSingle(lane: LaneId, event: EventToPublish, input: Buffer, expiry: number | null, requiredGroups?: string[]): Promise<boolean> {
     const id = normalizedUuid(event.eventId);
     const kind = this.checkedType(event.type).name;
     const scheduledAt = event.scheduledAt;
     const at = scheduledAt == null ? false : millis(scheduledAt);
-    const expiry = ttl(ttlMs);
     const scheduled = at !== false;
     const index = scheduled ? 1 : 0;
     let stream = this.streams[index];
     if (!stream || stream.lane !== lane || stream.kind !== kind || stream.expiry !== expiry) {
       const key = String(laneParam(lane));
-      stream = this.streams[index] = { lane, key, kind, expiry, prefix: key + '|' + kind + '|',
+      // Immediate events on this route share the entire signature prefix.
+      stream = this.streams[index] = { lane, key, kind, expiry, prefix: key + '|' + kind + (scheduled ? '|' : '|false|'),
         route: (scheduled ? 'S' : 'I') + JSON.stringify(this.fanoutGroups
           ? [key, kind, scheduled, expiry ?? false, this.fanoutGroups]
           : [key, kind, scheduled, expiry ?? false]) };
@@ -404,9 +422,9 @@ export class Queue extends LegacyQueue {
     if (shared) this.encoder?.checkSize(input);
     const body = shared ? Buffer.from(input) : input;
     const encoded = this.encoder?.encode(body) ?? body;
-    const signature = eventSignature(stream.prefix + at + '|', body);
+    const signature = eventSignature(at === false ? stream.prefix : stream.prefix + at + '|', body);
     let wire: Buffer;
-    if (this.fastSingle && !this.engine.grace && encoded.length <= 4096 &&
+    if (this.fastSingle && !requiredGroups && !this.engine.grace && encoded.length <= 4096 &&
         (at === false || (at >= 1000000000000 && at < 9000000000000)) && (!expiry || expiry < 1000000000000)) {
       // The fast path snapshots the payload directly into the command.
       const result = await this.engine.offer(stream.route, id, signature, kind, encoded !== body, encoded, at);
@@ -414,9 +432,9 @@ export class Queue extends LegacyQueue {
       this.regularReads = true;
       wire = result;
     } else wire = encoded === body && !shared ? Buffer.from(body) : encoded;
-    const result = await this.engine.run('e:publish', {
+    const result = await this.engine.run('e:publish', publication({
       lane: stream.key, ttl: expiry ?? false, items: [[id, signature, kind, at, 1, false, encoded !== body]],
-    }, [wire]);
+    }, requiredGroups), [wire]);
     if (result[0] === -2) {
       // An intact shared frame has no per-item digest until expanded.
       const [, frame, [[, pos]]] = result[1][0];
@@ -430,12 +448,18 @@ export class Queue extends LegacyQueue {
     return result[0] === 1;
   }
 
-  async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number): Promise<number> {
+  async publishEvents(lane: LaneId, events: readonly EventToPublish[], ttlMs?: number | PublishOptions): Promise<number> {
     if (this.closing) throw new Error('Queue closed');
+    let requiredGroups: string[] | undefined;
+    if (typeof ttlMs === 'object') {
+      const options = publishOptions(ttlMs);
+      ttlMs = options.ttlMs;
+      requiredGroups = options.groups;
+    }
     // Large single-shard requests go straight to packIds, which validates
     // the whole vector. Smaller writes may be combined with other callers.
     const vectorAbove = this.pack ? (this.auto ? COMBINE_LIMIT : 64) : Infinity;
-    const input = prepareEvents(events, this.encoder, this.shardCount, vectorAbove);
+    const input = prepareEvents(events, this.encoder, this.shardCount, vectorAbove, requiredGroups);
     return this.submit(input.ids.length, input.bytes, () => {
       const batch = eventBatch(lane, input, ttl(ttlMs), this.shardCount, this.pack, this.bulk, this.auto?.pool);
       if (batch instanceof Promise) return batch;
@@ -507,12 +531,30 @@ export class Queue extends LegacyQueue {
       return b.ids.map((_, i) => timeAt(i) || 0);
     };
     const timestamp = (i: number) => uniform ? at : timeAt(i);
+    let requiredGroups = b.requiredGroups;
+    if (packable && b.requiredByType) {
+      const names = b.requiredByType.get(kind);
+      if (names) requiredGroups = requiredGroups ? Array.from(new Set([...requiredGroups, ...names])) : [...names];
+    }
     let hashes: Buffer | undefined;
     const signatures = () => (hashes ??= signFrames(b.frames ?? [b.bodies], count,
       lane, b.commonType ?? typeAt, timestamp, uniform, bodies));
     let verified: string[] | undefined;
     const send = async (wireBodies: Buffer[], packed: boolean, items: unknown[][]) => {
-      const args = { lane, items, packed, batch: packed ? randomUUID() : undefined, ttl: b.ttl ?? false, validateOnly };
+      if (!packable && b.requiredByType) {
+        // Carry each type's requirements once, including on mixed replay retries.
+        const sent = new Set<string>();
+        for (let i = 0; i < items.length; i++) {
+          const type = typeAt(i);
+          const names = b.requiredByType.get(type);
+          if (names && !sent.has(type)) {
+            items[i][8] = [...names];
+            sent.add(type);
+          }
+        }
+      }
+      const args = publication({ lane, items, packed, batch: packed ? randomUUID() : undefined,
+        ttl: b.ttl ?? false, validateOnly }, requiredGroups);
       for (let round = 0; round <= items.length; round++) {
         const result = await this.engine.run('e:publish', args, wireBodies);
         if (!Array.isArray(result) || result[0] !== -2) return result;
@@ -568,7 +610,9 @@ export class Queue extends LegacyQueue {
     if (validateOnly && packable) {
       // The sealed shard keeps the same ID order for validation and commit.
       if (this.shardCount > 1) b.packedIds ??= packIds(b.ids);
-      const result = await this.engine.run('e:pack', { lane, ids: b.ids, packedIds: b.packedIds, kind, validateOnly });
+      const result = await this.engine.run('e:pack', publication({
+        lane, ids: b.ids, packedIds: b.packedIds, kind, validateOnly
+      }, requiredGroups));
       if (result === 1) return [];
       if (Array.isArray(result)) return verifyReplay(result, this.frame ?? new PayloadCodec({ maxBytes: FRAME_LIMIT }));
     }
@@ -583,7 +627,7 @@ export class Queue extends LegacyQueue {
       // Independent readers often turn one explicit page at a time. Keep larger pages
       // intact so one ACK retains one history entry, even in a shared write command.
       const mergeLimit = this.fanoutGroups || !this.engine.grace ? 32 : 15;
-      const pending = explicit && this.auto && !b.frames && count <= mergeLimit && b.bodies.length <= ceiling
+      const pending = explicit && this.auto && !b.frames && count <= mergeLimit && b.bodies.length <= ceiling && !requiredGroups
         ? { codec: this.frame, dates: b.timestamps, ceiling } : undefined;
       for (const group of source) {
         if (group.length > FRAME_LIMIT) break;
@@ -611,7 +655,7 @@ export class Queue extends LegacyQueue {
           ? compactSchedule(b.timestamps ?? b.dates!, groups, b.immediateFrames) : undefined;
         const accepted = await this.engine.run(
           'e:pack',
-          {
+          publication({
             lane,
             ids: b.ids,
             packedIds: b.packedIds,
@@ -627,7 +671,7 @@ export class Queue extends LegacyQueue {
             coalesce: this.fanoutCoalesceMs,
             ttl: b.ttl ?? false,
             frames: groups,
-          },
+          }, requiredGroups),
           frames
         );
         // A fallback may still need the envelopes. Only recycle confirmed writes.
@@ -665,7 +709,7 @@ export class Queue extends LegacyQueue {
       }
       const ok = await this.engine.run(
         'e:pack',
-        {
+        publication({
           lane,
           ids: b.ids,
           packedIds: b.packedIds,
@@ -677,7 +721,7 @@ export class Queue extends LegacyQueue {
           frames,
           separate: true,
           enc,
-        },
+        }, requiredGroups),
         encoded
       );
       if (ok === 1) return new Array<boolean>(raw.length).fill(true);

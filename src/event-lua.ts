@@ -404,7 +404,7 @@ local function signal(lane,at,due)
     call('ZADD',A,'LT',due,hint)
     lastSignal,lastDue=hint,due
 end
-local share,routing,recipients,rememberRoute
+local share,routing,recipients,rememberRoute,includesGroups
 local publishedRoute,remembered
 if op=='e:publish' or op=='e:pack' or op=='e:prime' or op=='e:renew' then
     -- Store each payload once. Register all matching subscribers in three commands.
@@ -497,6 +497,31 @@ if op=='e:publish' or op=='e:pack' or op=='e:prime' or op=='e:renew' then
     function rememberRoute(lane,route)
         if route and redis.acl_check_cmd('HSET',C,'x','x') then configure('route:'..lane,route) end
     end
+    -- Compact unguarded singles and ordinary packs need no guard helpers.
+    -- Individual lists occupy slot 9 after the optional replay proof.
+    if p.requiredGroups or (op=='e:publish' and (#p.items>1 or p.items[1][9])) then
+        -- Check the actual delivery list, including cached filters. Alias lookups and
+        -- membership sets are shared only within this invocation, never across edits.
+        local aliases,sets
+        function includesGroups(dest,names)
+            if not aliases then aliases,sets={},{} end
+            local members=sets[dest]
+            if not members then
+                members={}
+                for _,gid in ipairs(dest) do members[gid]=true end
+                sets[dest]=members
+            end
+            for _,name in ipairs(names) do
+                local gid=aliases[name]
+                if not gid then
+                    gid=call('HGET',C,'n:'..p.lane..':'..name)
+                    aliases[name]=gid
+                end
+                if not members[gid] then return false end
+            end
+            return true
+        end
+    end
     ${primeSingle}
 end
 ${publicationChecks}
@@ -539,6 +564,10 @@ if op=='e:publish' and not p.validateOnly and #p.items==1 and not A and not p.pa
     local dest=recipients(publishedRoute,x[3],p.lane)
     local sigKey=skey(id)
     if #dest>0 and #dest<=64 and call('HEXISTS',S,sigKey)==0 then
+        if includesGroups and ((p.requiredGroups and not includesGroups(dest,p.requiredGroups))
+            or (x[9] and not includesGroups(dest,x[9]))) then
+            return err('required consumer group missing or not subscribed')
+        end
         local gid=dest[1]
         local invalid=eventKeysError(false,p.ttl)
         if invalid then return invalid end
@@ -1447,6 +1476,9 @@ if op=='e:pack' then
     else
         if not canPublish(p.lane) then return err('lane closed to publishing') end
         dest,remember=targets(p.lane,p.kind)
+        if p.requiredGroups and not includesGroups(dest,p.requiredGroups) then
+            return err('required consumer group missing or not subscribed')
+        end
         if #dest==0 then return 0 end
     end
     local keys
@@ -1638,6 +1670,19 @@ if op=='e:publish' then
     -- Validate the complete request before mutating the queue. Lua errors do not roll back writes.
     for i,x in ipairs(p.items) do
         local id,sig,kind=x[1],x[2],x[3]
+        if includesGroups and (p.requiredGroups or x[9]) then
+            local dest=route[kind]
+            if not dest then
+                dest=recipients(publishedRoute,kind,p.lane)
+                if p.requiredGroups and not includesGroups(dest,p.requiredGroups) then
+                    return err('required consumer group missing or not subscribed')
+                end
+                if #dest>0 then route[kind]=dest end
+            end
+            if x[9] and not includesGroups(dest,x[9]) then
+                return err('required consumer group missing or not subscribed')
+            end
+        end
         if seen[id] then return err('duplicate ID in batch') end
         seen[id]=true
         local field=priorKeys and priorKeys[i] or skey(id)

@@ -49,6 +49,7 @@ Node.js と Bun の `Queue` で使う主なメソッドと設定です。例の 
 | --- | --- | --- |
 | [購読設定](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | 登録前にグループを作成し、受け取るジョブの種類を指定します。 |
 | [単件・一括登録](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 一度に最大1,000件を登録できます。一括登録では新規登録数を返します。 |
+| [必須の購読グループ](docs/guide.md#required-consumer-groups) | `requiredGroups` | 指定したグループが未登録の場合やフィルターが一致しない場合は、単件・一括ともに登録を拒否します。ワーカーは後から起動できます。 |
 | [予約実行](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 時刻を `Date` で指定し、即時ジョブとは別に取得します。有効期間は予約時刻から始まります。 |
 | [自動処理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` は1回分を処理し、`runEventWorkers` は取得を続けます。どちらも成功時に完了を通知します。 |
 | [手動処理](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 受信ごとに発行される `receipt` で成功または失敗を通知します。 |

@@ -426,6 +426,22 @@ func (q *DistributedClient) pages(ctx context.Context, g string, routes any, lim
 	}
 	return out, nil
 }
+
+// A malformed requiredGroups must never silently become an unchecked publish.
+func requestedGroups(o Object) ([]string, error) {
+	raw, ok := o["requiredGroups"]
+	if !ok {
+		return nil, nil
+	}
+	names := sliceOf[string](raw)
+	if names == nil {
+		if _, typed := raw.([]string); !typed {
+			return nil, errInvalid
+		}
+	}
+	return names, validateGroupNames(names)
+}
+
 func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) (any, error) {
 	lane, g := num(a[0], 0), str(a[1])
 	switch op {
@@ -435,6 +451,20 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 		if one {
 			rows = []Object{obj(a[1])}
 		}
+		ttl := num(a[2], 0)
+		var groups *publicationGroups
+		if opts := obj(a[2]); opts != nil {
+			if v, exists := opts["ttlMs"]; exists {
+				ttl = num(v, -1)
+			}
+			names, err := requestedGroups(opts)
+			if err != nil {
+				return nil, err
+			}
+			if len(names) > 0 {
+				groups = &publicationGroups{all: names}
+			}
+		}
 		events := make([]Event, len(rows))
 		for i, row := range rows {
 			body, ok := row["payload"].([]byte)
@@ -443,11 +473,28 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 			}
 			at, _ := row["scheduledAt"].(time.Time)
 			events[i] = Event{ID: str(row["eventId"]), Type: str(row["type"]), Payload: body, ScheduledAt: at}
+			names, err := requestedGroups(row)
+			if err != nil {
+				return nil, err
+			}
+			if len(names) != 0 {
+				if groups == nil {
+					groups = &publicationGroups{}
+				}
+				if groups.byID == nil {
+					groups.byID = make(map[string][]string)
+				}
+				groups.byID[events[i].ID] = names
+			}
 		}
+		if one && groups == nil {
+			return q.PublishEvent(ctx, lane, events[0], ttl)
+		}
+		n, err := q.publishEvents(ctx, lane, events, ttl, groups)
 		if one {
-			return q.PublishEvent(ctx, lane, events[0], num(a[2], 0))
+			return n == 1, err
 		}
-		return q.PublishEvents(ctx, lane, events, num(a[2], 0))
+		return n, err
 	case "ackEvent":
 		return q.AckEvent(ctx, lane, g, str(a[2]))
 	case "failEvent":

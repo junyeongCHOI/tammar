@@ -29,8 +29,9 @@ export function owner(id: string, count: number): number {
   return (suffix >>> 0) % count;
 }
 
-// The low byte is the shard. Bit 8 requests case normalization.
-export const routeId = native?.routeId ?? ((id: string, count: number) => {
+// The low byte is the shard. Bit 8 requests case normalization. On Bun,
+// checking one ID in JS is cheaper than crossing Node-API for every event.
+export const routeId = (process.versions.bun ? undefined : native?.routeId) ?? ((id: string, count: number) => {
   const lower = normalizedUuid(id);
   return owner(lower, count) | (id === lower ? 0 : 256);
 });

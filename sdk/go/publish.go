@@ -72,16 +72,77 @@ func appendSignatures(digests []byte, lane string, events []Event) []byte {
 	return digests
 }
 
+// PublishEvent reports whether the event was newly inserted.
+func (q *Client) PublishEvent(ctx context.Context, lane int64, event Event, ttlMS int64) (bool, error) {
+	n, err := q.PublishEvents(ctx, lane, []Event{event}, ttlMS)
+	return n == 1, err
+}
+
+// PublishEventWithRequiredGroups checks that every named group subscribes to the event type.
+func (q *Client) PublishEventWithRequiredGroups(ctx context.Context, lane int64, event Event, ttlMS int64, requiredGroups []string) (bool, error) {
+	n, err := q.PublishEventsWithRequiredGroups(ctx, lane, []Event{event}, ttlMS, requiredGroups)
+	return n == 1, err
+}
+
+// PublishEventsWithRequiredGroups requires every named group to match every event.
+// Other matching groups also receive the events. Empty requirements disable the check.
+func (q *Client) PublishEventsWithRequiredGroups(ctx context.Context, lane int64, events []Event, ttlMS int64, requiredGroups []string) (int, error) {
+	groups, err := publicationRequirements(requiredGroups)
+	if err != nil {
+		return 0, err
+	}
+	return q.publish(ctx, lane, events, ttlMS, nil, nil, groups)
+}
+
+// Keep publication-only requirements out of Event, which is embedded in every
+// Delivery. Invoke can supply extra per-event names that follow IDs across shards.
+type publicationGroups struct {
+	all  []string
+	byID map[string][]string
+}
+
+func publicationRequirements(names []string) (*publicationGroups, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if err := validateGroupNames(names); err != nil {
+		return nil, err
+	}
+	return &publicationGroups{all: names}, nil
+}
+
+func validateGroupNames(names []string) error {
+	for _, name := range names {
+		if !validName(name) {
+			return errInvalid
+		}
+	}
+	return nil
+}
+
+// Packed events on one shard share a type and therefore the same subscribers.
+func (g *publicationGroups) packed(events []Event) []string {
+	if g.byID == nil {
+		return g.all
+	}
+	names := slices.Clone(g.all)
+	for i := range events {
+		names = append(names, g.byID[events[i].ID]...)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
 // PublishEvents returns the number of new events. A positive TTL starts at delivery eligibility.
 func (q *Client) PublishEvents(ctx context.Context, lane int64, events []Event, ttlMS int64) (int, error) {
-	return q.publish(ctx, lane, events, ttlMS, nil, nil)
+	return q.publish(ctx, lane, events, ttlMS, nil, nil, nil)
 }
-func (q *Client) publish(ctx context.Context, lane int64, events []Event, ttlMS int64, mask []bool, ids []byte) (int, error) {
+func (q *Client) publish(ctx context.Context, lane int64, events []Event, ttlMS int64, mask []bool, ids []byte, groups *publicationGroups) (int, error) {
 	batch, err := q.prepareWithIDs(events, ttlMS, ids)
 	if err != nil {
 		return 0, err
 	}
-	return q.publishPrepared(ctx, lane, batch, ttlMS, false, mask)
+	return q.publishPrepared(ctx, lane, batch, ttlMS, false, mask, groups)
 }
 
 // The validation and write phases share the same ordered events and UUID vector.
@@ -164,7 +225,7 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 	return publication{events, ids, pack, mixed, immediate}, nil
 }
 
-func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publication, ttlMS int64, preflight bool, mask []bool) (int, error) {
+func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publication, ttlMS int64, preflight bool, mask []bool, groups *publicationGroups) (int, error) {
 	events, ids, n := batch.events, batch.ids, len(batch.events)
 	pack, mixed, immediate := batch.pack, batch.mixed, batch.immediate
 	route := decimal(lane)
@@ -172,9 +233,17 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 	if ttlMS > 0 {
 		ttl = ttlMS
 	}
+	var required []string
+	if groups != nil && pack {
+		required = groups.packed(events)
+	}
 	// Cross-slot preflight sends only UUIDs. Retry conflicts use full signatures below.
 	if preflight && pack {
-		m, err := q.call(ctx, "e:pack", params{"lane": route, "kind": events[0].Type, "vector": n, "unique": true, "validateOnly": true}, valkey.BinaryString(ids))
+		p := params{"lane": route, "kind": events[0].Type, "vector": n, "unique": true, "validateOnly": true}
+		if len(required) != 0 {
+			p["requiredGroups"] = required
+		}
+		m, err := q.call(ctx, "e:pack", p, valkey.BinaryString(ids))
 		if err != nil {
 			return 0, err
 		}
@@ -210,7 +279,7 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 		if q.grace > 0 {
 			digest = signatures(route, events)
 		}
-		accepted, err := q.publishPacked(ctx, route, events, ttl, ids, digest, mixed, immediate)
+		accepted, err := q.publishPacked(ctx, route, events, ttl, ids, digest, mixed, immediate, required)
 		if err == nil && accepted == n {
 			for i := range mask {
 				mask[i] = true
@@ -257,6 +326,19 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 		}
 	}
 	p := params{"lane": route, "items": items, "ttl": ttl}
+	if groups != nil {
+		if len(groups.all) != 0 {
+			p["requiredGroups"] = groups.all
+		}
+		if groups.byID != nil {
+			for i := range events {
+				if names := groups.byID[events[i].ID]; len(names) != 0 {
+					// Slot 8 is reserved for the verified frame ID on replay.
+					items[i] = append(items[i], false, names)
+				}
+			}
+		}
+	}
 	if preflight {
 		p["validateOnly"] = true
 	}
@@ -300,7 +382,7 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 }
 
 // A negative result asks the caller to verify individual signatures and replayed frames.
-func (q *Client) publishPacked(ctx context.Context, lane string, events []Event, ttl any, ids, digest []byte, mixed bool, immediate int) (int, error) {
+func (q *Client) publishPacked(ctx context.Context, lane string, events []Event, ttl any, ids, digest []byte, mixed bool, immediate int, required []string) (int, error) {
 	n := len(events)
 	frames := make([][2]any, 0, (immediate+63)/64+(n-immediate+63)/64)
 	args := make([]string, 1, 3+cap(frames))
@@ -325,6 +407,9 @@ func (q *Client) publishPacked(ctx context.Context, lane string, events []Event,
 		i += count
 	}
 	p := params{"lane": lane, "kind": events[0].Type, "ttl": ttl, "at": stamp(events[0].ScheduledAt), "vector": n, "unique": true, "frames": frames}
+	if len(required) != 0 {
+		p["requiredGroups"] = required
+	}
 	if q.distributed != nil && q.distributed.opts.Extra["fanoutCoalesceMs"] != nil {
 		p["coalesce"] = q.distributed.opts.Extra["fanoutCoalesceMs"]
 	}
@@ -436,7 +521,11 @@ func verifyReplay(probes message, events []Event, items [][]any) error {
 			if !bytes.Equal(events[k-1].Payload, bodies[pos]) {
 				return errors.New("tammar: conflicting event ID")
 			}
-			items[k-1] = append(items[k-1][:7], key)
+			if len(items[k-1]) == 7 {
+				items[k-1] = append(items[k-1], key)
+			} else {
+				items[k-1][7] = key
+			}
 		}
 	}
 	return nil

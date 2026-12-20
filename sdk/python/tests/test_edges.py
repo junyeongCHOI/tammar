@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from tammar import Delivery, DistributedQueue, Event, Queue
+from redis.exceptions import ResponseError
+from tammar import Delivery, DistributedQueue, Event, Queue, RuntimeFailure
 
 URL = os.environ.get("VALKEY_URL", "redis://127.0.0.1:6379")
 
@@ -23,6 +24,27 @@ class LocalBoundaries(unittest.IsolatedAsyncioTestCase):
         q._running = True
         self.addAsyncCleanup(q.aclose)
         return q
+
+    async def test_required_groups_fast_single_and_invoke(self):
+        q = self.queue(auto_batch=False, fast_single=True, completion_grace_ms=0)
+        q._compact = AsyncMock(return_value=1)
+        q._local = AsyncMock(return_value=[1])
+        raw = dict(eventId=str(uuid4()), type="job", payload=b"x")
+        event = Event(raw["eventId"], "job", b"x")
+        for groups in ("x", [" x"], ["x", 1], ["x" * 129], [""]):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                await q.publish_event(1, event, required_groups=groups)
+        q._compact.assert_not_awaited()
+        q._local.assert_not_awaited()
+        await q.publish_event(1, event, required_groups=[])
+        q._compact.assert_awaited_once()
+        raw["requiredGroups"] = ["a", "a"]
+        for method, data in (("publishEvent", raw), ("publishEvents", [raw])):
+            self.assertTrue(await q.invoke(method, 1, data, {"ttlMs": 90, "requiredGroups": ["b"]}))
+            _, op, params, _ = q._local.await_args.args
+            self.assertEqual((op, params["ttl"], set(params["requiredGroups"])), ("e:publish", 90, {"a", "b"}))
+        self.assertEqual(q._local.await_count, 2)
+        q._compact.assert_awaited_once()
 
     async def test_mutated_or_copied_handle_is_rejected_before_ack(self):
         q = self.queue()
@@ -167,6 +189,65 @@ class LocalBoundaries(unittest.IsolatedAsyncioTestCase):
 
 @unittest.skipUnless(os.environ.get("TAMMAR_TEST_CONTAINER") == "1", "needs a Valkey container")
 class ValkeyBoundaries(unittest.IsolatedAsyncioTestCase):
+    async def test_required_groups_isolate_concurrent_publishes_and_allow_late_workers(self):
+        for q, error in ((Queue(URL, namespace=uuid4().hex), ResponseError),
+                         (DistributedQueue([URL, URL], namespace=uuid4().hex, maintenance_interval_ms=0), RuntimeFailure)):
+            async with q:
+                await q.create_consumer_group(1, "all")
+                await q.create_consumer_group(1, "other", filters=["different"])
+                names = ["late"]
+                guarded = Event(str(uuid4()), "job", b"guarded", required_groups=names)
+                names.clear()
+                plain = Event(str(uuid4()), "job", b"plain")
+                wrong = Event(str(uuid4()), "job", b"wrong")
+                results = await asyncio.gather(q.publish_event(1, guarded), q.publish_event(1, plain),
+                                               q.publish_event(1, wrong, required_groups=["other"]),
+                                               return_exceptions=True)
+                self.assertIs(results[1], True)
+                for exc in results[::2]:
+                    self.assertIsInstance(exc, error)
+                    self.assertIn("required consumer group", str(exc))
+                self.assertEqual((await q.consume_event(1, "all")).event_id, plain.event_id)
+                self.assertIsNone(await q.consume_event(1, "all"))
+                await q.create_consumer_group(1, "late", filters=["job"])
+                self.assertTrue(await q.publish_event(1, guarded))
+                for group in ("all", "late"):
+                    self.assertEqual((await q.consume_event(1, group)).event_id, guarded.event_id)
+
+    async def test_required_groups_checked_before_writing_any_shard(self):
+        async with DistributedQueue([URL, URL], namespace=uuid4().hex, maintenance_interval_ms=0) as q:
+            await q.create_consumer_group(1, "all")
+            await q.create_consumer_group(1, "special", filters=["special.*"])
+            a, b, c = [await q.generate_shard_id(i, 2) for i in (0, 1, 1)]
+            events = [Event(a, "job", b"a"), Event(b, "job", b"b", 1700000000000),
+                      Event(c, "job", b"c", required_groups=["special"])]
+            with self.assertRaisesRegex(RuntimeFailure, "required consumer group"):
+                await q.publish_events(1, events)
+            events[-1] = Event(c, "special.job", b"c", required_groups=["special"])
+            with self.assertRaisesRegex(RuntimeFailure, "required consumer group"):
+                await q.publish_events(1, events, required_groups=["missing"])
+            self.assertEqual(await q.publish_events(1, events, required_groups=["all"]), 3)
+            self.assertEqual((await q.consume_event(1, "special")).event_id, c)
+            self.assertEqual((await q.consume_event(1, "all", scheduled=True)).event_id, b)
+
+    async def test_required_groups_check_old_ids_and_cached_filters(self):
+        async with DistributedQueue([URL], namespace=uuid4().hex, auto_batch=False, fast_single=True,
+                                    completion_grace_ms=0, maintenance_interval_ms=0) as q:
+            await q.create_consumer_group(1, "all")
+            original = Event(str(uuid4()), "job", b"one")
+            self.assertTrue(await q.publish_event(1, original))
+            with self.assertRaisesRegex(RuntimeFailure, "required consumer group"):
+                await q.publish_event(1, original, required_groups=["late"])
+            await q.create_consumer_group(1, "late")
+            self.assertFalse(await q.publish_event(1, original, required_groups=["late"]))
+            self.assertIsNone(await q.consume_event(1, "late"))
+            batch = [Event(str(uuid4()), "job", b"x", due) for due in (None, 1700000000000)]
+            await q.set_consumer_filters(1, "late", [])
+            with self.assertRaisesRegex(RuntimeFailure, "required consumer group"):
+                await q.publish_events(1, batch, required_groups=["late"])
+            await q.set_consumer_filters(1, "late", ["job"])
+            self.assertEqual(await q.publish_events(1, batch, required_groups=["late"]), 2)
+
     async def test_direct_claims_and_receipts_share_the_connection_limit(self):
         async with Queue(URL, namespace=uuid4().hex, max_connections=1) as q:
             await q.create_consumer_group(1, "g")

@@ -40,6 +40,14 @@ export interface EventToPublish {
   readonly payload: Buffer | Uint8Array | ArrayBuffer;
   /** Null or omitted for immediate delivery. TTL starts at the scheduled instant. */
   readonly scheduledAt?: Date | null;
+  /** All named subscriptions must match this type at publication. */
+  readonly requiredGroups?: readonly string[];
+}
+
+export interface PublishOptions {
+  readonly ttlMs?: number;
+  /** Applies in addition to each event's own requirements. */
+  readonly requiredGroups?: readonly string[];
 }
 
 export function eventBuffer(bytes: EventToPublish['payload']): Buffer {
@@ -89,6 +97,22 @@ export function consumerName(value: string): string {
     throw new TypeError('Expected a trimmed consumer or worker name of 1..128 UTF-8 bytes without controls');
   }
   return value;
+}
+
+// Take a snapshot before any batching or shard preflight can yield.
+export function groupNames(names: readonly string[]): string[] | undefined {
+  if (!Array.isArray(names)) throw new TypeError('Expected an array of required groups');
+  if (!names.length) return;
+  if (names.length === 1) return [consumerName(names[0])];
+  const unique = new Set<string>();
+  for (const name of names) unique.add(consumerName(name));
+  return [...unique].sort();
+}
+
+export function publishOptions(options: PublishOptions) {
+  if (!options || Array.isArray(options)) throw new TypeError('Expected publication options');
+  const { ttlMs, requiredGroups } = options;
+  return { ttlMs, groups: requiredGroups === undefined ? undefined : groupNames(requiredGroups) };
 }
 
 const typePattern = /^[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/;
@@ -178,7 +202,8 @@ export function failureReason(error: string): string {
 }
 
 /** Read each event once so admission and encoding use the same payloads. */
-export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1, vectorAbove = Infinity) {
+export function prepareEvents(events: readonly EventToPublish[], codec?: PayloadCodec, width = 1, vectorAbove = Infinity,
+  requiredGroups?: string[]) {
   if (!Array.isArray(events)) throw new TypeError('Expected an array of events');
   const length = eventLimit(events.length);
   const vector = width === 1 && length > vectorAbove;
@@ -186,6 +211,7 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
   const ids = new Array<string>(length);
   let firstType = '';
   let types: string[] | undefined;
+  let requiredByType: Map<string, Set<string>> | undefined;
   const payloads = new Array<Buffer>(length);
   let times: number[] | undefined;
   // Direct lookup per row. Preserve the first-seen shard order for submission.
@@ -212,6 +238,17 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
       types ??= new Array<string>(length).fill(firstType);
       types[i] = eventType(type);
     }
+    const names = event.requiredGroups;
+    if (names !== undefined) {
+      if (!Array.isArray(names)) throw new TypeError('Expected an array of required groups');
+      if (names.length) {
+        // Subscribers depend only on lane and type, even across delivery modes.
+        requiredByType ??= new Map();
+        let set = requiredByType.get(type);
+        if (!set) requiredByType.set(type, set = new Set());
+        for (const name of names) set.add(consumerName(name));
+      }
+    }
     const body = eventBuffer(event.payload);
     const size = body.length;
     if (!size) body.subarray(0, 0);
@@ -224,7 +261,8 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
       times[i] = millis(at);
     }
   }
-  return { ids, firstType, types, payloads, times, bytes, width, groups: groups && groups.size > 1 ? groups : undefined };
+  return { ids, firstType, types, payloads, times, bytes, width, requiredGroups, requiredByType,
+    groups: groups && groups.size > 1 ? groups : undefined };
 }
 
 export function eventBatch(
@@ -241,7 +279,7 @@ export function eventBatch(
   let { types } = input;
   const length = ids.length;
   const groups = input.width === shards ? input.groups : shards > 1 && partition(ids, (id) => owner(id, shards));
-  if (groups && bulk && !types) {
+  if (groups && bulk && !types && !input.requiredGroups && !input.requiredByType) {
     const joined = bulk.push(lane, ttl, ids, firstType, times, payloads, groups);
     if (joined) return joined;
   }
@@ -284,7 +322,10 @@ export function eventBatch(
     }
     const envelopes = pool && pack && !indices && !later && !types && n > 64
       ? reserveFrames(pool, n, input.bytes) : undefined;
-    return packEventBatch(lane, ttl, keys, kinds ?? firstType, timestamps, rows, later, pack, input.bytes, envelopes);
+    const batch = packEventBatch(lane, ttl, keys, kinds ?? firstType, timestamps, rows, later, pack, input.bytes, envelopes);
+    if (input.requiredGroups) batch.requiredGroups = input.requiredGroups;
+    if (input.requiredByType) batch.requiredByType = input.requiredByType;
+    return batch;
   };
   if (!groups) return snapshot();
   const parts = new Map<number, Batch>();

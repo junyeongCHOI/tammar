@@ -28,6 +28,8 @@ export interface Batch {
   ids: string[];
   types?: string[];
   commonType?: string;
+  requiredGroups?: string[];
+  requiredByType?: Map<string, Set<string>>;
   packedIds?: Buffer;
   dates?: (Date | null)[];
   timestamps?: number[];
@@ -48,6 +50,7 @@ const selectResult = Array.from({ length: MAX_ITEMS }, (_, i) =>
 
 interface Bucket extends Batch, FrameBudget {
   key?: string;
+  guardKey?: string;
   shard: number;
   tuning: number;
   timeBucket: number | undefined;
@@ -254,7 +257,8 @@ export class AutoBatcher {
     at: Date | null,
     ttl: number | null,
     type?: string,
-    typeHash = 0
+    typeHash = 0,
+    requiredGroups?: string[]
   ): Promise<boolean> {
     if (this.closed) throw new Error('Queue closed');
     const route = routeId(uuid, this.shards);
@@ -294,6 +298,8 @@ export class AutoBatcher {
       throw new QueueCapacityError();
 
     // Avoid building and hashing a string key when the slot has one route.
+    // A failed condition must never reject another caller's independent publication.
+    const guardKey = requiredGroups && type + '\0' + requiredGroups.join('\0');
     const previous = this.recent.get(cacheIndex);
     let bucket: Bucket | undefined, key: string | undefined;
     let collisions: Map<string, Bucket> | undefined;
@@ -301,16 +307,17 @@ export class AutoBatcher {
     else if (previous) {
       // A safe integer and its bigint equivalent refer to the same lane.
       if (previous.shard === shard && previous.kind === kind && previous.lane == lane && previous.ttl === ttl &&
+          previous.guardKey === guardKey &&
           (!grouped || (previous.timeBucket === timeBucket && previous.commonType === type))) bucket = previous;
       else {
         collisions = new Map();
-        previous.key = this.key(previous.shard, previous.kind, previous.lane, previous.ttl, previous.commonType, previous.timeBucket);
+        previous.key = this.key(previous.shard, previous.kind, previous.lane, previous.ttl, previous.commonType, previous.timeBucket, previous.guardKey);
         collisions.set(previous.key, previous);
         this.recent.set(cacheIndex, collisions);
       }
     }
     if (collisions) {
-      key = this.key(shard, kind, lane, ttl, type, timeBucket);
+      key = this.key(shard, kind, lane, ttl, type, timeBucket, guardKey);
       bucket = collisions.get(key);
     }
     // Separate repeated IDs so each call gets its own result.
@@ -340,6 +347,10 @@ export class AutoBatcher {
         deadline: 0, forecast: 0, result: Promise.withResolvers<BatchResult>(), commonType: grouped ? type : undefined,
         types: undefined, timestamps: undefined, dates: undefined, hints: 1 << hash(id), unique: undefined,
       };
+      if (requiredGroups) {
+        bucket.requiredGroups = requiredGroups;
+        bucket.guardKey = guardKey;
+      }
       this.buckets.add(bucket);
       if (collisions) {
         collisions.set(key!, bucket);
@@ -444,9 +455,9 @@ export class AutoBatcher {
     return slot;
   }
 
-  private key(shard: number, kind: Kind, lane: LaneId, ttl: number | null, type?: string, bucket?: number) {
+  private key(shard: number, kind: Kind, lane: LaneId, ttl: number | null, type?: string, bucket?: number, guard?: string) {
     return shard + '/' + kind + '/' + lane + '/' + (ttl ?? '') +
-      (this.pack && kind === 'event' ? '/' + type + '/' + (bucket ?? '') : '');
+      (this.pack && kind === 'event' ? '/' + type + '/' + (bucket ?? '') : '') + (guard ? '/' + guard : '');
   }
 
   // One timer serves every window. The Set preserves first arrival order.
@@ -475,8 +486,8 @@ export class AutoBatcher {
     // Near-now and immediate routes differ only by the slot salt.
     const expected = b.timeBucket === undefined ? 0 : undefined;
     const slot = this.recent.get(b.cacheIndex ^ -65537);
-    const p = slot instanceof Map ? slot.get(this.key(b.shard, b.kind, b.lane, b.ttl, b.commonType, expected)) : slot;
-    if (!p || p.timeBucket !== expected ||
+    const p = slot instanceof Map ? slot.get(this.key(b.shard, b.kind, b.lane, b.ttl, b.commonType, expected, b.guardKey)) : slot;
+    if (!p || p.timeBucket !== expected || p.guardKey !== b.guardKey ||
         p.shard !== b.shard || p.lane != b.lane || p.ttl !== b.ttl || p.commonType !== b.commonType ||
         p.ids.length + b.ids.length > this.items || p.size + b.size > Math.min(this.bytes + HEADER, 16 << 20) ||
         overlap(p, b)) return;
@@ -500,6 +511,7 @@ export class AutoBatcher {
     const splitOnRetry: boolean[] = [];
     const pair = {
       kind: now.kind, commonType: now.commonType, lane: now.lane, shard: now.shard, ttl: now.ttl,
+      requiredGroups: now.requiredGroups,
       ids: now.ids.concat(later.ids), timestamps: mixedTimes(now.ids.length, later.timestamps!),
       bodies: now.bodies, frames: first.concat(later.frames ?? [later.bodies]), immediateFrames: first.length,
       splitOnRetry,

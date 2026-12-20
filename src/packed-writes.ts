@@ -11,6 +11,7 @@ export const COMBINE_LIMIT = 256;
 export interface Packet {
   lane: string;
   kind: string;
+  requiredGroups?: string[];
   ids: string[];
   packedIds?: Buffer;
   separate?: boolean;
@@ -101,7 +102,7 @@ export class PackedWrites {
   run(shard: number, p: Packet, bodies: Buffer[]) {
     if (p.ids.length < this.maxPackItems &&
         (p.ids.length <= COMBINE_LIMIT || (p.packedIds && 2 * p.ids.length <= this.maxPackItems)) &&
-        !p.separate && !p.times &&
+        !p.separate && !p.times && !p.requiredGroups &&
         (p.validateOnly ? !p.frames && p.packedIds && !bodies.length : p.frames))
       return this.enqueuePack(shard, p, bodies);
     this.beforeDirect(shard, !!p.validateOnly);

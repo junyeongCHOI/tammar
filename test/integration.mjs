@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
-import { Queue } from '../dist/index.js'
+import { Queue, generateShardId } from '../dist/index.js'
 import { waitUntil } from './wait-until.mjs'
 
 const test = process.env.TAMMAR_TEST_CONTAINER === '1' ? nodeTest : nodeTest.skip
@@ -17,6 +17,110 @@ function open(t, options = {}) {
   t.after(() => queue.close())
   return queue
 }
+
+const missingGroup = /required consumer group missing or not subscribed/
+
+test('required groups guard publication, not the set of recipients or running workers', async t => {
+  const q = open(t)
+  await q.createConsumerGroup(1, 'all')
+  const event = job({ requiredGroups: ['files', 'files', '알림'] })
+  await assert.rejects(q.publishEvent(1, event), missingGroup)
+  await q.createConsumerGroup(1, 'files', { filters: ['file.*'] })
+  await q.createConsumerGroup(1, '알림', { filters: ['other'] })
+  await assert.rejects(q.publishEvent(1, event), missingGroup)
+  assert.equal((await q.storageStats()).bodies, 0)
+  await q.setConsumerFilters(1, '알림', ['file.created'])
+  assert.equal(await q.publishEvent(1, event), true)
+  assert.equal(await q.publishEvent(1, event), false)
+  await q.setConsumerFilters(1, '알림', [])
+  await assert.rejects(q.publishEvent(1, event), missingGroup)
+  for (const name of ['all', 'files', '알림']) {
+    const row = await q.consumeEvent(1, name)
+    assert.equal(row.eventId, event.eventId)
+    assert.equal(await q.ackEvent(1, name, row.receipt), true)
+  }
+})
+
+test('required groups check each event type and reject the whole mixed batch', async t => {
+  const q = open(t, { compression: false })
+  await q.createConsumerGroup(1, 'all')
+  await q.createConsumerGroup(1, 'files', { filters: ['file.*'] })
+  await q.createConsumerGroup(1, 'other', { filters: ['other'] })
+  const events = [job({ requiredGroups: ['files'] }), job({ type: 'other', requiredGroups: ['other'] })]
+  const options = { requiredGroups: ['all'], ttlMs: 60_000 }
+  await assert.rejects(q.publishEvents(1, events, { requiredGroups: ['files'] }), missingGroup)
+  await assert.rejects(q.publishEvents(1, [...events, job({ requiredGroups: ['other'] })], options), missingGroup)
+  assert.equal((await q.storageStats()).ready, 0)
+  assert.equal(await q.publishEvents(1, events, options), 2)
+  assert.equal(await q.publishEvents(1, events, options), 0)
+  assert.ok((await q.consumeEvent(1, 'other')).expiresAt instanceof Date)
+  assert.equal((await q.consumeEvents(1, 'files', 2)).length, 1)
+})
+
+test('required groups cover scheduled packs, shard preflight and concurrent unchecked calls', async t => {
+  const q = open(t, { url: undefined, shards: [url, url] })
+  await q.createConsumerGroup(1, 'all')
+  const events = Array.from({ length: 130 }, (_, i) => job({
+    eventId: generateShardId(i % 2, 2), scheduledAt: i % 3 ? new Date(1700000000000 + i) : null
+  }))
+  const names = ['later']
+  events.at(-1).requiredGroups = names
+  const blocked = q.publishEvents(1, events)
+  names.length = 0
+  await assert.rejects(blocked, missingGroup)
+  assert.equal((await q.storageStats()).ready, 0)
+  const guard = { requiredGroups: ['later'] }
+  await assert.rejects(q.publishEvents(1, events, guard), missingGroup)
+  await q.createConsumerGroup(1, 'later')
+  assert.equal(await q.publishEvents(1, events, guard), events.length)
+  assert.equal(await q.publishEvents(1, events, guard), 0)
+  await q.setConsumerFilters(1, 'later', [])
+  const batch = () => [job({ eventId: generateShardId(0, 2) }), job({ eventId: generateShardId(0, 2) })]
+  await Promise.all([
+    assert.rejects(q.publishEvents(1, batch(), guard), missingGroup),
+    q.publishEvents(1, batch()).then(n => assert.equal(n, 2)),
+    assert.rejects(q.publishEvent(1, job(), guard), missingGroup),
+    q.publishEvent(1, job()).then(ok => assert.equal(ok, true))
+  ])
+})
+
+test('a primed fast single route cannot bypass required groups', async t => {
+  const q = open(t, { autoBatch: false, fastSingle: true, completionGraceMs: 0 })
+  await q.createConsumerGroup(1, 'first')
+  assert.equal(await q.publishEvent(1, job()), true)
+  const event = job({ requiredGroups: ['missing'] })
+  await assert.rejects(q.publishEvent(1, event), missingGroup)
+  assert.equal(await q.publishEvent(1, { ...event, requiredGroups: ['first'] }), true)
+  assert.equal((await q.consumeEvents(1, 'first', 10)).length, 2)
+})
+
+test('required groups are rechecked after a packed replay probe and may be paused', async t => {
+  const q = open(t, { completionGraceMs: 0 })
+  const options = { requiredGroups: ['file-reader'] }
+  const batch = [job(), job()]
+  await assert.rejects(q.publishEvents(1, batch, options), missingGroup)
+  await q.createConsumerGroup(1, 'all')
+  await q.createConsumerGroup(1, 'file-reader', { filters: ['file.*'] })
+  await q.pauseConsumerGroup(1, 'file-reader')
+  assert.equal(await q.publishEvents(1, batch, options), 2)
+  assert.equal(await q.consumeEvent(1, 'file-reader'), null)
+  const mixed = [job({ type: 'other' }), { ...batch[0], requiredGroups: ['file-reader'] }]
+  const run = q.engine.run.bind(q.engine)
+  let probes = 0
+  q.engine.run = async (op, args, ...rest) => {
+    const result = await run(op, args, ...rest)
+    if (op === 'e:publish' && result[0] === -2) {
+      probes++
+      await q.setConsumerFilters(1, 'file-reader', [])
+    }
+    return result
+  }
+  await assert.rejects(q.publishEvents(1, mixed), missingGroup)
+  assert.equal(probes, 1)
+  await q.resumeConsumerGroup(1, 'file-reader')
+  assert.equal((await q.consumeEvents(1, 'file-reader', 10)).length, 2)
+  assert.equal((await q.consumeEvents(1, 'all', 10)).length, 2)
+})
 
 test('publish retries and competing workers produce one delivery per matching group', async t => {
   const options = { namespace: namespace(), autoBatch: false }

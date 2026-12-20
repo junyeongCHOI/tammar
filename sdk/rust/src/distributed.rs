@@ -408,12 +408,26 @@ impl DistributedQueue {
     pub fn publish_event(&self, lane: i64, event: Event<'_>, ttl_ms: Option<u64>) -> Result<bool> {
         self.0.auto.submit(self, lane, event, ttl_ms)
     }
+    /// Check subscriptions in the write itself, outside automatic batches and cached offers.
+    pub fn publish_event_with_required_groups(
+        &self,
+        lane: i64,
+        event: Event<'_>,
+        ttl_ms: Option<u64>,
+        required_groups: &[&str],
+    ) -> Result<bool> {
+        if required_groups.is_empty() {
+            return self.publish_event(lane, event, ttl_ms);
+        }
+        Ok(self.publish_events_with_required_groups(lane, &[event], ttl_ms, required_groups)? == 1)
+    }
     fn direct(&self, lane: i64, event: Event<'_>, ttl_ms: Option<u64>) -> Result<bool> {
         let shard = owner(event.id, self.n());
         let mut q = self.node(shard)?;
         let added = match self.offer(&mut q, lane, event, ttl_ms)? {
             Some(added) => added,
-            None => q.publish_event(lane, event, ttl_ms)?,
+            // Batcher::submit validated this single event before choosing a route.
+            None => q.publish_mask(lane, &[event], ttl_ms, None, true, None)? == 1,
         };
         if added && self.n() > 1 {
             let hint = ((shard + 1) << 1) | usize::from(event.scheduled_at_ms.is_some());
@@ -427,6 +441,29 @@ impl DistributedQueue {
         events: &[Event<'_>],
         ttl_ms: Option<u64>,
     ) -> Result<usize> {
+        self.publish_batch(lane, events, ttl_ms, None)
+    }
+    /// Check every required group on each shard during both preflight and publication.
+    pub fn publish_events_with_required_groups(
+        &self,
+        lane: i64,
+        events: &[Event<'_>],
+        ttl_ms: Option<u64>,
+        required_groups: &[&str],
+    ) -> Result<usize> {
+        if required_groups.is_empty() {
+            return self.publish_events(lane, events, ttl_ms);
+        }
+        let required = publish::RequiredGroups::new(required_groups)?;
+        self.publish_batch(lane, events, ttl_ms, Some(&required))
+    }
+    fn publish_batch(
+        &self,
+        lane: i64,
+        events: &[Event<'_>],
+        ttl_ms: Option<u64>,
+        required: Option<&publish::RequiredGroups>,
+    ) -> Result<usize> {
         limit(events.len())?;
         let _admission = self
             .0
@@ -435,12 +472,15 @@ impl DistributedQueue {
         if ttl_ms.is_some_and(|n| n == 0 || n > MAX_MS) {
             return Err("Invalid TTL".into());
         }
-        if self.n() == 1 {
-            return self.node(0)?.publish_events(lane, events, ttl_ms);
-        }
-        let i = owner(events[0].id, self.n());
-        if events.iter().all(|e| owner(e.id, self.n()) == i) {
-            return self.node(i)?.publish_events(lane, events, ttl_ms);
+        let i = if self.n() == 1 {
+            0
+        } else {
+            owner(events[0].id, self.n())
+        };
+        if self.n() == 1 || events.iter().all(|e| owner(e.id, self.n()) == i) {
+            return self
+                .node(i)?
+                .publish_mask(lane, events, ttl_ms, None, false, required);
         }
         let mut groups = vec![Vec::new(); self.n()];
         let mut size = 0usize;
@@ -463,13 +503,15 @@ impl DistributedQueue {
         }
         for (i, b) in groups.iter().enumerate() {
             if !b.is_empty() {
-                self.node(i)?.preflight(lane, b, ttl_ms)?;
+                self.node(i)?.preflight(lane, b, ttl_ms, required)?;
             }
         }
         let mut total = 0;
         for (i, b) in groups.iter().enumerate() {
             if !b.is_empty() {
-                total += self.node(i)?.publish_mask(lane, b, ttl_ms, None, true)?;
+                total += self
+                    .node(i)?
+                    .publish_mask(lane, b, ttl_ms, None, true, required)?;
             }
         }
         Ok(total)

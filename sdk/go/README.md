@@ -65,6 +65,26 @@ func main() {
 - Preserve IDs across retries. Completed IDs remain protected for 60 seconds by default. On `ErrUnknownOutcome`, reconcile before repeating writes. Make external effects idempotent.
 - Run `MaintainConsumerEvents` periodically for idle queues and persistent history. Inspect counts with `StorageStats`.
 
+## Require subscribers before publishing
+
+Create a group for each service that needs its own copy. A worker can start later. Both clients can reject a publication when a required group is missing on the lane or its filters exclude the event type.
+
+```go
+requiredGroups := []string{"payment", "analytics"}
+if _, err := q.PublishEventWithRequiredGroups(ctx, 1, order, 0, requiredGroups); err != nil {
+    return err
+}
+if _, err := q.PublishEventsWithRequiredGroups(ctx, 1, moreOrders, 0, requiredGroups); err != nil {
+    return err
+}
+```
+
+Here `order` is a `tammar.Event` and `moreOrders` is a `[]tammar.Event`. Every required group must match every event in a batch. Other matching groups also receive the events. An empty list skips the check. `ConsumerOptions.Required` controls how expired deliveries are retained.
+
+- A checked single goes directly to Valkey. Use the batch method for throughput. `PublishStreamWithRequiredGroups` accepts the same list after `BatchOptions` and checks each batch independently.
+- Valkey checks subscriptions in the same operation as the write. Distributed batches validate all affected shards before writing and check again on each shard. A change or connection failure during the writes can leave a partial result. Retry with the same IDs. Replays do not add recipients to an existing event.
+- With `DistributedClient.Invoke`, pass `"requiredGroups": []string{"payment"}` in an event object for an event-specific check, or supply `tammar.Object{"ttlMs": 60000, "requiredGroups": requiredGroups}` in place of the numeric TTL. Both checks apply when combined.
+
 ## Distributed client
 
 `OpenDistributed` runs entirely in Go. It reuses one Valkey client per unique endpoint. Shard layout, leases, rate limits, packed messages and archive pages are shared across SDKs. The module embeds all Lua scripts and builds with `CGO_ENABLED=0`.

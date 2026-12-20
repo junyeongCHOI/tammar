@@ -29,6 +29,180 @@ func TestEventTypeSegments(t *testing.T) {
 	}
 }
 
+func TestRequiredGroupsValidateLocally(t *testing.T) {
+	q := &Client{}
+	for _, name := range []string{"", " leading", "trailing ", "a\nb", "\xff", strings.Repeat("a", 129)} {
+		if _, err := q.PublishEventWithRequiredGroups(bg, 1, job(time.Time{}), 0, []string{"ok", name}); !errors.Is(err, errInvalid) {
+			t.Fatalf("required group %q: %v", name, err)
+		}
+	}
+}
+
+func TestRequiredGroupsDirect(t *testing.T) {
+	container(t)
+	name := namespace()
+	q, err := Open(Options{URL: testURL, Namespace: name})
+	check(t, err)
+	defer q.Close()
+	defer wipe(t, raw(t), name)
+	_, err = q.CreateConsumerGroup(bg, 1, "audit", ConsumerOptions{})
+	check(t, err)
+	event := job(time.Time{})
+	event.Type = "order.created"
+	required := []string{"orders", "결제", "orders"}
+	_, err = q.CreateConsumerGroup(bg, 1, "orders", ConsumerOptions{Filters: []string{"order.*"}})
+	check(t, err)
+	// An unrelated subscriber must not hide a missing or filtered-out group.
+	for i := 0; i < 2; i++ {
+		if ok, err := q.PublishEventWithRequiredGroups(bg, 1, event, 0, required); err == nil || ok {
+			t.Fatalf("accepted before every required group matched: %v, %v", ok, err)
+		}
+		if i == 0 {
+			_, err = q.CreateConsumerGroup(bg, 1, "결제", ConsumerOptions{Filters: []string{"order.cancelled"}})
+			check(t, err)
+		}
+	}
+	check(t, q.SetConsumerFilters(bg, 1, "결제", []string{event.Type}))
+	if ok, err := q.PublishEventWithRequiredGroups(bg, 1, event, 0, required); err != nil || !ok {
+		t.Fatalf("publish after registration: %v, %v", ok, err)
+	}
+	if ok, err := q.PublishEvent(bg, 1, event, 0); err != nil || ok {
+		t.Fatalf("replay: %v, %v", ok, err)
+	}
+	for _, group := range []string{"audit", "orders", "결제"} {
+		rows, err := q.ConsumeEvents(bg, 1, group, 2, ReadOptions{})
+		check(t, err)
+		if len(rows) != 1 || rows[0].ID != event.ID {
+			t.Fatalf("expected one delivery to %q", group)
+		}
+	}
+}
+
+func TestRequiredGroupsDistributed(t *testing.T) {
+	container(t)
+	for _, extra := range []Object{nil, {"autoBatch": false, "completionGraceMs": 0, "fastSingle": true}} {
+		q := open(t, namespace(), nil, func(o *DistributedOptions) { o.Extra = extra })
+		_, err := q.CreateConsumerGroup(bg, 1, "workers", ConsumerOptions{})
+		check(t, err)
+		e := job(time.Time{})
+		if ok, err := q.PublishEventWithRequiredGroups(bg, 1, e, 0, []string{"missing"}); err == nil || ok {
+			t.Fatalf("required single bypassed validation: %v, %v", ok, err)
+		}
+		if ok, err := q.PublishEventWithRequiredGroups(bg, 1, e, 0, []string{"workers"}); err != nil || !ok {
+			t.Fatalf("required single: %v, %v", ok, err)
+		}
+		if ok, err := q.PublishEventWithRequiredGroups(bg, 1, job(time.Time{}), 0, nil); err != nil || !ok {
+			t.Fatalf("ordinary single: %v, %v", ok, err)
+		}
+		if n := len(drain(t, q, 1, "workers")); n != 2 {
+			t.Fatalf("got %d jobs", n)
+		}
+	}
+}
+
+func TestRequiredGroupsShardPreflight(t *testing.T) {
+	container(t)
+	q := open(t, namespace(), nil, func(o *DistributedOptions) {
+		o.URL = ""
+		o.Shards = []string{testURL, testURL}
+	})
+	_, err := q.CreateConsumerGroup(bg, 1, "audit", ConsumerOptions{})
+	check(t, err)
+	_, err = q.CreateConsumerGroup(bg, 1, "orders", ConsumerOptions{Filters: []string{"order.created"}})
+	check(t, err)
+	events := jobs(4, 32)
+	for shard, kind := range []string{"order.created", "order.cancelled"} {
+		ids, err := routedIDs(2, 2, shard)
+		check(t, err)
+		for i, id := range ids {
+			e := &events[2*shard+i]
+			e.ID, e.Type = id, kind
+			if i == 0 {
+				e.ScheduledAt = time.UnixMilli(1700000000000)
+			}
+		}
+	}
+	publish := func() (int, error) {
+		return q.PublishEventsWithRequiredGroups(bg, 1, events, 0, []string{"orders"})
+	}
+	if n, err := publish(); err == nil || n != 0 {
+		t.Fatalf("accepted filtered shard: %d, %v", n, err)
+	}
+	if n := len(drain(t, q, 1, "audit")); n != 0 {
+		t.Fatalf("wrote %d jobs before all shards passed preflight", n)
+	}
+	check(t, q.SetConsumerFilters(bg, 1, "orders", []string{"order.*"}))
+	for _, want := range []int{len(events), 0} {
+		if n, err := publish(); err != nil || n != want {
+			t.Fatalf("published %d, %v, want %d", n, err, want)
+		}
+	}
+	if n, err := q.PublishEventsWithRequiredGroups(bg, 1, events, 0, []string{"missing"}); err == nil || n != 0 {
+		t.Fatalf("unchecked replay: %d, %v", n, err)
+	}
+	if n := len(drain(t, q, 1, "orders")); n != len(events) {
+		t.Fatalf("got %d deliveries", n)
+	}
+}
+
+func TestRequiredGroupsInvoke(t *testing.T) {
+	container(t)
+	q := open(t, namespace(), nil, nil)
+	rows := []Object{}
+	for _, kind := range []string{"one", "two"} {
+		_, err := q.CreateConsumerGroup(bg, 1, kind, ConsumerOptions{Filters: []string{kind}})
+		check(t, err)
+		rows = append(rows, Object{"eventId": uuid.NewString(), "type": kind, "payload": []byte(kind), "requiredGroups": []any{kind}})
+	}
+	options := Object{"requiredGroups": []string{"audit"}, "ttlMs": 60000}
+	if _, err := q.Invoke(bg, "publishEvents", 1, rows, options); err == nil {
+		t.Fatal("ignored common required groups")
+	}
+	_, err := q.CreateConsumerGroup(bg, 1, "audit", ConsumerOptions{})
+	check(t, err)
+	for _, bad := range []any{[]string{"one"}, "two", []any{123}, []string{""}} {
+		rows[1]["requiredGroups"] = bad
+		if _, err := q.Invoke(bg, "publishEvents", 1, rows, options); err == nil {
+			t.Fatalf("ignored invalid requirement %v", bad)
+		}
+	}
+	rows[1]["requiredGroups"] = []string{"two"}
+	if n, err := q.Invoke(bg, "publishEvents", 1, rows, options); err != nil || n != 2 {
+		t.Fatalf("mixed batch: %v, %v", n, err)
+	}
+	rows[1]["type"] = "one"
+	rows[1]["eventId"] = uuid.NewString()
+	if _, err := q.Invoke(bg, "publishEvents", 1, rows, options); err == nil {
+		t.Fatal("unchecked packed group union")
+	}
+	if _, err := q.Invoke(bg, "publishEvent", 1, rows[1], 0); err == nil {
+		t.Fatal("ignored single required groups")
+	}
+}
+
+func TestRequiredGroupsStream(t *testing.T) {
+	container(t)
+	q := open(t, namespace(), nil, nil)
+	_, err := q.CreateConsumerGroup(bg, 1, "one", ConsumerOptions{Filters: []string{"job"}})
+	check(t, err)
+	_, err = q.CreateConsumerGroup(bg, 1, "audit", ConsumerOptions{})
+	check(t, err)
+	type stream func(context.Context, int64, <-chan Event, int64, BatchOptions, []string) (int64, error)
+	for _, publish := range []stream{q.PublishStreamWithRequiredGroups, q.nodes[0].PublishStreamWithRequiredGroups} {
+		source := make(chan Event, 3)
+		source <- job(time.Time{})
+		source <- job(time.Time{})
+		bad := job(time.Time{})
+		bad.Type = "other"
+		source <- bad
+		close(source)
+		n, err := publish(bg, 1, source, 0, BatchOptions{MaxEvents: 2}, []string{"one"})
+		if err == nil || n != 2 || len(drain(t, q, 1, "audit")) != 2 {
+			t.Fatalf("expected only the first batch, got %d, %v", n, err)
+		}
+	}
+}
+
 func TestFrameBudgetSplitsAtPayloadBoundary(t *testing.T) {
 	q := &Client{}
 	body := make([]byte, maxBytes/2)

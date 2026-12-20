@@ -18,6 +18,15 @@ Use a direct client for one hash slot. Use a distributed client for automatic ro
 
 **Can a Go worker consume a job published by Node.js?** Yes. Use the same namespace, lane and shard layout. Create the consumer group before publishing, then read from that group in Go. Use different group names when each service needs its own delivery.
 
+**What if a service has not subscribed yet?** [Require its group when publishing](../docs/guide.md#required-consumer-groups). If any named group is missing or its filters exclude the job, Valkey rejects the publication. Workers can be offline. Other matching groups still receive the job.
+
+| SDK | Single event | Batch |
+| --- | --- | --- |
+| Node.js and Bun | `publishEvent(lane, event, { requiredGroups })` | `publishEvents(lane, events, { requiredGroups })` |
+| Python | `publish_event(lane, event, required_groups=names)` | `publish_events(lane, events, required_groups=names)` |
+| Go | `PublishEventWithRequiredGroups(ctx, lane, event, ttlMS, names)` | `PublishEventsWithRequiredGroups(ctx, lane, events, ttlMS, names)` |
+| Rust | `publish_event_with_required_groups(lane, event, ttl_ms, names)` | `publish_events_with_required_groups(lane, events, ttl_ms, names)` |
+
 - **Layout.** Match the namespace, ordered shard endpoints, slot rotation and history settings on every client. A [sharded layout](../docs/guide.md#namespace-layout) has different keys even with one shard. Use a fresh namespace when changing layouts. In cluster mode the same endpoint can handle several logical shards.
 - **Workers.** Create subscriptions first. Consumers in the same subscription compete for work. Give them the same worker group to balance polling. Use a separate worker group for each independently polled subscription. A worker can own zero shards. Expired worker leases redistribute polling responsibility. Outstanding claims keep their original ACK deadlines.
 - **Throughput.** Batch 1–1,000 events. Compatible messages share compressed frames of up to 64 bodies. Existing UUIDs always route consistently. When allocating new IDs, `newEventIds` targets one shard per batch and rotates the destination across calls. Persist IDs before publishing.

@@ -156,6 +156,175 @@ fn distributed_turns_do_not_advance_on_replay() -> Result<()> {
 }
 
 #[test]
+fn required_groups_guard_packed_and_individual_publications() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let mut q = Queue::connect(&url, &format!("guard{}", Uuid::new_v4().simple()))?;
+    q.create_consumer_group(1, "other", &ConsumerOptions::default())?;
+    let groups = ["billing", "other", "billing"];
+    let event = Event::new(Uuid::new_v4(), "order.created", b"a");
+    let mut later = Event::new(Uuid::new_v4(), "order.created", b"b");
+    later.scheduled_at_ms = Some(1_700_000_000_000);
+    let batch = [later, event];
+    assert!(q
+        .publish_event_with_required_groups(1, event, None, &[" bad"])
+        .is_err());
+    for error in [
+        q.publish_event_with_required_groups(1, event, None, &groups)
+            .unwrap_err(),
+        q.publish_events_with_required_groups(1, &batch, None, &groups)
+            .unwrap_err(),
+    ] {
+        assert!(
+            error.to_string().contains("required consumer group"),
+            "{error}"
+        );
+    }
+    q.create_consumer_group(
+        1,
+        "billing",
+        &ConsumerOptions {
+            filters: vec!["order.*".into()],
+            ..Default::default()
+        },
+    )?;
+    let mismatch = Event::new(Uuid::new_v4(), "file.created", b"c");
+    assert!(q
+        .publish_events_with_required_groups(1, &[event, mismatch], None, &groups)
+        .is_err());
+    assert!(q.consume_events(1, "other", 10, false)?.is_empty());
+    assert_eq!(
+        q.publish_events_with_required_groups(1, &batch, None, &["billing"])?,
+        2
+    );
+    assert!(!q.publish_event_with_required_groups(1, event, None, &groups)?);
+    q.set_consumer_filters(1, "billing", &[])?;
+    assert!(q
+        .publish_events_with_required_groups(1, &batch, None, &groups)
+        .is_err());
+    // The check doesn't restrict other subscribers or change earlier deliveries.
+    for group in ["billing", "other"] {
+        for (scheduled, id) in [(false, event.id), (true, later.id)] {
+            let rows = q.consume_events(1, group, 2, scheduled)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, id);
+            assert_eq!(q.ack_events(1, group, &rows)?, 1);
+        }
+    }
+    assert!(q.publish_event_with_required_groups(1, mismatch, None, &[])?);
+    let request: Value = serde_json::from_slice(&q.metadata)?;
+    assert!(request.get("requiredGroups").is_none());
+    assert_eq!(list(&request["items"][0])?.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn direct_single_validates_before_writing_and_keeps_the_id_reusable() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let q = DistributedQueue::open(json!({
+        "shards":[url], "namespace":format!("direct{}", Uuid::new_v4().simple()),
+        "maintenanceIntervalMs":0, "autoBatch":false, "completionGraceMs":60000,
+        "compression":{"maxBytes":32}
+    }))?;
+    q.create_consumer_group(1, "g", &ConsumerOptions::default())?;
+    let id = Uuid::new_v4();
+    let event = Event::new(id, "job", &[0; 32]);
+    let mut bad_time = event;
+    bad_time.scheduled_at_ms = Some(i64::MIN);
+    for invalid in [Event::new(id, "job.", b""), Event::new(id, "job", &[0; 33]), bad_time] {
+        assert!(q.publish_event(1, invalid, None).is_err());
+    }
+    assert!(q.publish_event(1, event, Some(0)).is_err());
+    assert!(q.publish_event(1, event, None)?);
+    assert!(!q.publish_event(1, event, None)?);
+    assert_eq!(q.consume_event(1, "g", false)?.unwrap().id, id);
+    q.close()
+}
+
+#[test]
+fn required_groups_preflight_every_shard_and_isolate_fast_singles() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let q = DistributedQueue::open(json!({
+        "shards":[url, url], "namespace":format!("guard{}", Uuid::new_v4().simple()),
+        "maintenanceIntervalMs":0, "fastSingle":true, "completionGraceMs":0
+    }))?;
+    q.create_consumer_group(1, "all", &ConsumerOptions::default())?;
+    let a = Event::new(router::new_id(0, 2), "a", b"a");
+    let b = Event::new(router::new_id(1, 2), "b", b"b");
+    let groups = ["all", "audit"];
+    assert!(q
+        .publish_event_with_required_groups(1, a, None, &groups)
+        .is_err());
+    q.create_consumer_group(
+        1,
+        "audit",
+        &ConsumerOptions {
+            filters: vec!["a".into()],
+            ..Default::default()
+        },
+    )?;
+    assert!(q
+        .publish_events_with_required_groups(1, &[a, b], None, &groups)
+        .is_err());
+    assert!(q.consume_events(1, "all", 2, false)?.is_empty());
+    assert!(q.publish_event_with_required_groups(1, a, None, &groups)?);
+    assert!(q.publish_event(1, b, None)?);
+    let rows = q.consume_events(1, "audit", 2, false)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, a.id);
+    q.close()
+}
+
+#[test]
+fn required_groups_invoke_combines_batch_and_item_requirements() -> Result<()> {
+    let Some(q) = open(&format!("invoke{}", Uuid::new_v4().simple())) else {
+        return Ok(());
+    };
+    for group in ["a", "b"] {
+        q.create_consumer_group(
+            1,
+            group,
+            &ConsumerOptions {
+                filters: vec![group.into()],
+                ..Default::default()
+            },
+        )?;
+    }
+    let row = |kind: &str| {
+        json!({
+            "eventId":Uuid::new_v4(), "type":kind, "payload":{"$o":0,"$b":1}, "requiredGroups":[kind]
+        })
+    };
+    let (a, b) = (row("a"), row("b"));
+    let both = json!({"requiredGroups":["all"],"ttlMs":60000});
+    assert!(q.invoke("publishEvent", json!([1, a, both]), b"x").is_err());
+    q.create_consumer_group(1, "all", &ConsumerOptions::default())?;
+    let mut wrong = b.clone();
+    for bad in [json!(["a"]), json!([" b"]), json!("b"), json!([1])] {
+        wrong["requiredGroups"] = bad;
+        for first in [&a, &row("b")] {
+            assert!(q
+                .invoke("publishEvents", json!([1, [first, wrong], both]), b"x")
+                .is_err());
+        }
+    }
+    assert!(q.consume_events(1, "all", 2, false)?.is_empty());
+    let reply = q.invoke("publishEvents", json!([1, [a, b], both]), b"x")?;
+    assert_eq!(reply.value, 2);
+    for group in ["a", "b"] {
+        let row = q.consume_event(1, group, false)?.unwrap();
+        assert_eq!(row.kind.as_ref(), group);
+        assert!(row.expires_at_ms.is_some());
+    }
+    q.close()
+}
+
+#[test]
 fn distributed_duplicates_are_rejected_before_writing_any_shard() -> Result<()> {
     let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
         return Ok(());

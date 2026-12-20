@@ -49,6 +49,7 @@ Node.js와 Bun에서 쓰는 `Queue`의 주요 메서드와 설정입니다. 예�
 | --- | --- | --- |
 | [구독 설정](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | 발행 전에 그룹을 만들고 새로 받을 작업 유형을 지정합니다. |
 | [단건·일괄 발행](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 한 번에 최대 1,000건을 발행합니다. 일괄 발행 시 새로 등록한 건수를 반환합니다. |
+| [필수 구독 그룹](docs/guide.md#required-consumer-groups) | `requiredGroups` | 지정한 그룹이 없거나 작업 유형이 필터와 맞지 않으면 단건·일괄 발행을 거부합니다. 워커는 나중에 시작해도 됩니다. |
 | [예약 발행](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 예약 시각을 `Date`로 지정하고 즉시 작업과 따로 조회합니다. 유효 시간은 예약 시각부터 계산합니다. |
 | [자동 처리](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents`는 한 묶음을, `runEventWorkers`는 새 작업을 계속 처리합니다. 성공한 작업은 자동으로 완료됩니다. |
 | [수동 처리](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 작업을 받을 때마다 발급되는 확인 번호(`receipt`)로 성공 또는 실패를 알립니다. |

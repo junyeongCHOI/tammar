@@ -49,6 +49,7 @@ try {
 | --- | --- | --- |
 | [订阅设置](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | 先创建消费组，再按任务类型筛选新发布的任务。 |
 | [单条和批量发布](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 每次最多发布 1,000 条，批量发布返回新增任务数。 |
+| [必需的订阅组](docs/guide.md#required-consumer-groups) | `requiredGroups` | 指定的组尚未注册或其筛选条件不匹配时，单条和批量发布都会被拒绝。工作进程可以稍后启动。 |
 | [定时任务](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 用 `Date` 指定执行时间，定时任务与即时任务分开读取。有效期从预定时间开始计算。 |
 | [自动处理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` 处理一批任务，`runEventWorkers` 持续轮询。成功的任务会自动确认。 |
 | [手动处理](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 每次领取任务都会获得 `receipt`，用它确认成功或报告失败。 |

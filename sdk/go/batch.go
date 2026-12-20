@@ -21,6 +21,29 @@ func (q *DistributedClient) PublishStream(ctx context.Context, lane int64, sourc
 	return publishStream(ctx, lane, source, ttlMS, o, q.PublishEvents)
 }
 
+// PublishStreamWithRequiredGroups checks the subscriptions on every batch.
+// Earlier batches stay published if a later check fails.
+func (q *Client) PublishStreamWithRequiredGroups(ctx context.Context, lane int64, source <-chan Event, ttlMS int64, o BatchOptions, requiredGroups []string) (int64, error) {
+	groups, err := publicationRequirements(requiredGroups)
+	if err != nil {
+		return 0, err
+	}
+	return publishStream(ctx, lane, source, ttlMS, o, func(ctx context.Context, lane int64, events []Event, ttl int64) (int, error) {
+		return q.publish(ctx, lane, events, ttl, nil, nil, groups)
+	})
+}
+
+// PublishStreamWithRequiredGroups checks every batch on its destination shards.
+func (q *DistributedClient) PublishStreamWithRequiredGroups(ctx context.Context, lane int64, source <-chan Event, ttlMS int64, o BatchOptions, requiredGroups []string) (int64, error) {
+	groups, err := publicationRequirements(requiredGroups)
+	if err != nil {
+		return 0, err
+	}
+	return publishStream(ctx, lane, source, ttlMS, o, func(ctx context.Context, lane int64, events []Event, ttl int64) (int, error) {
+		return q.publishEvents(ctx, lane, events, ttl, groups)
+	})
+}
+
 func publishStream(ctx context.Context, lane int64, source <-chan Event, ttlMS int64, o BatchOptions, publish func(context.Context, int64, []Event, int64) (int, error)) (int64, error) {
 	if o.MaxEvents == 0 {
 		o.MaxEvents = 512

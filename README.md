@@ -49,6 +49,7 @@ These are the main methods and options for `Queue` in Node.js and Bun. A `lane` 
 | --- | --- | --- |
 | [Subscriptions](docs/guide.md#delivery) | `createConsumerGroup`, `setConsumerFilters` | Create a group before publishing. Filters select which new jobs it receives. |
 | [Publishing](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | Send one job or up to 1,000 at once. A batch returns the number of new jobs. |
+| [Required subscribers](docs/guide.md#required-consumer-groups) | `requiredGroups` | Reject a single job or batch if a listed group is missing or its filters exclude the job. Workers can start later. |
 | [Scheduling](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | Set a `Date` and poll due jobs separately. Their lifetime starts at the scheduled time. |
 | [Automatic processing](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` handles one batch. `runEventWorkers` keeps polling. Both acknowledge successes. |
 | [Manual processing](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | Report success or failure using the `receipt` for each delivery attempt. |

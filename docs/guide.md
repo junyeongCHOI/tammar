@@ -94,6 +94,31 @@ A **lane** is a signed 64-bit queue ID. Use `bigint` outside JavaScript's safe i
 
 With zero retries, failure or ACK timeout sends the delivery to the DLQ. Otherwise, retry delays double up to the cap while TTL permits. Unresolved dead letters retain their payloads.
 
+### Required consumer groups
+
+Create the subscriptions before publishing. Workers can start later. If both billing and notifications must receive an order, specify their group names when you publish it.
+
+```js
+const requiredGroups = ['billing', 'notifications']
+for (const name of requiredGroups) {
+  await q.createConsumerGroup(lane, name, { filters: ['order.created'] })
+}
+
+await q.publishEvent(lane, {
+  eventId: randomUUID(), type: 'order.created', payload: Buffer.from('order-42'),
+  requiredGroups
+})
+
+// orders is an array of events. Both groups must match every event.
+await q.publishEvents(lane, orders, { requiredGroups, ttlMs: 600_000 })
+```
+
+Both methods accept a numeric TTL as before, or an options object with optional `ttlMs` and `requiredGroups`. Each event can also require additional groups. An empty list adds no checks. All other matching groups still receive their own deliveries. A paused subscription counts as registered.
+
+Valkey checks membership and filters in the same command that records the events. A missing group or a filter mismatch raises `required consumer group missing or not subscribed` before any event in that shard's batch is written. Multi-shard batches check all affected shards first and recheck each shard on write. A concurrent subscription change or a connection failure can still leave a partially written batch across shards.
+
+After fixing a missing subscription, retry with the original IDs and content. A duplicate ID never adds subscribers to an existing delivery. Keep the same requirements on every retry. The group setting `required: true` separately controls retention of expired work. Use a TTL long enough for workers to start, or omit it for jobs that must keep waiting.
+
 ### Packed batch turns
 
 `turnEventBlocks(lane, group, previous, limit, options?)` confirms completed blocks and fetches the next batch. For limits above one, eligible packed reads can combine both operations in one Valkey request. This works on a single shard or when the worker reads from the same fixed shard that issued all the receipts. Other reads can use separate requests. With `completionGraceMs: 0`, the last subscriber releases the IDs immediately.

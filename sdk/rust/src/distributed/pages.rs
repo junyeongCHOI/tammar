@@ -61,6 +61,13 @@ fn bigint(l: i64) -> Value {
     json!({"$i":l.to_string()})
 }
 
+fn required_groups(v: &Value) -> Result<Vec<&str>> {
+    match v.get("requiredGroups") {
+        Some(groups) => list(groups)?.iter().map(text).collect(),
+        None => Ok(Vec::new()),
+    }
+}
+
 impl DistributedQueue {
     fn blocks(&self, l: i64, name: &str, rows: &[Delivery], data: &mut Vec<u8>) -> Result<Value> {
         let mut out = Vec::new();
@@ -501,10 +508,30 @@ impl DistributedQueue {
                 } else {
                     list(&a[1])?
                 };
-                let mut batch = Vec::new();
+                limit(events.len())?;
+                let ttl = if a[2].is_object() {
+                    &a[2]["ttlMs"]
+                } else {
+                    &a[2]
+                };
+                let ttl = if ttl.is_null() {
+                    None
+                } else {
+                    Some(ttl.as_u64().ok_or("Invalid TTL")?)
+                };
+                let common = required_groups(&a[2])?;
+                let mut checks = (!common.is_empty())
+                    .then(|| publish::RequiredGroups::new(&common))
+                    .transpose()?;
+                let mut batch = Vec::with_capacity(events.len());
                 for e in events {
+                    let id = text(&e["eventId"])?.parse()?;
+                    let groups = required_groups(e)?;
+                    if !groups.is_empty() {
+                        checks.get_or_insert_default().insert(id, groups)?;
+                    }
                     batch.push(Event {
-                        id: text(&e["eventId"])?.parse()?,
+                        id,
                         kind: text(&e["type"])?,
                         payload: RuntimeReply::part(&e["payload"], tail)?,
                         scheduled_at_ms: e
@@ -514,10 +541,15 @@ impl DistributedQueue {
                             .transpose()?,
                     })
                 }
-                if op == "publishEvent" {
-                    json!(self.publish_event(l, batch[0], a[2].as_u64())?)
+                if op == "publishEvent" && checks.is_none() {
+                    json!(self.publish_event(l, batch[0], ttl)?)
                 } else {
-                    json!(self.publish_events(l, &batch, a[2].as_u64())?)
+                    let n = self.publish_batch(l, &batch, ttl, checks.as_ref())?;
+                    if op == "publishEvent" {
+                        json!(n == 1)
+                    } else {
+                        json!(n)
+                    }
                 }
             }
             "ackEvent" | "failEvent" | "ackEvents" | "failEvents" => {

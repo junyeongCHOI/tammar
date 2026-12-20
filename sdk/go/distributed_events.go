@@ -87,6 +87,16 @@ func (q *DistributedClient) PublishEvent(ctx context.Context, lane int64, e Even
 	return n > 0, err
 }
 
+// PublishEventWithRequiredGroups checks each subscription on the destination shard.
+// An independent command keeps a failed check out of other callers' auto batches.
+func (q *DistributedClient) PublishEventWithRequiredGroups(ctx context.Context, lane int64, e Event, ttl int64, requiredGroups []string) (bool, error) {
+	if len(requiredGroups) == 0 {
+		return q.PublishEvent(ctx, lane, e, ttl)
+	}
+	n, err := q.PublishEventsWithRequiredGroups(ctx, lane, []Event{e}, ttl, requiredGroups)
+	return n == 1, err
+}
+
 type singleReadHint struct {
 	mu               sync.Mutex
 	lane             int64
@@ -123,6 +133,20 @@ func (h *singleReadHint) start(lane int64, scheduled bool, active []int, fallbac
 }
 
 func (q *DistributedClient) PublishEvents(ctx context.Context, lane int64, events []Event, ttl int64) (int, error) {
+	return q.publishEvents(ctx, lane, events, ttl, nil)
+}
+
+// PublishEventsWithRequiredGroups checks every named subscription for every
+// event type during shard preflight and again when each shard writes.
+func (q *DistributedClient) PublishEventsWithRequiredGroups(ctx context.Context, lane int64, events []Event, ttl int64, requiredGroups []string) (int, error) {
+	groups, err := publicationRequirements(requiredGroups)
+	if err != nil {
+		return 0, err
+	}
+	return q.publishEvents(ctx, lane, events, ttl, groups)
+}
+
+func (q *DistributedClient) publishEvents(ctx context.Context, lane int64, events []Event, ttl int64, groups *publicationGroups) (int, error) {
 	if !validCount(len(events)) || ttl < 0 || ttl > maxMS {
 		return 0, errInvalid
 	}
@@ -141,7 +165,7 @@ func (q *DistributedClient) PublishEvents(ctx context.Context, lane int64, event
 	defer q.release(len(events), size)
 	width := len(q.nodes)
 	if width == 1 {
-		return q.nodes[0].PublishEvents(ctx, lane, events, ttl)
+		return q.nodes[0].publish(ctx, lane, events, ttl, nil, nil, groups)
 	}
 	var ids [1000]int
 	shards := make([]int, 0, min(width, len(events)))
@@ -162,7 +186,7 @@ func (q *DistributedClient) PublishEvents(ctx context.Context, lane int64, event
 		return 0, errInvalid
 	}
 	if len(shards) == 1 {
-		return q.nodes[ids[0]].PublishEvents(ctx, lane, events, ttl)
+		return q.nodes[ids[0]].publish(ctx, lane, events, ttl, nil, nil, groups)
 	}
 	pages := make([][]Event, width)
 	ordered := make([]Event, len(events))
@@ -183,7 +207,7 @@ func (q *DistributedClient) PublishEvents(ctx context.Context, lane int64, event
 		if e != nil {
 			return 0, e
 		}
-		n, e := node.publishPrepared(ctx, lane, batch, ttl, true, nil)
+		n, e := node.publishPrepared(ctx, lane, batch, ttl, true, nil, groups)
 		if n > 0 && e == nil {
 			prepared[i] = batch
 		}
@@ -197,7 +221,7 @@ func (q *DistributedClient) PublishEvents(ctx context.Context, lane int64, event
 		if prepared[i].events == nil {
 			return 0, nil
 		}
-		return q.nodes[ix].publishPrepared(ctx, lane, prepared[i], ttl, false, nil)
+		return q.nodes[ix].publishPrepared(ctx, lane, prepared[i], ttl, false, nil, groups)
 	})
 }
 
@@ -578,7 +602,7 @@ func (p *publisher) drain(k channelKey, b *packet) {
 			}
 			_, err = p.q.legacyWrite(context.Background(), k.lane, "u", ids, payloads, at, k.ttl, mask)
 		} else {
-			_, err = p.q.nodes[k.shard].publish(context.Background(), k.lane, b.events, k.ttl, mask, b.ids)
+			_, err = p.q.nodes[k.shard].publish(context.Background(), k.lane, b.events, k.ttl, mask, b.ids, nil)
 		}
 		b.events, b.ids, b.inserted, b.err = nil, nil, mask, err
 		p.finish(count, b.bytes, b.done)

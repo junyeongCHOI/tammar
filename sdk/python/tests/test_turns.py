@@ -25,7 +25,7 @@ class PackedDelivery(unittest.TestCase):
         prefix = b"1|job|"
         for events in (jobs(70), jobs(70, True), jobs(30) + jobs(70, True)):
             uniform = len({e.scheduled_at_ms for e in events}) == 1
-            expected = b"".join(_digest(prefix, e) for e in events)
+            expected = b"".join(_digest("1", e) for e in events)
             self.assertEqual(_digests(prefix, events, uniform), expected)
 
     def test_scheduled_slice_keeps_high_bits_slot_order_and_receipt_offsets(self):
@@ -143,8 +143,10 @@ class LocalTurns(unittest.IsolatedAsyncioTestCase):
 
         async def local(i, op, params, body):
             self.assertEqual(op, "e:publish")
+            self.assertNotIn("requiredGroups", params)
             item, = params["items"]
-            self.assertEqual(item[1], urlsafe_b64encode(_digest(b"1|job|", event))[:-1].decode())
+            self.assertEqual(len(item), 7)
+            self.assertEqual(item[1], urlsafe_b64encode(_digest("1", event))[:-1].decode())
             self.assertEqual(q._codec.decode(body, item[6]), event.payload)
             return [1]
 
@@ -167,6 +169,24 @@ class LocalTurns(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(await q.publish_event(1, replay))
                 self.assertEqual(q._local.await_count, 2)
                 self.assertEqual(q._local.await_args.args[2]["items"][0][7], "@frame")
+
+    async def test_required_groups_survive_packing_and_replay_verification(self):
+        q = self.queue()
+        guarded = Event(str(uuid4()), "job", b"x", required_groups=["a"])
+        batch = [guarded, *jobs(64, scheduled=True)]
+        q._local = AsyncMock(return_value=1)
+        self.assertEqual(await q.publish_events(1, batch, required_groups=["b"]), 65)
+        q._local.assert_awaited_once()
+        _, op, params, *_ = q._local.await_args.args
+        self.assertEqual((op, params["requiredGroups"]), ("e:pack", ("a", "b")))
+        frame = q._codec.pack([guarded])
+        q._local = AsyncMock(side_effect=[[-2, [[b"@frame", frame, [[1, 0]]]]], [0, 1]])
+        other = Event(str(uuid4()), "other", b"y")
+        self.assertEqual(await q.publish_events(1, [guarded, other]), 1)
+        params = q._local.await_args.args[2]
+        self.assertNotIn("requiredGroups", params)
+        self.assertEqual(params["items"][0][7:], ["@frame", ("a",)])
+        self.assertEqual(len(params["items"][1]), 7)
 
     async def test_idle_publisher_does_not_wait_for_the_default_batch_timer(self):
         for options, immediate in (({}, True), ({"auto_batch": {"max_wait_ms": 5000}}, False),
@@ -210,6 +230,7 @@ class LocalTurns(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0)
                 with self.subTest(width=width, turn=turn):
                     self.assertEqual(q._run.await_count, width)
+                    self.assertTrue(all("requiredGroups" not in c.args[1] for c in q._run.await_args_list))
                 await q.flush()
                 self.assertTrue(all(await pending))
                 q._run.reset_mock()

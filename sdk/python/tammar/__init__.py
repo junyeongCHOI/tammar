@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import asyncio
 from base64 import urlsafe_b64encode
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from hashlib import sha256
 from struct import pack_into
-from typing import Sequence
 from uuid import uuid4
 
 from ._codec import MAX_BYTES, SUFFIX, Codec, DeadLetter, Delivery, FanoutBlock, FanoutEvent
@@ -23,28 +24,51 @@ def _uuid(value):
     return value.lower()
 
 
+def _required_groups(groups, extra=None):
+    if not isinstance(groups, Sequence) or isinstance(groups, (str, bytes, bytearray)):
+        raise ValueError("Expected a sequence of consumer group names")
+    names = set(extra or ())
+    for group in groups:
+        if not isinstance(group, str):
+            raise ValueError("Expected a consumer group name")
+        names.add(name(group))
+    return tuple(sorted(names)) if names else None
+
+
+@lru_cache(128)
+def _valid_kind(kind):
+    # Most batches repeat a few short types. Keep only the validation result.
+    return bool(KIND.fullmatch(kind))
+
+
 @dataclass(frozen=True, slots=True)
 class Event:
     event_id: str
     type: str
     payload: bytes
     scheduled_at_ms: int | None = None
+    required_groups: Sequence[str] | None = None
     _binary: bytes = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         token = _uuid(self.event_id)
         object.__setattr__(self, "event_id", token)
         object.__setattr__(self, "_binary", bytes.fromhex(token.replace("-", "")))
-        if len(self.type) > 128 or not KIND.fullmatch(self.type):
+        if len(self.type) > 128 or not _valid_kind(self.type):
             raise ValueError("Invalid event type")
         if not isinstance(self.payload, bytes) or len(self.payload) > MAX_BYTES:
             raise ValueError("Expected up to 16 MiB of bytes")
         if self.scheduled_at_ms is not None:
             number(self.scheduled_at_ms, -_MAX_TIME, _MAX_TIME)
+        if self.required_groups is not None:
+            object.__setattr__(self, "required_groups", _required_groups(self.required_groups))
 
 
-def _digest(prefix, event):
-    h = _digest_seed(prefix, event.scheduled_at_ms)
+def _digest(lane, event):
+    # Encode the complete single-event prefix once. Required groups are a
+    # publication precondition and do not change the event's identity.
+    at = event.scheduled_at_ms
+    h = sha256(f"{lane}|{event.type}|{'false' if at is None else at}|".encode())
     h.update(event.payload)
     return h.digest()
 
@@ -148,6 +172,7 @@ class _Cohort:
 @dataclass(slots=True)
 class _Batch:
     timer: asyncio.Handle
+    required_groups: tuple[str, ...] | None
     events: list[Event] = field(default_factory=list)
     futures: dict[str, asyncio.Future] = field(default_factory=dict)
     size: int = 0
@@ -192,14 +217,18 @@ class Queue(Engine):
         self._codec.partial.clear()
         await self.client.aclose()
 
-    async def publish_event(self, lane: int, event: Event, *, ttl_ms=None) -> bool:
+    async def publish_event(self, lane: int, event: Event, *, ttl_ms=None,
+                            required_groups: Sequence[str] | None = None) -> bool:
         if self._closing:
             raise RuntimeError("Queue closing")
         if type(event) is not Event:
             raise TypeError("Expected an Event")
         route, ttl = lane_id(lane), _ttl(ttl_ms)
+        groups = event.required_groups
+        if required_groups is not None:
+            groups = _required_groups(required_groups, groups)
         if not self._auto:
-            return await self._publish_one(route, event, ttl)
+            return await self._publish_one(route, event, ttl, groups)
         size = len(event.payload)
         if size > self._codec.limit:
             raise ValueError("Oversized payload")
@@ -207,6 +236,9 @@ class Queue(Engine):
             raise BufferError("Await outstanding publishes before adding more")
         loop = asyncio.get_running_loop()
         key = (route, ttl, event.type, event.scheduled_at_ms is None)
+        if groups:
+            # A rejected publish must not also reject calls with different requirements.
+            key += (groups,)
         cohort_key = key
         distributed = self._width > 1
         if distributed:
@@ -218,7 +250,7 @@ class Queue(Engine):
         if not batch:
             timer = (loop.call_later(self._wait, self._flush, key) if self._wait else
                      loop.call_soon(self._flush, key))
-            self._pending[key] = batch = _Batch(timer)
+            self._pending[key] = batch = _Batch(timer, groups)
         future = loop.create_future()
         batch.events.append(event)
         batch.futures[event.event_id] = future
@@ -254,7 +286,7 @@ class Queue(Engine):
     def _flush(self, key):
         batch = self._pending.pop(key, None)
         if batch:
-            if len(key) == 5 and self._cohorts:
+            if self._cohorts:
                 cohort_key = key[:-1]
                 cohort = self._cohorts[cohort_key]
                 cohort.count -= len(batch.events)
@@ -278,7 +310,8 @@ class Queue(Engine):
     async def _send_batch(self, key, batch):
         try:
             async with self._writers:
-                mask = await self._publish(key[0], batch.events, key[1], grouped=True)
+                mask = await self._publish(key[0], batch.events, key[1], grouped=True,
+                                           required_groups=batch.required_groups)
             if not isinstance(mask, list) or len(mask) != len(batch.events):
                 raise RuntimeError("Invalid publish reply length")
             for future, result in zip(batch.futures.values(), mask):
@@ -292,10 +325,13 @@ class Queue(Engine):
             self._bytes -= batch.size
             self._count -= len(batch.events)
 
-    async def publish_events(self, lane: int, events: Sequence[Event], *, ttl_ms=None) -> int:
+    async def publish_events(self, lane: int, events: Sequence[Event], *, ttl_ms=None,
+                             required_groups: Sequence[str] | None = None) -> int:
         if self._closing:
             raise RuntimeError("Queue closing")
         number(len(events), 1, 1000)
+        if required_groups is not None:
+            required_groups = _required_groups(required_groups)
         events = tuple(events)
         ids = set()
         size, largest = 0, 0
@@ -317,25 +353,42 @@ class Queue(Engine):
         self._count += len(events)
         self._bytes += size
         try:
-            return sum(await self._publish(lane_id(lane), events, _ttl(ttl_ms)))
+            return sum(await self._publish(lane_id(lane), events, _ttl(ttl_ms), required_groups=required_groups))
         finally:
             self._count -= len(events)
             self._bytes -= size
 
-    async def _publish_one(self, lane, event, ttl, wire=None, signature=None):
+    async def _publish_one(self, lane, event, ttl, required_groups=None, wire=None, signature=None):
         if self._pack and self._fanout:
-            return bool((await self._publish(lane, (event,), ttl))[0])
+            return bool((await self._publish(lane, (event,), ttl, grouped=True, required_groups=required_groups))[0])
         if wire is None:
             wire = self._codec.encode(event.payload)
-            signature = urlsafe_b64encode(_digest(f"{lane}|{event.type}|".encode(), event))[:-1]
-        params = dict(lane=lane, ttl=ttl, grace=self._grace)
+            signature = urlsafe_b64encode(_digest(lane, event))[:-1]
+        params = {"lane": lane, "ttl": ttl, "grace": self._grace}
+        if required_groups:
+            params["requiredGroups"] = required_groups
         result = await self._publish_items(params, (event,), [_item(event, signature, wire, 1)], (wire,))
         return bool(result[0])
 
-    async def _publish(self, lane, events, ttl, *, check=False, grouped=False):
-        params = dict(lane=lane, ttl=ttl, grace=self._grace)
+    async def _publish(self, lane, events, ttl, *, check=False, grouped=False, required_groups=None):
+        params = {"lane": lane, "ttl": ttl, "grace": self._grace}
         kind = events[0].type
-        homogeneous = grouped or len(events) == 1 or all(e.type == kind for e in events)
+        homogeneous = True
+        if not grouped:
+            # One type means one recipient set. Check its union once, even for mixed schedules.
+            names = None
+            for event in events:
+                if event.type != kind:
+                    homogeneous = False
+                    break
+                if event.required_groups:
+                    if names is None:
+                        names = set(required_groups or ())
+                    names.update(event.required_groups)
+            if homogeneous and names:
+                required_groups = tuple(sorted(names))
+        if required_groups:
+            params["requiredGroups"] = required_groups
         if check:
             params["validateOnly"] = True
             if homogeneous:
@@ -349,11 +402,14 @@ class Queue(Engine):
                 return [2 - packed] * len(events)
         items, bodies = [], []
         for i, event in enumerate(events, 1):
-            digest = _digest(f"{lane}|{event.type}|".encode(), event)
+            digest = _digest(lane, event)
             body = event.payload if check else self._codec.encode(event.payload)
             if not check:
                 bodies.append(body)
-            items.append(_item(event, urlsafe_b64encode(digest)[:-1], body, i))
+            item = _item(event, urlsafe_b64encode(digest)[:-1], body, i)
+            if not homogeneous and event.required_groups:
+                item.extend((False, event.required_groups))
+            items.append(item)
         return await self._publish_items(params, events, items, bodies)
 
     async def _publish_items(self, params, events, items, bodies):
@@ -369,7 +425,7 @@ class Queue(Engine):
                 for idx, pos in slots:
                     if original[pos] != events[idx - 1].payload:
                         raise ValueError("Conflicting event ID")
-                    items[idx - 1][7:] = [key.decode()]
+                    items[idx - 1][7:8] = [key.decode()]
             if len(reply) == 3 and reply[2] == 0:
                 return [0] * len(events)
             verified += 1

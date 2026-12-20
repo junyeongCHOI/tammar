@@ -40,6 +40,28 @@ fn main() -> tammar::Result<()> {
 - Use `turn_events` to acknowledge a successful page and fetch the next. Check ACK counts. Use `fail_events` for failures and `dead_letters`, `redrive_events` or `discard_events` to resolve them.
 - Connections close on transport failures. Reconnect after a timeout or cluster topology change. Commands may already have run. Reuse publication IDs and keep side effects idempotent. Default completion history lasts 60 seconds.
 
+## Require subscriptions before publishing
+
+Both `Queue` and `DistributedQueue` can require specific groups on a lane. Create the subscriptions before publishing. Their workers can start later.
+
+```rust
+let groups = ["billing", "analytics"];
+for name in groups {
+    q.create_consumer_group(1, name, &ConsumerOptions::default())?;
+}
+let order = Event::new(Uuid::new_v4(), "order.created", b"order-1");
+q.publish_event_with_required_groups(1, order, None, &groups)?;
+let orders = [
+    Event::new(Uuid::new_v4(), "order.created", b"order-2"),
+    Event::new(Uuid::new_v4(), "order.created", b"order-3"),
+];
+q.publish_events_with_required_groups(1, &orders, Some(60_000), &groups)?;
+```
+
+Valkey rejects the write if a named group is absent or its filters exclude any event. Other matching groups still receive their own deliveries. An empty list keeps ordinary publishing behavior. The check applies to retries too. Reusing an existing ID does not add new recipients. `ConsumerOptions.required` controls retention after expiry separately.
+
+Checked single events bypass automatic batching and cached offers. Use the bulk method to share a check across a batch. Distributed calls check all participating shards before writing and repeat the check on each write. Concurrent changes or connection failures can still leave a multi-shard batch partially written.
+
 ## Distributed queues
 
 `DistributedQueue` routes UUIDs to logical shards. Clones share native connections, codecs and the worker lease. Shards on the same endpoint share a connection.
@@ -71,6 +93,7 @@ fn main() -> tammar::Result<()> {
 - For [S3 archives](../../docs/archive.md), pass `"s3": {"bucket": "my-bucket", "region": "us-east-1"}`. Use AWS environment credentials including a session token when needed. Enable the Cargo feature `aws-config` for profiles and IAM roles. Keep the destination stable until all pending uploads finish.
 - `set_retention` configures archive or discard policies. Automatic archive sweeps run separately from lease renewal and queue maintenance. Set `maintenanceIntervalMs: 0` to run maintenance explicitly. Use `maintain_retention` for a manual sweep and `read_archive_page` to decode a downloaded gzip page.
 - `invoke(method, args, tail)` accepts [queue method](../../docs/guide.md) names and positional JSON arguments. Use `{"$i":"123"}` for large integers, `{"$d":1700000000000}` for dates and `{"$o":0,"$b":3}` for byte ranges. Read metadata from `reply.value` and bytes with `reply.bytes(marker)`.
+- For `invoke("publishEvent", ...)` and `invoke("publishEvents", ...)`, set `requiredGroups` on each event or pass `{"requiredGroups":["billing"],"ttlMs":60000}` as the third positional argument. Both sets of requirements apply when supplied together.
 - For custom storage, pass `QueueHooks` to `DistributedQueue::with_hooks`. Implement `ArchiveSink` with create-only writes, checksum-verified recovery and conditional deletion. Return the verified bucket, key, length and SHA-256 receipt from `head`. Use `on_idle_error` to report background failures.
 
 ## Saving waiting jobs

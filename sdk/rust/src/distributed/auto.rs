@@ -431,7 +431,7 @@ impl Window {
         let mut mask = Vec::with_capacity(rows.len());
         let result = q
             .node(shard)
-            .and_then(|mut conn| conn.publish_mask(lane, &rows, ttl, Some(&mut mask), true));
+            .and_then(|mut conn| conn.publish_mask(lane, &rows, ttl, Some(&mut mask), true, None));
         let added = mask.get(own).copied();
         self.completion
             .finish(mask, result.as_ref().err().map(ToString::to_string));

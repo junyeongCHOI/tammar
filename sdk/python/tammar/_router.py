@@ -577,10 +577,10 @@ class Router(Queue):
             return await self._local(next(iter(parts)), op, p)
         return sum(await scatter(self._local(i, op, p | {field: rows}) for i, rows in parts.items()))
 
-    async def _publish(self, lane, events, ttl, *, grouped=False):
+    async def _publish(self, lane, events, ttl, *, grouped=False, required_groups=None):
         publish = super()._publish
         if grouped or self._width == 1 or len(events) == 1:
-            return await publish(lane, events, ttl, grouped=grouped)
+            return await publish(lane, events, ttl, grouped=grouped, required_groups=required_groups)
         parts = defaultdict(list)
         mask = self._shard_mask
         if mask is None:
@@ -591,11 +591,12 @@ class Router(Queue):
             for event in events:
                 parts[event._binary[15] & mask].append(event)
         if len(parts) == 1:
-            return await publish(lane, events, ttl)
+            return await publish(lane, events, ttl, required_groups=required_groups)
         groups = list(parts.values())
-        checks = await scatter(publish(lane, part, ttl, check=True) for part in groups)
+        checks = await scatter(publish(lane, part, ttl, check=True, required_groups=required_groups) for part in groups)
         # The automatic batcher already groups by shard. Explicit batches only need the sum.
-        masks = await scatter(publish(lane, part, ttl) for part, mask in zip(groups, checks) if any(mask))
+        masks = await scatter(publish(lane, part, ttl, required_groups=required_groups)
+                              for part, mask in zip(groups, checks) if any(mask))
         return [value for mask in masks for value in mask]
 
     async def _run(self, op, p, *bodies):

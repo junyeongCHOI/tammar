@@ -33,6 +33,24 @@ asyncio.run(main())
 - Use `set_consumer_rate` for one subscriber. Use `create_group` and `attach_group` for shared limits and pause controls. Call `maintain_consumer_events` and `maintain_groups` periodically when idle.
 - The default completion grace is 60 seconds. The SDK reloads missing scripts and never automatically retries an ambiguous write. After an ambiguous connection failure, reuse the same event IDs and payloads within the deduplication window.
 
+## Require subscriptions before publishing
+
+Both `Queue` and `DistributedQueue` accept `required_groups` on a single event or an entire batch. Register the groups first. Their workers can start later.
+
+```python
+groups = ["billing", "analytics"]
+for group in groups:
+    await q.create_consumer_group(1, group, filters=["order.*"])
+
+await q.publish_event(1, Event(str(uuid4()), "order.created", b"one"), required_groups=groups)
+await q.publish_events(1, [
+    Event(str(uuid4()), "order.created", b"two", required_groups=["billing"]),
+    Event(str(uuid4()), "order.updated", b"three"),
+], required_groups=["analytics"])
+```
+
+Each event must match every group listed on the call and on that event. Other matching subscriptions still receive it. A missing group or a filter mismatch rejects the publish. Register or update the subscription and retry with the original IDs. Retrying an already accepted ID does not add subscribers. For a batch spanning shards, the client checks all shards first and each shard checks again when writing. Concurrent edits or connection loss can still leave a partial result.
+
 ## Distributed client
 
 Use `DistributedQueue` for logical sharding, worker leases, adaptive polling, ready pages and archives. Repeated endpoints share connection pools. Reuse one client per event loop.

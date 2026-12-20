@@ -88,11 +88,11 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
             self._processing.discard(done)
             done.set_result(None)
 
-    async def publish_events(self, lane, events, *, ttl_ms=None):
+    async def publish_events(self, lane, events, *, ttl_ms=None, required_groups=None):
         done = asyncio.get_running_loop().create_future()
         self._publications.add(done)
         try:
-            return await super().publish_events(lane, events, ttl_ms=ttl_ms)
+            return await super().publish_events(lane, events, ttl_ms=ttl_ms, required_groups=required_groups)
         finally:
             self._publications.discard(done)
             done.set_result(None)
@@ -464,7 +464,10 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
                 data = _event(data)
             else:
                 data = [_event(e) for e in data]
-            return await fn(self, lane, data, ttl_ms=ttl[0] if ttl else None)
+            options = ttl[0] if ttl else None
+            if isinstance(options, dict):
+                return await fn(self, lane, data, **{_snake(k): v for k, v in options.items()})
+            return await fn(self, lane, data, ttl_ms=options)
         if op == "release":
             return await self.release(*args[0])
         kwargs = {}
@@ -505,4 +508,5 @@ def _event(row):
     if isinstance(row, Event):
         return row
     at = row.get("scheduledAt")
-    return Event(row["eventId"], row["type"], bytes(row["payload"]), milliseconds(at) if at is not None else None)
+    return Event(row["eventId"], row["type"], bytes(row["payload"]), milliseconds(at) if at is not None else None,
+                 required_groups=row.get("requiredGroups"))

@@ -6,6 +6,8 @@
 
 Create subscriptions before publishing. Workers in the same group divide the work. Each matching group gets a separate delivery of one stored payload. Groups manage their own acknowledgments, retries and dead letters. Rate limits apply when a worker claims a job. Poll scheduled jobs separately from immediate jobs.
 
+Use [requiredGroups](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md#required-consumer-groups) to reject publication if a named group is absent or its filters do not match. All five SDKs support the check for single events and batches. Workers can start later.
+
 Use the original UUID and identical content for publish retries. By default, Tammar holds the ID until all subscriptions finish and for one more minute. The default acknowledgment deadline is 15 minutes. Use a separate idempotency key for external operations.
 
 ## SDKs

@@ -641,7 +641,7 @@ local function scanPages()
     end
     return out
 end
-local function readPages(sweep)
+local function readPages(sweep,reclaim,lanePrefixes)
     if p.scan then
         if p.ids then
             local settled=settlePages(p.groups[1])
@@ -652,9 +652,19 @@ local function readPages(sweep)
         if refused then return refused end
     end
     -- Expiration can edit a sibling in the same packet.
-    if sweep(math.min(256,math.max(16,p.limit)))>0 then confirmed=nil end
+    local limit=math.min(256,math.max(16,p.limit))
+    local swept,more=sweep(limit)
+    if more then
+        local prefixes=p.scan and lanePrefixes(p.scan,p.groups[1]) or {}
+        for i,hint in ipairs(p.scan and {} or p.routes) do
+            prefixes[i]=prefix(aliases[sub(hint,2)][1],byte(hint)==49)
+        end
+        if reclaim(limit,prefixes) then swept=1 end
+    end
+    if swept>0 then confirmed=nil end
     if p.scan then
         local out,keep=scanPages()
+        if more then p.wake=nil end
         -- An empty scan may not have reached a lease window.
         if unclaimed then saveLeases(leases()) end
         return out,keep

@@ -125,7 +125,7 @@ def integration(cluster):
             report(check(cluster.pub[0], "python", "bench/interop.py", *modes))
 
     common = ["./test/boundaries.mjs", "./test/integration.mjs", "./test/maintenance.mjs",
-              "./test/packet-release.mjs"]
+              "./test/packet-release.mjs", "./test/shard-loss.mjs"]
     # Concurrent checks use disjoint namespaces. Print each suite as a unit
     # so the matrix output never breaks a TAP record or a Python traceback.
     with ThreadPoolExecutor(max_workers=2) as worker:
@@ -138,6 +138,9 @@ def integration(cluster):
         report(check(cluster.sub[0], "bun", "test", *common))
         report(python.result())
         interop.result()
+    # These suites lower the server's maxmemory, so nothing else may run beside them.
+    report(check(cluster.sub[0], "node", "--test", "./test/memory.mjs"))
+    report(check(cluster.sub[0], "python", "-m", "unittest", "discover", "-s", "sdk/python/tests", "-p", "memory.py"))
 
 
 class Cluster:

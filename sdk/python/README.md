@@ -27,7 +27,8 @@ asyncio.run(main())
 
 - Use one queue per event loop. Use `rediss://` for verified TLS. Set `cluster=True` for Valkey Cluster. All keys in one namespace share a slot and history keys stay persistent. ElastiCache Serverless also requires the TLS writer on port 6379. Use `DistributedQueue` for logical sharding.
 - IDs are UUID strings. Set `scheduled_at_ms` to Unix milliseconds and claim with `scheduled=True`. TTL starts at the due time. Set `required=True` on a consumer group to keep expired deliveries in its dead-letter queue.
-- Concurrent `publish_event` calls on a matching route share a flush on the next loop turn. For sustained load use `publish_events` with 1–1,000 unique events, up to 16 MiB each and 64 MiB total. Packing, Zstd and automatic batching default to on.
+- Concurrent `publish_event` calls share requests on the next loop turn, even if their event types, TTLs or required groups differ. An ID that conflicts with a stored event rejects only its own call. For sustained load use `publish_events` with 1–1,000 unique events, up to 16 MiB each and 64 MiB total. Packing, Zstd and automatic batching default to on.
+- One batch can mix up to 32 event types and both delivery modes. Each keeps frames of its own, with scheduled events in due-time order. When part of a batch is a replay, only the new events are packed. Batches with about one event per type store a record per event.
 - `acked, rows = await q.turn_event_blocks(lane, group, previous, 512)` acknowledges the previous deliveries and claims the next page. Eligible turns combine both operations in one request when the next read targets the shard that issued the receipts. Check the ACK count. A short count stops the read. Use `fail_events` with receipts, then `dead_letters`, `redrive_events` or `discard_events` with event IDs.
 - For aligned groups call `consume_fanout_blocks(lane, groups, limit)`. Each block shares its `events`. Use `ack_fanout_blocks(lane, blocks)` for complete success or `block.receipt(group, index)` for individual outcomes. A result of `None` means claim independently.
 - Use `set_consumer_rate` for one subscriber. Use `create_group` and `attach_group` for shared limits and pause controls. Call `maintain_consumer_events` and `maintain_groups` periodically when idle.
@@ -73,12 +74,13 @@ async def main():
 asyncio.run(main())
 ```
 
-- Keep the endpoint order, shard count and namespace settings identical on every client. Workers in one pool share shards. Pass `stop=asyncio.Event()` to control shutdown, then set the event and await the worker task. Use `process_events` for one poll. Both accept sync or async callbacks and settle each result. Close outside callbacks.
-- Empty polls wait `idle_ms` (default 25), doubling up to `max_idle_ms` (default 1000) until a poll finds work.
+- Keep the endpoint order, shard count and namespace settings identical on every client. Workers in one pool share shards. Pass `stop=asyncio.Event()` to control shutdown, then set the event and await the worker task. Use `process_events` for one poll. Both accept sync or async callbacks and settle each result. A cancelled `process_events` call still settles the events that finished. The rest return after their ACK deadline. Close outside callbacks.
+- When a shard loses its keys, the next call that needs it copies the groups, quotas, pauses and subscriptions from a surviving shard and then goes ahead. Jobs on that shard are gone unless persistence saved them. If every shard is lost, the queue starts empty and publication fails until its subscriptions exist again.
+- Empty polls wait `idle_ms` (default 25), doubling up to `max_idle_ms` (default 1000) until a poll finds work. An unpinned poll that finds its first shard empty asks the other shards together, so 32 empty shards take 6 round trips and 32 scripts.
 - Existing UUIDs route by suffix. `new_event_ids(n)` allocates fresh UUIDs on a single shard and rotates the shard per call. Persist IDs before publishing. Enable `fast_single=True`, `auto_batch=False` and `completion_grace_ms=0` for compact single events when immediate reuse after ACK is safe.
-- Automatic packing starts at 64 events with a 2 ms flush deadline. In the default adaptive mode, a lone pending call or a full 64-event burst can flush on the next loop turn. Later calls may start a new batch. This early flush is disabled for joint subscribers or an explicit wait. Set `auto_batch={"max_items": 64, "max_wait_ms": 1}` to fix the batch size. The default pending limits are 16,384 events and 64 MiB. Use `max_connections` to cap each endpoint pool.
+- Automatic packing starts at 64 events with a 2 ms flush deadline. Batches that fall due together share a request per shard. In the default adaptive mode, a lone pending call or a full 64-event burst can flush on the next loop turn. Later calls may start a new batch. This early flush is disabled for joint subscribers or an explicit wait. Set `auto_batch={"max_items": 64, "max_wait_ms": 1}` to fix the batch size. The default pending limits are 16,384 events and 64 MiB. Use `max_connections` to cap each endpoint pool.
 - Configure `fanout_groups=["a", "b"]` and `ready_fanout=True` on all clients in a dedicated namespace to use `consume_ready_fanout_pages`. ACK intact pages with `ack_ready_fanout_pages`. For fallback pages, consume each subscription separately. Settle blocks on their originating queue. `release(*blocks)` invalidates local handles without sending ACKs.
-- `invoke("methodName", *args)` calls the native method with positional arguments. Timestamps are Unix milliseconds. After a cancelled call or `UnknownOutcomeError`, reconcile before retrying.
+- `invoke("methodName", *args)` calls the native method with positional arguments. Timestamps are Unix milliseconds. After a cancelled call or `UnknownOutcomeError`, reconcile before retrying. Over `maxmemory`, a refused publish raises `RuntimeFailure` and has written nothing. Keep workers running to free memory.
 - Use `q.create_delivery_handler(lane, group, destination, send)` for external work. The callback receives the event and idempotency key. For fenced mode configure `delivery_fence={"url": url, "namespace": "effects"}`, use `mode="fenced"`, and reconcile pending reservations before retrying.
 
 ## S3 archives
@@ -92,7 +94,7 @@ await q.set_retention(
 )
 ```
 
-Automatic maintenance runs every 500 ms. Uploads run in background threads. Keep the bucket and prefix stable while checkpoints are pending. Pages are gzip-compressed to temporary files and verified using SHA-256 before retirement. Use `maintain_retention()` for a manual sweep and `read_archive_page(data)` to decode a downloaded page.
+Automatic maintenance runs every 500 ms. A shard with nothing due is checked less often, up to every 8 seconds, and again when its next known lease or group deadline arrives. Retention checks slow down the same way until they find work or this client sets a policy. Uploads run in background threads. Keep the bucket and prefix stable while checkpoints are pending. Pages are gzip-compressed to temporary files and verified using SHA-256 before retirement. `aclose()` cancels the page being uploaded, and the next worker continues from there. Use `maintain_retention()` for a manual sweep and `read_archive_page(data)` to decode a downloaded page.
 
 ## Saving waiting jobs to S3
 

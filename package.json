@@ -1,6 +1,6 @@
 {
   "name": "tammar",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Valkey job queue for Node.js and Bun with scheduled jobs, consumer groups, shared rate limits and Zstandard compression.",
   "license": "MIT",
   "type": "module",

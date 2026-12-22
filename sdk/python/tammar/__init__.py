@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import asyncio
 from base64 import urlsafe_b64encode
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from hashlib import sha256
+from itertools import chain
+from operator import le
 from struct import pack_into
+from typing import NamedTuple
 from uuid import uuid4
 
 from ._codec import MAX_BYTES, SUFFIX, Codec, DeadLetter, Delivery, FanoutBlock, FanoutEvent
@@ -16,6 +20,10 @@ from ._protocol import KIND, UUID, Engine, ack_count, flag, lane_id, name, numbe
 __all__ = ["Queue", "Event", "Delivery", "DeadLetter", "FanoutBlock", "FanoutEvent"]
 _MAX_TIME = 49_999_999_999_999
 _BATCH_BYTES = 64 << 20
+_MAX_ROUTES = 32
+_MAX_SHARED = 512
+_REFUSED = {"conflicting event id", "duplicate id in batch", "no subscriber for event type",
+            "required consumer group missing or not subscribed"}
 
 
 def _uuid(value):
@@ -136,11 +144,48 @@ def _packed_turn(ids, limit):
     return limit > 1 and len(ids) <= 96 and all(token[34] == "#" for token in ids)
 
 
+def _by_type(lane, events, ttl, required_groups):
+    # Each type has one recipient set. Check its union once, even for mixed schedules.
+    kinds = defaultdict(list)
+    if len({event.type for event in events}) == 1:
+        kinds[events[0].type] = events
+    else:
+        for event in events:
+            kinds[event.type].append(event)
+    common = required_groups or ()
+    return [_Section(lane, kind, ttl, tuple(sorted({*common}.union(
+        *[event.required_groups for event in rows if event.required_groups]))), rows) for kind, rows in kinds.items()]
+
+
+def _cuts(start, end):
+    # A last frame of one event would cost more than its own record.
+    while start < end:
+        n = 63 if end - start == 65 else min(64, end - start)
+        yield start, start + n
+        start += n
+
+
+def _due_order(events):
+    # Neighbors in time share a frame, so a claim never reads far ahead. One frame ranks its own schedule.
+    # Events that already came in order stay as they are.
+    times = [event.scheduled_at_ms for event in events]
+    immediate = times.count(None)
+    if times.count(times[0]) == len(times):
+        return events, [times[0] or 0] * len(times), immediate, True
+    due = [at for at in times if at is not None] if immediate else times
+    if len(due) > 64 and not all(map(le, due, due[1:])):
+        events = sorted(events, key=lambda e: -_MAX_TIME - 1 if e.scheduled_at_ms is None else e.scheduled_at_ms)
+        due = sorted(due)
+    elif None in times[immediate:]:
+        events = sorted(events, key=lambda e: e.scheduled_at_ms is not None)
+    return events, [0] * immediate + due, immediate, False
+
+
 def _schedule(params, times, bodies):
     # Each 24-bit word combines the due-time delta and the original frame slot.
     low, high, words = [], [], []
     start = 0
-    for _, count in params["frames"]:
+    for _, count, *_ in params["frames"]:
         frame = times[start:start + count]
         start += count
         first, last = min(frame), max(frame)
@@ -162,6 +207,42 @@ def _ttl(value):
     return False if value is None else number(value, 1, _MAX_TIME)
 
 
+def _conflict(error):
+    return str(error).lower() in ("conflicting event id", "conflicting message id")
+
+
+async def _isolate(send, rows):
+    """Return one outcome per row, so that a conflicting ID fails only its own call."""
+    try:
+        return await send(rows)
+    except Exception as exc:
+        # The store refuses a conflict before writing. Halve the batch until only that call fails.
+        if len(rows) == 1 or not _conflict(exc):
+            return [exc] * len(rows)
+    half = len(rows) // 2
+    first, rest = await asyncio.gather(_isolate(send, rows[:half]), _isolate(send, rows[half:]))
+    return [*first, *rest]
+
+
+def _resolve(futures, outcomes):
+    for future, outcome in zip(futures, outcomes, strict=True):
+        if future.done():
+            continue
+        if isinstance(outcome, Exception):
+            future.set_exception(outcome)
+        else:
+            future.set_result(bool(outcome))
+
+
+class _Section(NamedTuple):
+    """Events that share a lane, a type and a lifetime."""
+    lane: str
+    kind: str
+    ttl: int | bool
+    required_groups: tuple[str, ...] | None
+    events: Sequence[Event]
+
+
 @dataclass(slots=True)
 class _Cohort:
     keys: dict = field(default_factory=dict)
@@ -171,11 +252,28 @@ class _Cohort:
 
 @dataclass(slots=True)
 class _Batch:
-    timer: asyncio.Handle
+    lane: str
+    ttl: int | bool
     required_groups: tuple[str, ...] | None
+    shard: int
+    due: float
     events: list[Event] = field(default_factory=list)
     futures: dict[str, asyncio.Future] = field(default_factory=dict)
     size: int = 0
+
+
+@dataclass(slots=True)
+class _Request:
+    """Batches that one command stores."""
+    framed: bool
+    batches: list[_Batch] = field(default_factory=list)
+    ids: set[str] = field(default_factory=set)
+    size: int = 0
+
+    def add(self, batch):
+        self.batches.append(batch)
+        self.ids.update(batch.futures)
+        self.size += batch.size
 
 
 class Queue(Engine):
@@ -190,6 +288,7 @@ class Queue(Engine):
         self._pack, self._auto = flag(packing), flag(auto_batch)
         self._writers = asyncio.Semaphore(max_connections)
         self._pending = {}
+        self._timer = None
         self._cohorts = {}
         self._tasks = set()
         self._count = self._bytes = 0
@@ -209,8 +308,7 @@ class Queue(Engine):
 
     async def aclose(self):
         self._closing = True
-        for key in tuple(self._pending):
-            self._flush(key)
+        self._release(tuple(self._pending))
         if self._tasks:
             await asyncio.gather(*self._tasks)
         self._closed = True
@@ -241,16 +339,18 @@ class Queue(Engine):
             key += (groups,)
         cohort_key = key
         distributed = self._width > 1
+        shard = self._event_shard(event) if distributed else 0
         if distributed:
-            key += (self._event_shard(event),)
+            key += (shard,)
         batch = self._pending.get(key)
         if batch and event.event_id in batch.futures:
             self._flush(key)
             batch = None
         if not batch:
-            timer = (loop.call_later(self._wait, self._flush, key) if self._wait else
-                     loop.call_soon(self._flush, key))
-            self._pending[key] = batch = _Batch(timer, groups)
+            due = loop.time() + self._wait
+            self._pending[key] = batch = _Batch(route, ttl, groups, shard, due)
+            if self._timer is None:
+                self._timer = loop.call_at(due, self._expire) if self._wait else loop.call_soon(self._expire)
         future = loop.create_future()
         batch.events.append(event)
         batch.futures[event.event_id] = future
@@ -283,47 +383,121 @@ class Queue(Engine):
         for part in tuple(self._cohorts[key].keys):
             self._flush(part)
 
-    def _flush(self, key):
-        batch = self._pending.pop(key, None)
-        if batch:
-            if self._cohorts:
-                cohort_key = key[:-1]
-                cohort = self._cohorts[cohort_key]
-                cohort.count -= len(batch.events)
-                del cohort.keys[key]
-                if not cohort.keys:
-                    del self._cohorts[cohort_key]
-                    if cohort.flush is not None:
-                        cohort.flush.cancel()
-            if self._adaptive:
-                shard = key[-1]
-                target = self._targets.get(shard, self._items)
-                if len(batch.events) >= target:
-                    self._targets[shard] = min(1000, target * 2)
-                elif len(batch.events) * 2 < target:
-                    self._targets[shard] = max(self._items, target // 2)
-            batch.timer.cancel()
-            task = asyncio.create_task(self._send_batch(key, batch))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+    def _expire(self):
+        # Batches fall due in arrival order. Those of one burst are less than a millisecond apart.
+        self._timer = None
+        loop = asyncio.get_running_loop()
+        limit = loop.time() + min(.001, self._wait / 2)
+        ready = []
+        for key, batch in self._pending.items():
+            if batch.due > limit:
+                self._timer = loop.call_at(batch.due, self._expire)
+                break
+            ready.append(key)
+        self._release(ready)
 
-    async def _send_batch(self, key, batch):
+    def _release(self, keys):
+        # Batches for one shard share a command even if their types, lifetimes or required groups differ.
+        requests = {}
+        limit = _MAX_SHARED if self._adaptive else self._items
+        for key in keys:
+            batch = self._take(key)
+            framed = self._pack and (bool(self._fanout) or len(batch.events) > 1)
+            # Separate records also need the same lane.
+            target = batch.shard, None if framed else batch.lane
+            request = requests.get(target)
+            if request and (len(request.ids) + len(batch.events) > limit or request.size + batch.size > self._size
+                            or len(request.batches) == _MAX_ROUTES and framed
+                            or not request.ids.isdisjoint(batch.futures)):
+                self._submit(request)
+                request = None
+            if request is None:
+                requests[target] = request = _Request(framed)
+            request.add(batch)
+        for request in requests.values():
+            self._submit(request)
+
+    def _flush(self, key):
+        if key in self._pending:
+            self._release((key,))
+
+    def _take(self, key):
+        batch = self._pending.pop(key)
+        if not self._pending and self._timer:
+            self._timer.cancel()
+            self._timer = None
+        if self._cohorts:
+            cohort_key = key[:-1]
+            cohort = self._cohorts[cohort_key]
+            cohort.count -= len(batch.events)
+            del cohort.keys[key]
+            if not cohort.keys:
+                del self._cohorts[cohort_key]
+                if cohort.flush is not None:
+                    cohort.flush.cancel()
+        if self._adaptive:
+            shard = key[-1]
+            target = self._targets.get(shard, self._items)
+            if len(batch.events) >= target:
+                self._targets[shard] = min(1000, target * 2)
+            elif len(batch.events) * 2 < target:
+                self._targets[shard] = max(self._items, target // 2)
+        return batch
+
+    def _submit(self, request):
+        task = asyncio.create_task(self._send(request))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _send(self, request):
+        batches = request.batches
         try:
             async with self._writers:
-                mask = await self._publish(key[0], batch.events, key[1], grouped=True,
-                                           required_groups=batch.required_groups)
-            if not isinstance(mask, list) or len(mask) != len(batch.events):
-                raise RuntimeError("Invalid publish reply length")
-            for future, result in zip(batch.futures.values(), mask):
-                if not future.done():
-                    future.set_result(bool(result))
+                if len(batches) == 1:
+                    outcomes = await self._send_batch(batches[0])
+                else:
+                    outcomes = await self._share(request)
+                    if outcomes is None:
+                        outcomes = [*chain.from_iterable(await asyncio.gather(*map(self._send_batch, batches)))]
         except Exception as exc:
-            for future in batch.futures.values():
-                if not future.done():
-                    future.set_exception(exc)
+            outcomes = [exc] * len(request.ids)
         finally:
-            self._bytes -= batch.size
-            self._count -= len(batch.events)
+            self._bytes -= request.size
+            self._count -= len(request.ids)
+        _resolve([future for batch in batches for future in batch.futures.values()], outcomes)
+
+    async def _send_batch(self, batch):
+        async def send(events):
+            mask = await self._publish(batch.lane, events, batch.ttl, grouped=True, required_groups=batch.required_groups)
+            if not isinstance(mask, list) or len(mask) != len(events):
+                raise RuntimeError("Invalid publish reply length")
+            return mask
+
+        return await _isolate(send, batch.events)
+
+    async def _share(self, request):
+        """Store several batches with one command. Return None if it was refused, which writes nothing."""
+        batches = request.batches
+        params = {"lane": batches[0].lane, "ttl": batches[0].ttl if request.framed else False, "grace": self._grace}
+        if request.framed:
+            packed = await self._packed(params, [_Section(b.lane, b.events[0].type, b.ttl, b.required_groups, b.events)
+                                                 for b in batches])
+            return [2 - packed] * len(request.ids) if packed in (1, 2) else None
+        rows = [(batch, event) for batch in batches for event in batch.events]
+        items, bodies = [], []
+        for i, (batch, event) in enumerate(rows, 1):
+            bodies.append(self._codec.encode(event.payload))
+            signature = urlsafe_b64encode(_digest(batch.lane, event))[:-1]
+            items.append([*_item(event, signature, bodies[-1], i), False, batch.required_groups or False, batch.ttl])
+        try:
+            mask = await self._publish_items(params, [event for _, event in rows], items, bodies)
+        except Exception as exc:
+            if str(exc).lower() in _REFUSED:
+                return None
+            raise
+        if len(mask) != len(rows):
+            raise RuntimeError("Invalid publish reply length")
+        return mask
 
     async def publish_events(self, lane: int, events: Sequence[Event], *, ttl_ms=None,
                              required_groups: Sequence[str] | None = None) -> int:
@@ -372,37 +546,38 @@ class Queue(Engine):
 
     async def _publish(self, lane, events, ttl, *, check=False, grouped=False, required_groups=None):
         params = {"lane": lane, "ttl": ttl, "grace": self._grace}
-        kind = events[0].type
-        homogeneous = True
-        if not grouped:
-            # One type means one recipient set. Check its union once, even for mixed schedules.
-            names = None
-            for event in events:
-                if event.type != kind:
-                    homogeneous = False
-                    break
-                if event.required_groups:
-                    if names is None:
-                        names = set(required_groups or ())
-                    names.update(event.required_groups)
-            if homogeneous and names:
-                required_groups = tuple(sorted(names))
-        if required_groups:
-            params["requiredGroups"] = required_groups
+        # The automatic batcher already separates types and required groups.
+        sections = ([_Section(lane, events[0].type, ttl, required_groups, events)] if grouped
+                    else _by_type(lane, events, ttl, required_groups))
         if check:
-            params["validateOnly"] = True
-            if homogeneous:
-                raw = b"".join([e._binary for e in events])
-                result = await self._run("e:pack", dict(params, vector=len(events), kind=kind, unique=True), raw)
-                if result == 1:
-                    return [1] * len(events)
-        elif self._pack and (len(events) > 1 or self._fanout) and homogeneous:
-            packed = await self._packed(params, events, kind)
+            if len(sections) <= _MAX_ROUTES and await self._unused(params, sections):
+                return [1] * len(events)
+        elif self._pack and (len(events) > 1 or self._fanout):
+            packed = await self._packed(params, sections)
             if packed in (1, 2):
                 return [2 - packed] * len(events)
+            if packed is not None:
+                # A replay mixed with new events would store each new one separately. Pack only those.
+                fresh = await self._publish_each(params, sections, events, required_groups, True)
+                if not any(fresh):
+                    return fresh
+                if not all(fresh):
+                    added = iter(await self._publish(lane, [e for e, new in zip(events, fresh) if new], ttl,
+                                                     grouped=grouped, required_groups=required_groups))
+                    return [next(added) if new else 0 for new in fresh]
+        return await self._publish_each(params, sections, events, required_groups, check)
+
+    async def _publish_each(self, params, sections, events, required_groups, check):
+        homogeneous = len(sections) == 1
+        if homogeneous:
+            required_groups = sections[0].required_groups
+        if required_groups:
+            params = dict(params, requiredGroups=required_groups)
+        if check:
+            params = dict(params, validateOnly=True)
         items, bodies = [], []
         for i, event in enumerate(events, 1):
-            digest = _digest(lane, event)
+            digest = _digest(params["lane"], event)
             body = event.payload if check else self._codec.encode(event.payload)
             if not check:
                 bodies.append(body)
@@ -432,34 +607,59 @@ class Queue(Engine):
             if verified > len(events):
                 raise RuntimeError("Unstable frame ownership")
 
-    async def _packed(self, params, events, kind):
-        count = len(events)
-        times = [e.scheduled_at_ms for e in events]
-        immediate = times.count(None)
-        mixed = 0 < immediate < count
-        if mixed:
-            events = sorted(events, key=lambda e: e.scheduled_at_ms is not None)
-            times = [e.scheduled_at_ms or 0 for e in events]
-        at = False if immediate else times[0]
-        frames, bodies = [], [b"".join([e._binary for e in events])]
-        p = dict(params, vector=count, kind=kind, at=at, frames=frames, unique=True)
-        i = 0
-        while i < count:
-            remaining = (immediate if i < immediate else count) - i
-            n = 63 if remaining == 65 else min(64, remaining)
-            part = events[i:i + n]
-            body = self._codec.pack(part)
-            if body is None:
-                return 0
-            frames.append((str(uuid4()), n))
-            bodies.append(body)
-            i += n
-            if mixed and i == immediate:
-                p["immediateFrames"] = len(frames)
-        uniform = immediate == count or (not immediate and times.count(at) == count)
+    def _packet(self, params, sections, events, routes):
+        # One command stores or checks every section, so a shard still accepts all or nothing.
+        first, *others = sections
+        p = dict(params, vector=len(events), kind=first.kind, unique=True)
+        if others:
+            p["routes"] = [[*route, s.required_groups] if s.required_groups else route
+                           for route, s in zip(routes, sections)]
+        elif first.required_groups:
+            p["requiredGroups"] = first.required_groups
+        return p, b"".join([e._binary for e in events])
+
+    async def _unused(self, params, sections):
+        """Report whether no ID is taken and every section has its recipients."""
+        events = [event for section in sections for event in section.events]
+        p, ids = self._packet(params, sections, events, [[s.lane, s.kind, False, 0, 0] for s in sections])
+        return await self._run("e:pack", dict(p, validateOnly=True), ids) == 1
+
+    async def _packed(self, params, sections):
+        """Store sections in frames of their own. Return 1 if all are new, 2 for a replay, 0 if refused, None if not tried."""
+        parts, times = [], []
+        for section in sections:
+            rows, due, immediate, same = _due_order(section.events)
+            times += due
+            parts.append((section, rows, immediate, same, (*_cuts(0, immediate), *_cuts(immediate, len(rows)))))
+        events = parts[0][1] if len(parts) == 1 else [event for _, rows, *_ in parts for event in rows]
+        # A frame of one event costs more than its own record.
+        if len(parts) > 1 and (len(parts) > _MAX_ROUTES or
+                               not self._fanout and len(events) < 2 * sum(len(cuts) for *_, cuts in parts)):
+            return None
+        frames, wires, digests, routes, uniform = [], [], [], [], True
+        for section, rows, immediate, same, cuts in parts:
+            split = len(frames)
+            for low, high in cuts:
+                wire = self._codec.pack(rows[low:high])
+                if wire is None:
+                    return None
+                frame = str(uuid4()), high - low
+                frames.append(frame if section.ttl == params["ttl"] else (*frame, section.ttl))
+                wires.append(wire)
+                if high == immediate < len(rows):
+                    split = len(frames)
+            at = False if immediate else rows[0].scheduled_at_ms
+            uniform = uniform and same
+            routes.append([section.lane, section.kind, at, split, len(frames)])
+            if self._grace:
+                digests.append(_digests(f"{section.lane}|{section.kind}|".encode(), rows, same))
+        p, ids = self._packet(params, sections, events, routes)
+        p.update(at=routes[0][2], frames=frames)
+        if len(parts) == 1 and split:
+            p["immediateFrames"] = split
+        bodies = [ids, *wires]
         if self._grace:
-            prefix = f"{params['lane']}|{kind}|".encode()
-            bodies.append(_digests(prefix, events, uniform))
+            bodies.append(b"".join(digests))
             p["digestVector"] = True
         if not uniform:
             _schedule(p, times, bodies)

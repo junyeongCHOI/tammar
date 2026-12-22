@@ -45,11 +45,13 @@ Grant only the needed command categories and restrict keys to the application. F
 
 | Path | Commands to verify |
 | --- | --- |
-| Driver and setup | AUTH, CLIENT SETINFO, CLUSTER SLOTS, PING, GET, SET, HSETNX, HMGET |
+| Driver and setup | AUTH, CLIENT SETINFO, CLUSTER SLOTS, PING, GET, SET, HSETNX, HMGET, HGETALL |
 | Scripts | SCRIPT EXISTS, SCRIPT LOAD, EVALSHA, EVAL, TIME, EXISTS, DEL, PERSIST, PEXPIREAT |
-| Payloads and policy | HGET, HMGET, HSET, HDEL, HLEN, HSTRLEN, HEXISTS, HINCRBY |
+| Payloads and policy | HGET, HMGET, HSET, HDEL, HLEN, HKEYS, HSTRLEN, HEXISTS, HINCRBY |
 | [Single events](guide.md#direct-single-events) | HGETALL, RPUSH, LPOP, LRANGE, ZPOPMIN |
 | Timers, membership and indexes | ZADD, ZREM, ZREMRANGEBYSCORE, ZCARD, ZSCORE, ZSCAN, ZRANGE, ZREVRANGE, ZRANGEBYLEX, ZREVRANGEBYLEX, ZRANGEBYSCORE |
+
+The first packed write after a few single events renames their state fields to a compact form. It needs `HKEYS`, `HSET` and `HDEL` on state. Without `HKEYS`, or with more than 4,096 state fields, the shard keeps the longer names until it drains.
 
 On Valkey 9, packed writes can use [HSETEX with FNX](https://valkey.io/commands/hsetex/) to insert all state fields only if none exist. This path sets no expiry. Existing IDs or missing `HSETEX` permission use the normal duplicate check. Keep the standard read and write permissions. See [ElastiCache supported commands](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/SupportedCommands.html).
 
@@ -90,4 +92,4 @@ Use a stable logical shard count and the same primary endpoint throughout a ramp
 2. Run the expected distribution of payload sizes, destinations and busy groups. Verify per-window claim counts under contention. Test pause, resume and changes to a live limit. Measure end-to-end delay and cost per completed event.
 3. Exercise credential rotation, worker termination, lost replies and a cache failover. Confirm that external effects use stable idempotency keys.
 4. Alert on `BytesUsedForCache`, `ElastiCacheProcessingUnits`, `EvalBasedCmdsECPUs`, `ThrottledCmds`, `Evictions` and `SuccessfulWriteRequestLatency`. Track SDK rejections, unknown outcomes, oldest eligible event and ACK delay separately. [CloudWatch metrics](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/serverless-metrics-events-redis.html)
-5. On out-of-memory errors, script failures or suspected data loss, stop publishers and workers. Preserve the affected IDs. Reconcile the source of record, quota windows and downstream receipts. Restore a consistent layout before restarting traffic. A partially applied Lua script can leave changes in place.
+5. On out-of-memory errors, pause publishers and keep workers running. The refused requests wrote nothing, and claims, settlements and cleanup free memory. On script failures or suspected data loss, stop publishers and workers. Preserve the affected IDs. Reconcile the source of record, quota windows and downstream receipts. Restore a consistent layout before restarting traffic. A partially applied Lua script can leave changes in place.

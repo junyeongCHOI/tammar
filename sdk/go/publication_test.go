@@ -838,6 +838,137 @@ func TestSingleOfferReadsIDFromRow(t *testing.T) {
 	}
 }
 
+func TestCompactOffersPauseBetweenRoutes(t *testing.T) {
+	container(t)
+	q := open(t, namespace(), nil, func(o *DistributedOptions) {
+		o.Extra = Object{"fastSingle": true, "autoBatch": false, "completionGraceMs": 0}
+	})
+	c := raw(t)
+	lanes := []int64{1, 2}
+	for _, lane := range lanes {
+		_, err := q.CreateConsumerGroup(bg, lane, "g", ConsumerOptions{})
+		check(t, err)
+	}
+	const n = 200
+	start, before := time.Now(), scriptCalls(t, c)
+	for i := range n {
+		ok, err := q.PublishEvent(bg, lanes[i%2], job(time.Time{}), 0)
+		check(t, err)
+		if !ok {
+			t.Fatal("not published")
+		}
+	}
+	// Each pause may end in one more attempt of two requests.
+	extra := scriptCalls(t, c) - before - n
+	if limit := 4 + 2*int(time.Since(start)/offerPause); extra > limit {
+		t.Fatalf("%d publishes cost %d extra requests, want at most %d", n, extra, limit)
+	}
+	for _, lane := range lanes {
+		if got := drain(t, q, lane, "g"); len(got) != n/2 {
+			t.Fatalf("lane %d delivered %d", lane, len(got))
+		}
+	}
+	// The route opens again once a single lane has the shard to itself.
+	time.Sleep(offerPause)
+	_, err := q.PublishEvent(bg, 1, job(time.Time{}), 0)
+	check(t, err)
+	node := q.nodes[0]
+	compact, err := node.db.Do(bg, node.db.B().Hexists().Key(node.prefix+"single").Field("p").Build()).AsBool()
+	check(t, err)
+	if !compact {
+		t.Fatal("the compact route never opened again")
+	}
+}
+
+func TestSingleReadsRememberOrdinaryQueue(t *testing.T) {
+	container(t)
+	q := open(t, namespace(), nil, func(o *DistributedOptions) {
+		o.Extra = Object{"fastSingle": true, "autoBatch": false, "completionGraceMs": 0}
+	})
+	c := raw(t)
+	_, err := q.CreateConsumerGroup(bg, 1, "g", ConsumerOptions{})
+	check(t, err)
+	_, err = q.PublishEvents(bg, 1, jobs(40, 32), 0)
+	check(t, err)
+	before := scriptCalls(t, c)
+	for range 20 {
+		row, err := q.ConsumeEvent(bg, 1, "g", ReadOptions{})
+		check(t, err)
+		_, err = q.AckEvent(bg, 1, "g", row.Receipt)
+		check(t, err)
+	}
+	var token *string
+	for i := range 21 {
+		turn, err := q.TurnEvent(bg, 1, "g", token, ReadOptions{})
+		check(t, err)
+		if turn["acknowledged"] != (i > 0) || (turn["event"] == nil) != (i == 20) {
+			t.Fatalf("turn %d: %v", i, turn)
+		}
+		if i < 20 {
+			receipt := turn["event"].(Object)["receipt"].(string)
+			token = &receipt
+		}
+	}
+	for range 20 {
+		if row, err := q.ConsumeEvent(bg, 1, "g", ReadOptions{Scheduled: true}); row != nil || err != nil {
+			t.Fatal(row, err)
+		}
+	}
+	// 20 reads, 20 ACKs, 21 turns and 20 empty reads, plus one compact miss.
+	if calls := scriptCalls(t, c) - before; calls > 82 {
+		t.Fatalf("81 operations took %d requests", calls)
+	}
+	// Readers must notice when a compact route opens, without expanding it.
+	for round := range 2 {
+		events := jobs(40, 32)
+		for _, e := range events {
+			_, err = q.PublishEvent(bg, 1, e, 0)
+			check(t, err)
+		}
+		q.nodes[0].ordinary.Store(true)
+		rows, receipts := make([]string, len(events)), make([]string, len(events))
+		var wg sync.WaitGroup
+		for i := range rows {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				var id, receipt string
+				if round == 0 {
+					row, err := q.ConsumeEvent(bg, 1, "g", ReadOptions{})
+					if err != nil || row == nil {
+						t.Error(row, err)
+						return
+					}
+					id, receipt = row.ID, row.Receipt
+				} else {
+					turn, err := q.TurnEvent(bg, 1, "g", nil, ReadOptions{})
+					if err != nil || turn["event"] == nil {
+						t.Error(turn, err)
+						return
+					}
+					id, receipt = turn["event"].(Object)["eventId"].(string), turn["event"].(Object)["receipt"].(string)
+				}
+				node := q.nodes[0]
+				live, err := node.db.Do(bg, node.db.B().Hexists().Key(node.prefix+"single").Field("t"+receipt).Build()).AsBool()
+				if err != nil || !live {
+					t.Errorf("read expanded the compact route: %v", err)
+				}
+				rows[i], receipts[i] = id, receipt
+			}()
+		}
+		wg.Wait()
+		want := ids(events)
+		slices.Sort(rows)
+		slices.Sort(want)
+		same(t, rows, want)
+		n, err := q.AckEvents(bg, 1, "g", receipts)
+		check(t, err)
+		if n != len(events) {
+			t.Fatalf("acknowledged %d of %d", n, len(events))
+		}
+	}
+}
+
 func TestSerialPublisherAndPartialTurns(t *testing.T) {
 	container(t)
 	q := open(t, namespace(), nil, nil)
@@ -904,45 +1035,50 @@ func TestDefaultPublisherKeepsInflightWorkUntilFlush(t *testing.T) {
 	})
 	_, err := q.CreateConsumerGroup(bg, 1, "workers", ConsumerOptions{})
 	check(t, err)
-	event := job(time.Time{})
-	original := bytes.Clone(event.Payload)
+	events := []Event{job(time.Time{}), job(time.Time{})}
+	originals := [][]byte{bytes.Clone(events[0].Payload), bytes.Clone(events[1].Payload)}
 	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
-	// Block Valkey writes while the first call runs inline and the second
+	// Block Valkey writes while the first call goes out alone and the second
 	// goes through a window. No timing assumption about transport latency.
 	q.slots <- struct{}{}
 	release := sync.OnceFunc(func() { <-q.slots })
 	defer release()
-	done := make(chan error, 2)
-	for i := 1; i <= 2; i++ {
-		event.ID = uuid.NewString()
-		go func(e Event) {
-			ok, err := q.PublishEvent(ctx, 1, e, 0)
-			if err == nil && !ok {
-				err = errors.New("not published")
-			}
-			done <- err
-		}(event)
+	pending := func() int {
+		q.batch.mu.Lock()
+		defer q.batch.mu.Unlock()
+		return q.batch.pending
+	}
+	done := []chan error{make(chan error, 1), make(chan error, 1)}
+	for i, e := range events {
+		go func() {
+			_, err := q.PublishEvent(ctx, 1, e, 0)
+			done[i] <- err
+		}()
 		deadline := time.Now().Add(2 * time.Second)
-		for {
-			q.batch.mu.Lock()
-			pending := q.batch.pending
-			q.batch.mu.Unlock()
-			if pending == i {
-				break
-			}
+		for pending() != i+1 {
 			if time.Now().After(deadline) {
 				t.Fatal("publication was not admitted")
 			}
 			time.Sleep(time.Millisecond)
 		}
 	}
+	if _, err := q.PublishEvent(bg, 1, job(time.Time{}), 0); !errors.Is(err, ErrCapacity) {
+		t.Fatalf("missing capacity limit: %v", err)
+	}
 	cancel()
-	if _, err := q.PublishEvent(ctx, 1, event, 0); !errors.Is(err, context.Canceled) {
+	if _, err := q.PublishEvent(ctx, 1, job(time.Time{}), 0); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled before admission: %v", err)
 	}
-	if _, err := q.PublishEvent(bg, 1, event, 0); !errors.Is(err, ErrCapacity) {
-		t.Fatalf("missing capacity limit: %v", err)
+	for i := range events {
+		if err := <-done[i]; !errors.Is(err, context.Canceled) || !errors.Is(err, ErrUnknownOutcome) {
+			t.Fatalf("canceled during write %d: %v", i, err)
+		}
+		// The payload belongs to the caller again.
+		clear(events[i].Payload)
+	}
+	if q.pending != 2 || q.used != 96 || pending() != 2 {
+		t.Fatal("an abandoned write must keep its capacity")
 	}
 	wait, stop := context.WithTimeout(bg, 10*time.Millisecond)
 	defer stop()
@@ -951,15 +1087,81 @@ func TestDefaultPublisherKeepsInflightWorkUntilFlush(t *testing.T) {
 	}
 	release()
 	check(t, q.Flush(bg))
-	check(t, <-done)
-	check(t, <-done)
-	clear(event.Payload)
 	if q.used != 0 || q.pending != 0 {
 		t.Fatal("admission capacity was not released")
 	}
 	rows := drain(t, q, 1, "workers")
-	if len(rows) != 2 || !bytes.Equal(rows[0].Payload, original) || !bytes.Equal(rows[1].Payload, original) {
-		t.Fatal("in-flight payloads changed")
+	if len(rows) != 2 {
+		t.Fatalf("delivered %d of 2", len(rows))
+	}
+	for _, row := range rows {
+		i := slices.IndexFunc(events, func(e Event) bool { return e.ID == row.ID })
+		if i < 0 || !bytes.Equal(row.Payload, originals[i]) {
+			t.Fatal("in-flight payloads changed")
+		}
+	}
+}
+
+func TestPublishEventHonorsDeadline(t *testing.T) {
+	container(t)
+	c := raw(t)
+	for _, extra := range []Object{nil, {"autoBatch": Object{"maxItems": 8}}, {"autoBatch": false}} {
+		q := open(t, namespace(), nil, func(o *DistributedOptions) { o.Extra = extra })
+		_, err := q.CreateConsumerGroup(bg, 1, "g", ConsumerOptions{})
+		check(t, err)
+		events := jobs(3, 700)
+		var want []string
+		check(t, c.Do(bg, c.B().Arbitrary("CLIENT", "PAUSE", "600", "ALL").Build()).Error())
+		ctx, cancel := context.WithTimeout(bg, 50*time.Millisecond)
+		start := time.Now()
+		other := make(chan error, 1)
+		time.AfterFunc(20*time.Millisecond, func() {
+			_, err := q.StorageStats(bg)
+			other <- err
+		})
+		var wg sync.WaitGroup
+		for _, e := range events {
+			want = append(want, e.ID)
+			e.Payload = bytes.Clone(e.Payload)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, err := q.PublishEvent(ctx, 1, e, 0)
+				if ok || !errors.Is(err, ErrUnknownOutcome) || !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("%v: %v, %v", extra, ok, err)
+				}
+				// The payload belongs to the caller again.
+				clear(e.Payload)
+			}()
+		}
+		wg.Wait()
+		cancel()
+		if waited := time.Since(start); waited > 400*time.Millisecond {
+			t.Fatalf("%v: waited %v past a 50ms deadline", extra, waited)
+		}
+		// Batched writes leave the shared connection open for other callers.
+		if err := <-other; err != nil && extra["autoBatch"] != false {
+			t.Fatalf("%v: a deadline failed an unrelated call: %v", extra, err)
+		}
+		// Retrying the same IDs settles an unknown outcome.
+		for _, e := range events {
+			_, err := q.PublishEvent(bg, 1, e, 0)
+			check(t, err)
+		}
+		check(t, q.Flush(bg))
+		rows := drain(t, q, 1, "g")
+		if len(rows) != len(events) {
+			t.Fatalf("got %v, want %v", ids(rows), want)
+		}
+		for i, row := range rows {
+			j := slices.Index(want, row.ID)
+			if j < 0 || slices.Contains(ids(rows[:i]), row.ID) {
+				t.Fatalf("got %v, want %v", ids(rows), want)
+			}
+			if !bytes.Equal(row.Payload, events[j].Payload) {
+				t.Fatal("an abandoned write sent a reused payload")
+			}
+		}
 	}
 }
 

@@ -21,7 +21,7 @@ local function newPacket(dest,seq,frame,ix,first,keys,batch)
             f.ttl=ttl; f.latest=p.maxes[ix]
         end
         f.at=due
-    elseif scheduled and p.times then
+    elseif scheduled and p.times and (not p.routes or p.at or p.immediateFrames) then
         local times,map={},{}
         local ordered=true
         for i=1,n do

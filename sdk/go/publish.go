@@ -2,10 +2,12 @@ package tammar
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +39,10 @@ type Event struct {
 	ID, Type    string
 	Payload     []byte
 	ScheduledAt time.Time // Zero means immediate.
+}
+
+func validSchedule(t time.Time) bool {
+	return t.IsZero() || t.UnixMilli() >= -maxMS && t.UnixMilli() <= maxMS
 }
 
 func stamp(t time.Time) any {
@@ -122,6 +128,9 @@ func validateGroupNames(names []string) error {
 
 // Packed events on one shard share a type and therefore the same subscribers.
 func (g *publicationGroups) packed(events []Event) []string {
+	if g == nil {
+		return nil
+	}
 	if g.byID == nil {
 		return g.all
 	}
@@ -142,15 +151,167 @@ func (q *Client) publish(ctx context.Context, lane int64, events []Event, ttlMS 
 	if err != nil {
 		return 0, err
 	}
-	return q.publishPrepared(ctx, lane, batch, ttlMS, false, mask, groups)
+	return q.publishPrepared(ctx, lane, &batch, ttlMS, mask, groups)
 }
 
 // The validation and write phases share the same ordered events and UUID vector.
 type publication struct {
 	events      []Event
 	ids         []byte
+	order       []row // Set when the events left their input order.
 	pack, mixed bool
-	immediate   int
+	types       int // Known when packed.
+	digests     []byte
+	fresh       []bool // Set by a check that found both new and known events.
+	each        []terms
+}
+
+// terms are the lifetime and requirements of a single event that only shares a command.
+type terms struct {
+	ttl    int64
+	groups []string
+}
+
+type row struct {
+	kind, index int
+	at          int64
+}
+
+// maxRoutes is the number of types that one packed write accepts.
+const maxRoutes = 32
+
+// due sorts immediate events before every scheduled one.
+func (e *Event) due() int64 {
+	if e.ScheduledAt.IsZero() {
+		return math.MinInt64
+	}
+	return e.ScheduledAt.UnixMilli()
+}
+
+// arranged reports whether events of one type can keep their input order.
+func (b *publication) arranged() bool {
+	scheduled, sorted, last := 0, true, int64(math.MinInt64)
+	for i := range b.events {
+		e := &b.events[i]
+		if e.Type != b.events[0].Type {
+			return false
+		}
+		if !b.mixed {
+			continue
+		}
+		at := e.due()
+		if at != math.MinInt64 {
+			scheduled++
+		} else if scheduled > 0 {
+			return false
+		}
+		sorted = sorted && at >= last
+		last = at
+	}
+	return sorted || scheduled <= 64
+}
+
+// arrange groups events by type, immediate ones first, and otherwise keeps input order.
+// Scheduled events that need several frames follow due time, so each frame holds
+// neighbors in time.
+func (b *publication) arrange(always bool) {
+	if b.arranged() {
+		b.types = 1
+		return
+	}
+	n := len(b.events)
+	kinds := map[string]int{}
+	var counts [][2]int // Immediate and scheduled events of each type.
+	rows := make([]row, n)
+	for i := range b.events {
+		e := &b.events[i]
+		kind, ok := kinds[e.Type]
+		if !ok {
+			kind = len(counts)
+			kinds[e.Type] = kind
+			counts = append(counts, [2]int{})
+		}
+		rows[i] = row{kind, i, e.due()}
+		if e.ScheduledAt.IsZero() {
+			counts[kind][0]++
+		} else {
+			counts[kind][1]++
+		}
+	}
+	b.types = len(counts)
+	frames := 0
+	for _, c := range counts {
+		frames += (c[0]+63)/64 + (c[1]+63)/64
+	}
+	// A frame of one event costs more than its own record.
+	if b.types > maxRoutes || b.types > 1 && n < 2*frames && !always {
+		b.pack = false
+		return
+	}
+	for i, r := range rows {
+		if r.at != math.MinInt64 && counts[r.kind][1] <= 64 {
+			rows[i].at = 0
+		}
+	}
+	order := func(x, y row) int {
+		if x.kind != y.kind {
+			return x.kind - y.kind
+		}
+		if x.at != y.at {
+			return cmp.Compare(x.at, y.at)
+		}
+		return x.index - y.index
+	}
+	if slices.IsSortedFunc(rows, order) {
+		return
+	}
+	slices.SortFunc(rows, order)
+	events, ids := make([]Event, n), make([]byte, 0, n*16)
+	for i, r := range rows {
+		events[i] = b.events[r.index]
+		ids = append(ids, b.ids[16*r.index:16*r.index+16]...)
+	}
+	b.events, b.ids, b.order = events, ids, rows
+}
+
+// remaining selects the new events of a partly known batch and their positions in it.
+func (q *Client) remaining(b *publication) (*publication, []int) {
+	part := &publication{mixed: b.mixed}
+	var positions []int
+	for i, added := range b.fresh {
+		if added {
+			part.events = append(part.events, b.events[i])
+			part.ids = append(part.ids, b.ids[16*i:16*i+16]...)
+			positions = append(positions, i)
+		}
+	}
+	part.pack = b.pack && (len(positions) > 1 || q.fanout())
+	if part.pack {
+		part.arrange(q.fanout())
+	}
+	return part, positions
+}
+
+func (q *Client) fanout() bool {
+	return q.distributed != nil && len(q.distributed.opts.FanoutGroups) > 0
+}
+
+func (b *publication) sign(route string) []byte {
+	if b.digests == nil {
+		b.digests = signatures(route, b.events)
+	}
+	return b.digests
+}
+
+// report fills the caller's mask, which follows the input order.
+func (b *publication) report(mask []bool, i int, added bool) {
+	if mask == nil {
+		return
+	}
+	if b.order != nil {
+		i = b.order[i].index
+	}
+	mask[i] = added
 }
 
 func (q *Client) preparePublication(events []Event, ttlMS int64) (publication, error) {
@@ -166,7 +327,7 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 	// Store one-based positions; compare all 128 bits on a collision.
 	var seen [2048]uint16
 	total := 0
-	pack, mixed := n >= 2 || q.distributed != nil && len(q.distributed.opts.FanoutGroups) > 0, false
+	pack, mixed := n >= 2 || q.fanout(), false
 	if q.distributed != nil {
 		x := q.distributed.opts.Extra["compression"]
 		if x == false || x == "decode" || x == true || obj(x)["mode"] == "individual" {
@@ -180,7 +341,6 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 	if !parsed && (n > 1 || pack) {
 		ids = make([]byte, n*16)
 	}
-	immediate := 0
 	first := &events[0]
 	bodyLimit := q.bodyLimit()
 	for i := range events {
@@ -212,38 +372,54 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 		if (i == 0 || e.Type != first.Type) && !validEventType(e.Type) {
 			return publication{}, errors.New("tammar: invalid event type")
 		}
-		if e.ScheduledAt.IsZero() {
-			immediate++
-		} else {
-			if t := e.ScheduledAt.UnixMilli(); t < -maxMS || t > maxMS {
-				return publication{}, errors.New("tammar: invalid scheduled time")
-			}
-			mixed = mixed || first.ScheduledAt.UnixMilli() != e.ScheduledAt.UnixMilli()
+		if !validSchedule(e.ScheduledAt) {
+			return publication{}, errors.New("tammar: invalid scheduled time")
 		}
-		pack = pack && first.Type == e.Type && len(e.Payload) <= maxBytes-24
+		mixed = mixed || first.ScheduledAt.UnixMilli() != e.ScheduledAt.UnixMilli()
+		pack = pack && len(e.Payload) <= maxBytes-24
 	}
-	return publication{events, ids, pack, mixed, immediate}, nil
+	batch := publication{events: events, ids: ids, pack: pack, mixed: mixed}
+	if pack {
+		batch.arrange(q.fanout())
+	}
+	return batch, nil
 }
 
-func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publication, ttlMS int64, preflight bool, mask []bool, groups *publicationGroups) (int, error) {
-	events, ids, n := batch.events, batch.ids, len(batch.events)
-	pack, mixed, immediate := batch.pack, batch.mixed, batch.immediate
+func publicationTTL(ms int64) any {
+	if ms > 0 {
+		return ms
+	}
+	return false
+}
+
+// checkPrepared counts the new events without writing. Cross-slot preflight sends only
+// UUIDs. Retry conflicts use full signatures.
+func (q *Client) checkPrepared(ctx context.Context, lane int64, batch *publication, ttlMS int64, groups *publicationGroups) (int, error) {
+	events, n := batch.events, len(batch.events)
 	route := decimal(lane)
-	var ttl any = false
-	if ttlMS > 0 {
-		ttl = ttlMS
-	}
-	var required []string
-	if groups != nil && pack {
-		required = groups.packed(events)
-	}
-	// Cross-slot preflight sends only UUIDs. Retry conflicts use full signatures below.
-	if preflight && pack {
-		p := params{"lane": route, "kind": events[0].Type, "vector": n, "unique": true, "validateOnly": true}
-		if len(required) != 0 {
-			p["requiredGroups"] = required
+	if batch.pack {
+		p := params{"lane": route, "vector": n, "unique": true, "validateOnly": true}
+		var routes [][]any
+		for i := 0; i < n; {
+			end := typeEnd(events, i)
+			required := groups.packed(events[i:end])
+			if batch.types > 1 {
+				routes = append(routes, []any{route, events[i].Type, false, 0, 0})
+				if len(required) != 0 {
+					routes[len(routes)-1] = append(routes[len(routes)-1], required)
+				}
+			} else {
+				p["kind"] = events[i].Type
+				if len(required) != 0 {
+					p["requiredGroups"] = required
+				}
+			}
+			i = end
 		}
-		m, err := q.call(ctx, "e:pack", p, valkey.BinaryString(ids))
+		if routes != nil {
+			p["routes"] = routes
+		}
+		m, err := q.call(ctx, "e:pack", p, valkey.BinaryString(batch.ids))
 		if err != nil {
 			return 0, err
 		}
@@ -254,56 +430,56 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 			}
 		}
 	}
-	var digest []byte
-	if pack && !preflight {
-		if immediate == n {
-			immediate = 0
-		}
-		if immediate > 0 && slices.ContainsFunc(events[:immediate], func(e Event) bool { return !e.ScheduledAt.IsZero() }) {
-			// Keep each delivery mode in input order, with a frame boundary between them.
-			ordered, vector := make([]Event, n), make([]byte, n*16)
-			front, back := 0, immediate
-			for i := range events {
-				j := front
-				if events[i].ScheduledAt.IsZero() {
-					front++
-				} else {
-					j = back
-					back++
-				}
-				ordered[j] = events[i]
-				copy(vector[16*j:], ids[16*i:16*i+16])
-			}
-			events, ids, mixed = ordered, vector, true
-		}
-		if q.grace > 0 {
-			digest = signatures(route, events)
-		}
-		accepted, err := q.publishPacked(ctx, route, events, ttl, ids, digest, mixed, immediate, required)
+	return q.publishItems(ctx, route, batch, publicationTTL(ttlMS), true, nil, groups)
+}
+
+func (q *Client) publishPrepared(ctx context.Context, lane int64, batch *publication, ttlMS int64, mask []bool, groups *publicationGroups) (int, error) {
+	n, route, ttl := len(batch.events), decimal(lane), publicationTTL(ttlMS)
+	if batch.pack && batch.fresh == nil {
+		accepted, err := q.publishPacked(ctx, route, batch, ttl, groups)
 		if err == nil && accepted == n {
-			for i := range mask {
-				mask[i] = true
+			for i := range n {
+				batch.report(mask, i, true)
 			}
 		}
 		if err != nil || accepted >= 0 {
 			return accepted, err
 		}
-	}
-	raw := digest
-	if raw == nil {
-		if n == 1 {
-			var single [sha256.Size]byte
-			raw = appendSignatures(single[:0], route, events)
-		} else {
-			raw = signatures(route, events)
+		if n > 1 {
+			if accepted, err = q.publishItems(ctx, route, batch, ttl, true, nil, groups); err != nil || accepted == 0 {
+				return 0, err
+			}
 		}
+	}
+	if batch.fresh == nil {
+		return q.publishItems(ctx, route, batch, ttl, false, mask, groups)
+	}
+	// A replay mixed with new events would store each new one separately. Pack only those.
+	part, positions := q.remaining(batch)
+	added := make([]bool, len(positions))
+	count, err := q.publishPrepared(ctx, lane, part, ttlMS, added, groups)
+	for i, at := range positions {
+		batch.report(mask, at, added[i])
+	}
+	return count, err
+}
+
+// publishItems writes a record for each event. A check sends no bodies and writes nothing.
+func (q *Client) publishItems(ctx context.Context, route string, batch *publication, ttl any, checking bool, mask []bool, groups *publicationGroups) (int, error) {
+	events, n := batch.events, len(batch.events)
+	var single [sha256.Size]byte
+	var raw []byte
+	if n == 1 && batch.digests == nil {
+		raw = appendSignatures(single[:0], route, events)
+	} else {
+		raw = batch.sign(route)
 	}
 	items := make([][]any, n)
 	// Signatures are immutable and only used for this publication's metadata.
 	width := base64.RawURLEncoding.EncodedLen(sha256.Size)
 	encoded := make([]byte, n*width)
 	var bodies []string
-	if !preflight {
+	if !checking {
 		bodies = make([]string, n)
 	}
 	for i := range events {
@@ -312,11 +488,11 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 		base64.RawURLEncoding.Encode(slot, raw[i*sha256.Size:(i+1)*sha256.Size])
 		sig := valkey.BinaryString(slot)
 		var wire []byte
-		if !preflight {
+		if !checking {
 			wire = q.envelope(e.Payload, nil)
 		}
 		items[i] = []any{strings.ToLower(e.ID), sig, e.Type, stamp(e.ScheduledAt), i + 1, false, wire != nil}
-		if preflight {
+		if checking {
 			continue
 		}
 		if wire != nil {
@@ -326,6 +502,13 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 		}
 	}
 	p := params{"lane": route, "items": items, "ttl": ttl}
+	for i, own := range batch.each {
+		// Slot 8 is reserved for the verified frame ID on replay.
+		items[i] = append(items[i], false, false, publicationTTL(own.ttl))
+		if len(own.groups) != 0 {
+			items[i][8] = own.groups
+		}
+	}
 	if groups != nil {
 		if len(groups.all) != 0 {
 			p["requiredGroups"] = groups.all
@@ -339,7 +522,7 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 			}
 		}
 	}
-	if preflight {
+	if checking {
 		p["validateOnly"] = true
 	}
 	for round := 0; round <= n; round++ {
@@ -366,61 +549,103 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch publicat
 			return 0, errReply
 		}
 		count := 0
+		var fresh []bool
+		if checking {
+			fresh = make([]bool, n)
+		}
 		for i := range rows {
 			a, err := rows[i].AsInt64()
 			if err != nil || a < 0 || a > 1 {
 				return 0, errReply
 			}
 			count += int(a)
-			if mask != nil {
-				mask[i] = a == 1
+			if checking {
+				fresh[i] = a == 1
+			} else {
+				batch.report(mask, i, a == 1)
 			}
+		}
+		if checking && count > 0 && count < n {
+			batch.fresh = fresh
 		}
 		return count, nil
 	}
 	return 0, errors.New("tammar: event IDs changed during verification")
 }
 
-// A negative result asks the caller to verify individual signatures and replayed frames.
-func (q *Client) publishPacked(ctx context.Context, lane string, events []Event, ttl any, ids, digest []byte, mixed bool, immediate int, required []string) (int, error) {
-	n := len(events)
-	frames := make([][2]any, 0, (immediate+63)/64+(n-immediate+63)/64)
-	args := make([]string, 1, 3+cap(frames))
-	args[0] = valkey.BinaryString(ids)
-	immediateFrames := 0
-	for i := 0; i < n; {
-		left := n - i
-		if i < immediate {
-			left = immediate - i
-			immediateFrames++
-		}
-		size := min(left, 64)
-		if left == 65 {
-			size = 63
-		}
-		wire, count := q.encodeFrame(events[i : i+size])
-		if wire == nil {
-			return -1, nil
-		}
-		frames = append(frames, [2]any{uuid.NewString(), count})
-		args = append(args, valkey.BinaryString(wire))
-		i += count
+// typeEnd returns the end of the arranged events that share the type of events[i].
+func typeEnd(events []Event, i int) int {
+	kind := events[i].Type
+	for i < len(events) && events[i].Type == kind {
+		i++
 	}
-	p := params{"lane": lane, "kind": events[0].Type, "ttl": ttl, "at": stamp(events[0].ScheduledAt), "vector": n, "unique": true, "frames": frames}
-	if len(required) != 0 {
-		p["requiredGroups"] = required
+	return i
+}
+
+// A negative result asks the caller to verify individual signatures and replayed frames.
+func (q *Client) publishPacked(ctx context.Context, lane string, batch *publication, ttl any, groups *publicationGroups) (int, error) {
+	events, n := batch.events, len(batch.events)
+	frames := make([][2]any, 0, n/64+2*batch.types)
+	args := make([]string, 1, 3+cap(frames))
+	args[0] = valkey.BinaryString(batch.ids)
+	p := params{"lane": lane, "ttl": ttl, "vector": n, "unique": true}
+	// Each type of a mixed batch is a route of one command, so a shard still accepts all or nothing.
+	var routes [][]any
+	for i := 0; i < n; {
+		first, start, end := i, len(frames), typeEnd(events, i)
+		scheduled, immediateEnd := first, start
+		for scheduled < end && events[scheduled].ScheduledAt.IsZero() {
+			scheduled++
+		}
+		for i < end {
+			left := end - i
+			if i < scheduled {
+				left = scheduled - i
+			}
+			size := min(left, 64)
+			if left == 65 {
+				size = 63
+			}
+			wire, count := q.encodeFrame(events[i : i+size])
+			if wire == nil {
+				return -1, nil
+			}
+			frames = append(frames, [2]any{uuid.NewString(), count})
+			args = append(args, valkey.BinaryString(wire))
+			i += count
+			if i == scheduled && i < end {
+				immediateEnd = len(frames)
+			}
+		}
+		required, at := groups.packed(events[first:end]), stamp(events[first].ScheduledAt)
+		if batch.types > 1 {
+			route := []any{lane, events[first].Type, at, immediateEnd, len(frames)}
+			if len(required) != 0 {
+				route = append(route, required)
+			}
+			routes = append(routes, route)
+			continue
+		}
+		p["kind"], p["at"] = events[first].Type, at
+		if immediateEnd > 0 {
+			p["immediateFrames"] = immediateEnd
+		}
+		if len(required) != 0 {
+			p["requiredGroups"] = required
+		}
+	}
+	p["frames"] = frames
+	if routes != nil {
+		p["routes"] = routes
 	}
 	if q.distributed != nil && q.distributed.opts.Extra["fanoutCoalesceMs"] != nil {
 		p["coalesce"] = q.distributed.opts.Extra["fanoutCoalesceMs"]
 	}
-	if digest != nil {
+	if q.grace > 0 {
 		p["digestVector"] = true
-		args = append(args, valkey.BinaryString(digest))
+		args = append(args, valkey.BinaryString(batch.sign(lane)))
 	}
-	if immediateFrames > 0 {
-		p["immediateFrames"] = immediateFrames
-	}
-	if mixed {
+	if batch.mixed {
 		if schedule := compactTimes(events, frames, p); schedule != nil {
 			args = append(args, valkey.BinaryString(schedule))
 		}
@@ -485,6 +710,25 @@ func compactTimes(events []Event, frames [][2]any, p params) []byte {
 	return raw
 }
 
+var errConflict = errors.New("tammar: conflicting event ID")
+
+// refused reports that nothing was written, possibly because of a single event.
+func refused(err error) bool {
+	if err == errConflict {
+		return true
+	}
+	e, ok := valkey.IsValkeyErr(err)
+	if !ok {
+		return false
+	}
+	switch e.Error() {
+	case "conflicting event ID", "conflicting message ID", "duplicate ID in batch",
+		"no subscriber for event type", "required consumer group missing or not subscribed":
+		return true
+	}
+	return false
+}
+
 func verifyReplay(probes message, events []Event, items [][]any) error {
 	frames, err := probes.ToArray()
 	if err != nil || len(frames) == 0 {
@@ -519,7 +763,7 @@ func verifyReplay(probes message, events []Event, items [][]any) error {
 				return errReply
 			}
 			if !bytes.Equal(events[k-1].Payload, bodies[pos]) {
-				return errors.New("tammar: conflicting event ID")
+				return errConflict
 			}
 			if len(items[k-1]) == 7 {
 				items[k-1] = append(items[k-1], key)

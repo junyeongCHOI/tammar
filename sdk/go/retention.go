@@ -26,6 +26,7 @@ var archiveSlot = make(chan struct{}, 1)
 type retention struct {
 	sink                                               ArchiveSink
 	enabled                                            atomic.Bool
+	idle                                               backoff
 	mu                                                 sync.Mutex
 	client                                             *s3.Client
 	target                                             S3Options
@@ -146,6 +147,7 @@ func (q *DistributedClient) configure(ctx context.Context, t Object, p Retention
 	_, e = q.nodes[0].call(ctx, "g:retention", params{"policy": policy})
 	if e == nil {
 		q.archive.enabled.Store(true)
+		q.archive.idle.reset()
 	}
 	return e
 }
@@ -184,12 +186,16 @@ func (r *retention) run(ctx context.Context, q *DistributedClient, pages int, au
 		r.mu.Lock()
 	}
 	defer r.mu.Unlock()
-	active := q.assigned()
-	for i, idle := 0, 0; i < pages && idle < len(active); i++ {
-		ix := active[r.cursor%len(active)]
+	// Leave a shard after one full turn of its policies finds nothing.
+	left, from := slices.Clone(q.assigned()), map[int]string{}
+	expires := r.client != nil || r.sink != nil
+	checked := map[int]bool{}
+	for visits, turns := 0, 0; visits < pages && len(left) > 0; {
+		at := r.cursor % len(left)
 		r.cursor++
+		ix := left[at]
 		c := q.nodes[ix]
-		if r.client != nil || r.sink != nil {
+		if expires && !checked[ix] {
 			m, e := c.run(ctx, "r:due", params{"limit": 4}, archiveIndexes)
 			if e != nil {
 				return result, e
@@ -198,6 +204,7 @@ func (r *retention) run(ctx context.Context, q *DistributedClient, pages int, au
 			if e != nil {
 				return result, e
 			}
+			checked[ix] = len(due) < 4
 			for _, item := range due {
 				raw, e := item.ToString()
 				if e != nil {
@@ -221,33 +228,49 @@ func (r *retention) run(ctx context.Context, q *DistributedClient, pages int, au
 			return result, ctx.Err()
 		}
 		before := result.Archived + result.Discarded
-		e := func() error { defer func() { <-archiveSlot }(); return r.next(ctx, c, &result, automatic) }()
+		job, e := func() (Object, error) {
+			defer func() { <-archiveSlot }()
+			return r.next(ctx, c, &result, automatic, from[ix])
+		}()
 		if e != nil {
 			return result, e
 		}
-		if before == result.Archived+result.Discarded {
-			idle++
-		} else {
-			idle = 0
+		if job["id"] == nil {
+			turns++
+			if next := str(job["from"]); next != "" && turns < 1024 {
+				from[ix] = next
+			} else if !expires || checked[ix] {
+				left = slices.Delete(left, at, at+1)
+			}
+			continue
+		}
+		// Discarding uploads nothing, so it does not use up a timer sweep.
+		if !automatic || job["action"] == "archive" {
+			visits++
+		}
+		// Past the page limit, finish the current turn of the policies without starting another.
+		if before != result.Archived+result.Discarded && result.Scanned <= pages {
+			delete(from, ix)
+		} else if from[ix] == "" {
+			from[ix] = "\x00" + str(job["id"])
 		}
 	}
 	return result, nil
 }
-func (r *retention) next(ctx context.Context, c *Client, res *RetentionResult, auto bool) (err error) {
+
+// next claims and retires one page. A job without an ID has no work, and its place in the
+// policies when some are left to check.
+func (r *retention) next(ctx context.Context, c *Client, res *RetentionResult, auto bool, from string) (job Object, err error) {
 	token := uuid.NewString()
-	m, e := c.run(ctx, "r:next", params{"token": token, "archive": r.client != nil || r.sink != nil, "bundle": r.bundle > 0, "limit": r.limit, "budget": r.budget, "leaseMs": 120000}, archiveIndexes)
+	m, e := c.run(ctx, "r:next", params{"token": token, "archive": r.client != nil || r.sink != nil, "bundle": r.bundle > 0, "limit": r.limit, "budget": r.budget, "leaseMs": 120000, "from": from}, archiveIndexes)
 	if valkey.IsValkeyNil(e) {
-		return nil
+		return nil, nil
 	}
 	if e != nil {
-		return e
+		return nil, e
 	}
-	var job Object
-	if e = m.DecodeJSON(&job); e != nil {
-		return e
-	}
-	if job["id"] == nil {
-		return nil
+	if e = m.DecodeJSON(&job); e != nil || job["id"] == nil {
+		return job, e
 	}
 	res.Scanned++
 	lease := params{"id": job["id"], "token": token}
@@ -257,6 +280,10 @@ func (r *retention) next(ctx context.Context, c *Client, res *RetentionResult, a
 		_, e := c.run(end, "r:release", cloneParams(lease), archiveIndexes)
 		err = errors.Join(err, e)
 	}()
+	return job, r.retire(ctx, c, res, auto, job, lease)
+}
+
+func (r *retention) retire(ctx context.Context, c *Client, res *RetentionResult, auto bool, job Object, lease params) error {
 	op := "l:retire"
 	if job["gid"] != nil {
 		op = "e:retire"
@@ -320,7 +347,7 @@ func (r *retention) next(ctx context.Context, c *Client, res *RetentionResult, a
 	if auto && job["digest"] == nil && r.wait > 0 && r.bundle > 0 {
 		read["collect"] = true
 	}
-	m, e = c.run(ctx, op, read, archiveIndexes)
+	m, e := c.run(ctx, op, read, archiveIndexes)
 	if e != nil {
 		return e
 	}

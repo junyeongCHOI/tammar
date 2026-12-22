@@ -19,7 +19,8 @@ type ProcessOptions struct {
 type Handler func(context.Context, Delivery) error
 
 func failureText(cause error) string {
-	text := strings.TrimSpace(strings.ReplaceAll(cause.Error(), "\x00", ""))
+	// Valkey rejects invalid UTF-8, which would leave the event leased until its deadline.
+	text := strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(cause.Error(), "\uFFFD"), "\x00", ""))
 	if len(text) > 512 {
 		chars := []rune(text)
 		text = string(chars[:min(512, len(chars))])
@@ -71,7 +72,9 @@ func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group
 	var mu sync.Mutex
 	var faults []error
 	ok := make([]string, 0, len(rows))
-	failed := make(map[string][]string)
+	var failed []string
+	// Most failures share the first reason. Name only the receipts that differ.
+	common, reasons := "", map[string]string{}
 	worker := func() {
 		for {
 			i := int(next.Add(1) - 1)
@@ -90,7 +93,12 @@ func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group
 				faults = append(faults, fmt.Errorf("deadline passed for %s", d.ID))
 			case cause != nil:
 				reason := failureText(cause)
-				failed[reason] = append(failed[reason], d.Receipt)
+				if len(failed) == 0 {
+					common = reason
+				} else if reason != common {
+					reasons[d.Receipt] = reason
+				}
+				failed = append(failed, d.Receipt)
 				faults = append(faults, fmt.Errorf("handler failed for %s: %w", d.ID, cause))
 			default:
 				ok = append(ok, d.Receipt)
@@ -132,17 +140,27 @@ func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group
 		<-fired
 	}
 	faults = append(faults, earlyErr, ack(ok))
-	for reason, receipts := range failed {
-		n, err := q.FailEvents(settle, lane, group, receipts, reason)
-		if err == nil && n != len(receipts) {
-			err = errors.New("event failure rejected")
-		}
-		faults = append(faults, err)
+	if len(failed) > 0 {
+		faults = append(faults, q.failEach(settle, lane, group, failed, common, reasons))
 	}
 	if err = errors.Join(faults...); err != nil {
 		return 0, err
 	}
 	return len(rows), nil
+}
+
+// failEach settles one claim, whose receipts belong to one shard.
+func (q *DistributedClient) failEach(ctx context.Context, lane int64, group string, receipts []string, reason string, reasons map[string]string) error {
+	keys, err := tokens(receipts, true)
+	if err != nil {
+		return err
+	}
+	c := q.nodes[receiptShard(receipts[0], len(q.nodes))]
+	n, err := c.count(ctx, "e:fail", params{"lane": decimal(lane), "name": group, "ids": keys, "reason": reason, "reasons": reasons})
+	if err == nil && n != len(receipts) {
+		err = errors.New("event failure rejected")
+	}
+	return err
 }
 
 // WorkerOptions: empty polls wait Idle (default 25ms), doubling up to MaxIdle (default 1s)

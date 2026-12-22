@@ -669,17 +669,16 @@ func (q *DistributedClient) ensureSubscriptions(ctx context.Context, sources []a
 	return nil
 }
 
-// restoreObject restores one saved object. Each lane's items share one call per batch.
-// It reports whether the object holds packets that a later object restores.
-func (q *DistributedClient) restoreObject(ctx context.Context, shard int, key string, o *persistObject, ensured map[string]bool, plan *packetPlan) (bool, error) {
-	type laneItems struct {
-		names []string
-		items []restoreItem
-	}
-	var lanes []string
-	byLane := map[string]*laneItems{}
+// savedLane holds the separately saved jobs of one lane.
+type savedLane struct {
+	lane  string
+	names []string
+	items []restoreItem
+}
+
+// jobs decodes the separately saved jobs. The error is the last damage that made it skip one.
+func (o *persistObject) jobs() (lanes []savedLane, skipped error) {
 	parts := map[int][][]byte{}
-	var skipped error
 	for slot, row := range o.entries {
 		head := row[0].([]any)
 		index := int(num(row[1], 0))
@@ -707,43 +706,68 @@ func (q *DistributedClient) restoreObject(ctx context.Context, shard int, key st
 			skipped = e
 			continue
 		}
-		lane, name := text(src[0]), str(src[1])
-		l := byLane[lane]
-		if l == nil {
-			l = &laneItems{}
-			byLane[lane] = l
-			lanes = append(lanes, lane)
+		lane := text(src[0])
+		i := slices.IndexFunc(lanes, func(l savedLane) bool { return l.lane == lane })
+		if i < 0 {
+			i = len(lanes)
+			lanes = append(lanes, savedLane{lane: lane})
 		}
-		target := slices.Index(l.names, name) + 1
-		if target == 0 {
-			l.names = append(l.names, name)
-			target = len(l.names)
-		}
+		l := &lanes[i]
 		l.items = append(l.items, restoreItem{id: str(head[0]), kind: kind, at: millis(head[2]), ex: millis(head[3]),
-			payload: payload, targets: []int{target}, slot: slot})
+			payload: payload, targets: []int{position(&l.names, str(src[1]))}, slot: slot})
 	}
-	if skipped != nil {
-		q.report(fmt.Errorf("tammar: skipped damaged jobs in persistence object %s: %w", key, skipped))
-	}
-	if e := q.ensureSubscriptions(ctx, o.sources, ensured); e != nil {
-		return false, e
-	}
-	page := &restorePage{persistProgress[0], key, o.size, true}
-	for _, lane := range lanes {
-		l := byLane[lane]
-		if _, _, e := q.restoreItems(ctx, shard, lane, l.names, l.items, page, nil); e != nil {
-			return false, e
-		}
-	}
-	return q.restorePacks(ctx, shard, page, o.packs, plan)
+	return lanes, skipped
 }
 
-// packetPlan holds every saved copy of a packet, by its last ID. The object holding the longest suffix
+// position returns the one-based position of a name, adding it if needed.
+func position(names *[]string, name string) int {
+	i := slices.Index(*names, name)
+	if i < 0 {
+		i = len(*names)
+		*names = append(*names, name)
+	}
+	return i + 1
+}
+
+// restoreJobs restores the separately saved jobs of one object that no packet or earlier object restored.
+func (q *DistributedClient) restoreJobs(ctx context.Context, shard int, page *restorePage, lanes []savedLane, plan *recoveryPlan) error {
+	for _, l := range lanes {
+		var names []string
+		var left []restoreItem
+		for _, item := range l.items {
+			waiting := plan.take(l.lane, item.id)
+			if waiting == nil {
+				continue
+			}
+			item.targets = nil
+			for _, name := range waiting {
+				item.targets = append(item.targets, position(&names, name))
+			}
+			left = append(left, item)
+		}
+		if _, _, e := q.restoreItems(ctx, shard, l.lane, names, left, page, nil); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// recoveryPlan holds every saved copy of a packet, by its last ID. The object holding the longest suffix
 // restores it for every subscription and marks each copy, so no other object restores it again.
-type packetPlan struct {
-	packets  map[string]*plannedPacket
-	sizes    map[string]int
-	restored map[string]bool
+type recoveryPlan struct {
+	packets map[string]*plannedPacket
+	sizes   map[string]int
+	// Subscriptions waiting for each separately saved job. Its first restore takes them all.
+	jobs map[jobKey][]string
+}
+
+type jobKey struct{ lane, id string }
+
+func (plan *recoveryPlan) take(lane, id string) []string {
+	key := jobKey{lane, id}
+	waiting := plan.jobs[key]
+	delete(plan.jobs, key)
+	return waiting
 }
 
 // packetCopy is one subscription's saved suffix. Targets use only name and first.
@@ -758,8 +782,18 @@ type plannedPacket struct {
 	targets, copies []packetCopy
 }
 
-func (plan *packetPlan) add(key string, o *persistObject) {
+func (plan *recoveryPlan) add(key string, o *persistObject, lanes []savedLane) {
 	plan.sizes[key] = o.size
+	for _, l := range lanes {
+		for _, item := range l.items {
+			i, job := item.targets[0], jobKey{l.lane, item.id}
+			if waiting := plan.jobs[job]; waiting == nil {
+				plan.jobs[job] = l.names[i-1 : i : i]
+			} else if !slices.Contains(waiting, l.names[i-1]) {
+				plan.jobs[job] = append(waiting, l.names[i-1])
+			}
+		}
+	}
 	for _, p := range o.packs {
 		last := p.ids[len(p.ids)-1]
 		pk := plan.packets[last]
@@ -792,8 +826,9 @@ type slotRange struct {
 }
 
 // restorePacks restores saved frames as packets. Subscriptions at different offsets split a packet into
-// segments, so no ID lands in two packets. A declined call restores its jobs one by one.
-func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *restorePage, packs []persistPack, plan *packetPlan) (bool, error) {
+// segments, so no ID lands in two packets. A packet cannot take another delivery of its jobs, so a job that
+// another subscription saved separately stays out of it. A declined call restores its jobs one by one.
+func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *restorePage, packs []persistPack, plan *recoveryPlan) error {
 	var bodies []int
 	byBody := map[int][]*persistPack{}
 	for i := range packs {
@@ -806,14 +841,12 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 	var keys []string
 	calls := map[string][]packSegment{}
 	var fallback []packSegment
-	waits := false
 	for _, body := range bodies {
 		group := byBody[body]
 		slices.SortStableFunc(group, func(a, b *persistPack) int { return a.first - b.first })
 		head := group[0]
 		planned := plan.packets[head.ids[len(head.ids)-1]]
 		if planned.object != page.key || planned.first != head.first {
-			waits = waits || !plan.restored[planned.object]
 			continue
 		}
 		// Every saved suffix must be the tail of the longest one.
@@ -833,29 +866,48 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 		slices.Sort(firsts)
 		firsts = slices.Compact(firsts)
 		for i, from := range firsts {
-			s := packSegment{pack: head, from: from, to: len(head.parts)}
+			to := len(head.parts)
 			if i+1 < len(firsts) {
-				s.to = firsts[i+1]
+				to = firsts[i+1]
 			}
+			var names []string
 			for _, t := range planned.targets {
 				if t.first <= from {
-					s.names = append(s.names, t.name)
+					names = append(names, t.name)
 				}
 			}
-			for _, c := range planned.copies {
-				if start := max(from, c.first); start < s.to {
-					s.marks = append(s.marks, slotRange{c.object, c.slot + start - c.first, s.to - start})
+			key, _ := json.Marshal([]any{head.lane, head.kind, head.at, names})
+			call := string(key)
+			add := func(from, to int, packed bool) {
+				s := packSegment{pack: head, from: from, to: to, names: names}
+				for _, c := range planned.copies {
+					if start := max(from, c.first); start < to {
+						s.marks = append(s.marks, slotRange{c.object, c.slot + start - c.first, to - start})
+					}
 				}
+				if !packed {
+					fallback = append(fallback, s)
+					return
+				}
+				if calls[call] == nil {
+					keys = append(keys, call)
+				}
+				calls[call] = append(calls[call], s)
 			}
-			if !same || !owned {
-				fallback = append(fallback, s)
-				continue
+			start := from
+			for pos := from; pos < to; pos++ {
+				if plan.jobs[jobKey{head.lane, head.ids[pos-head.first]}] == nil {
+					continue
+				}
+				if start < pos {
+					add(start, pos, same && owned)
+				}
+				add(pos, pos+1, false)
+				start = pos + 1
 			}
-			call, _ := json.Marshal([]any{head.lane, head.kind, head.at, s.names})
-			if calls[string(call)] == nil {
-				keys = append(keys, string(call))
+			if start < to {
+				add(start, to, same && owned)
 			}
-			calls[string(call)] = append(calls[string(call)], s)
 		}
 	}
 	for _, key := range keys {
@@ -874,7 +926,7 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 			}
 			done, e := q.restorePacked(ctx, shard, page, plan, batch)
 			if e != nil {
-				return false, e
+				return e
 			}
 			if !done {
 				fallback = append(fallback, batch...)
@@ -896,33 +948,31 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 		for _, s := range byLane[lane] {
 			p := s.pack
 			copies := plan.packets[p.ids[len(p.ids)-1]].copies
-			for _, name := range s.names {
-				target := slices.Index(names, name) + 1
-				if target == 0 {
-					names = append(names, name)
-					target = len(names)
-				}
-				// Only this object's copy can be marked here.
-				c := slices.IndexFunc(copies, func(c packetCopy) bool { return c.name == name && c.object == page.key && c.first <= s.from })
-				for pos := s.from; pos < s.to; pos++ {
-					slot := -1
-					if c >= 0 {
-						slot = copies[c].slot + pos - copies[c].first
+			// Only this object's copy can be marked here.
+			saved := copies[slices.IndexFunc(copies, func(c packetCopy) bool { return c.object == page.key && c.first <= s.from })]
+			for pos := s.from; pos < s.to; pos++ {
+				item := restoreItem{id: p.ids[pos-p.first], kind: p.kind, at: p.at, ex: p.ex, payload: p.parts[pos], slot: saved.slot + pos - saved.first}
+				waiting := slices.Clone(s.names)
+				for _, name := range plan.take(lane, item.id) {
+					if !slices.Contains(waiting, name) {
+						waiting = append(waiting, name)
 					}
-					items = append(items, restoreItem{id: p.ids[pos-p.first], kind: p.kind, at: p.at, ex: p.ex,
-						payload: p.parts[pos], targets: []int{target}, slot: slot})
 				}
+				for _, name := range waiting {
+					item.targets = append(item.targets, position(&names, name))
+				}
+				items = append(items, item)
 			}
 		}
 		if _, _, e := q.restoreItems(ctx, shard, lane, names, items, page, nil); e != nil {
-			return false, e
+			return e
 		}
 	}
-	return waits, nil
+	return nil
 }
 
 // restorePacked sends one batch of segments as packets and marks their saved slots. False means it was declined.
-func (q *DistributedClient) restorePacked(ctx context.Context, shard int, page *restorePage, plan *packetPlan, batch []packSegment) (bool, error) {
+func (q *DistributedClient) restorePacked(ctx context.Context, shard int, page *restorePage, plan *recoveryPlan, batch []packSegment) (bool, error) {
 	head := batch[0].pack
 	var at time.Time
 	if ms, ok := head.at.(int64); ok {
@@ -997,12 +1047,6 @@ func rawFrame(parts [][]byte) []byte {
 	be.PutUint32(b[10:], uint32(size))
 	be.PutUint32(b[len(b)-4:], crc32.ChecksumIEEE(b[:len(b)-4]))
 	return b
-}
-
-func (q *DistributedClient) report(e error) {
-	if q.opts.OnIdleError != nil {
-		q.opts.OnIdleError(e)
-	}
 }
 
 func pageIndexes(id string) []string {
@@ -1115,12 +1159,14 @@ func (q *DistributedClient) restoreConsumerGroup(ctx context.Context, lane, name
 	return total, nil
 }
 
-// continueRestores finishes restores whose jobs waited for another subscription.
-func (q *DistributedClient) continueRestores(ctx context.Context) error {
+// continueRestores finishes restores whose jobs waited for another subscription, and reports
+// whether there were any.
+func (q *DistributedClient) continueRestores(ctx context.Context) (bool, error) {
 	if !q.archive.readable() {
-		return nil
+		return false, nil
 	}
 	var errs []error
+	found := false
 	for _, shard := range q.assigned() {
 		m, e := q.nodes[shard].run(ctx, "p:restores", params{}, []string{"restores"})
 		var ids []string
@@ -1131,6 +1177,7 @@ func (q *DistributedClient) continueRestores(ctx context.Context) error {
 			errs = append(errs, e)
 			continue
 		}
+		found = found || len(ids) > 0
 		for _, id := range ids {
 			split := strings.IndexByte(id[min(2, len(id)):], ':') + 2
 			if !strings.HasPrefix(id, "p:") || split < 2 {
@@ -1142,7 +1189,7 @@ func (q *DistributedClient) continueRestores(ctx context.Context) error {
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return found, errors.Join(errs...)
 }
 
 // MaintainPersistence runs one persistence pass now. A sweep also deletes objects whose jobs are gone.
@@ -1406,83 +1453,118 @@ func (s *shardPersist) begin(ctx context.Context, expect string) (bool, error) {
 
 func (s *shardPersist) recover(ctx context.Context) error {
 	q, ensured := s.w.q, map[string]bool{}
-	// A packet's subscriptions can be saved in different objects. Find every copy before restoring any.
-	plan := &packetPlan{packets: map[string]*plannedPacket{}, sizes: map[string]int{}, restored: map[string]bool{}}
+	// A job's subscriptions can be saved in different objects. Find every copy before restoring any.
+	plan := &recoveryPlan{packets: map[string]*plannedPacket{}, sizes: map[string]int{}, jobs: map[jobKey][]string{}}
 	cached, budget := map[string][]byte{}, 64<<20
-	var later []string
-	for _, restore := range []bool{false, true} {
-		for _, key := range s.recovery {
+	load := func(key string) ([]byte, error) {
+		if raw, hit := cached[key]; hit {
+			return raw, nil
+		}
+		read, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		return s.w.s.store.Get(read, key)
+	}
+	progress := func(key, step string) (string, error) {
+		m, e := s.c.run(ctx, "p:progress", params{"field": key, step: true}, persistProgress)
+		state, _ := m.ToString()
+		return state, e
+	}
+	// each visits the objects while the lease holds.
+	each := func(keys []string, visit func(key string) error) (bool, error) {
+		for _, key := range keys {
 			granted, _, e := s.lease(ctx, nil)
+			if e == nil && granted {
+				e = visit(key)
+			}
 			if e != nil {
-				return e
+				return false, e
 			}
 			if !granted {
 				s.reset()
-				return nil
-			}
-			p := params{"field": key}
-			if !restore {
-				p["start"] = true
-			}
-			m, e := s.c.run(ctx, "p:progress", p, persistProgress)
-			if e != nil {
-				return e
-			}
-			if state, _ := m.ToString(); state == "+" {
-				continue
-			}
-			raw, hit := cached[key]
-			delete(cached, key)
-			if !hit {
-				read, cancel := context.WithTimeout(ctx, time.Minute)
-				raw, e = s.w.s.store.Get(read, key)
-				cancel()
-				if e != nil {
-					return e
-				}
-			}
-			var o *persistObject
-			if raw != nil {
-				o, e = decodePersist(raw)
-			}
-			if !restore {
-				// The restore pass reports a damaged object.
-				if o == nil {
-					continue
-				}
-				// A planned packet can reach subscriptions listed only in a later object.
-				if e := q.ensureSubscriptions(ctx, o.sources, ensured); e != nil {
-					return e
-				}
-				if len(raw) <= budget {
-					budget -= len(raw)
-					cached[key] = raw
-				}
-				plan.add(key, o)
-				continue
-			}
-			waits := false
-			if e != nil {
-				// Retrying cannot repair a damaged object. Report it and restore the rest.
-				q.report(fmt.Errorf("tammar: skipped damaged persistence object %s: %w", key, e))
-			} else if o != nil {
-				if waits, e = q.restoreObject(ctx, s.shard, key, o, ensured, plan); e != nil {
-					return e
-				}
-			}
-			plan.restored[key] = true
-			// An object holding packets that a later object restores finishes after it.
-			if waits {
-				later = append(later, key)
-			} else if _, e = s.c.run(ctx, "p:progress", params{"field": key, "finish": true}, persistProgress); e != nil {
-				return e
+				return false, nil
 			}
 		}
+		return true, nil
 	}
-	for _, key := range later {
-		if _, e := s.c.run(ctx, "p:progress", params{"field": key, "finish": true}, persistProgress); e != nil {
+	var started, frames []string
+	separate := map[string]bool{}
+	if ok, e := each(s.recovery, func(key string) error {
+		if state, e := progress(key, "start"); e != nil || state == "+" {
 			return e
 		}
+		raw, e := load(key)
+		if e != nil {
+			return e
+		}
+		started = append(started, key)
+		if raw == nil {
+			return nil
+		}
+		o, e := decodePersist(raw)
+		if e != nil {
+			// Retrying cannot repair a damaged object. Report it and restore the rest.
+			q.report(fmt.Errorf("tammar: skipped damaged persistence object %s: %w", key, e))
+			return nil
+		}
+		// A planned job can reach subscriptions listed only in a later object.
+		if e := q.ensureSubscriptions(ctx, o.sources, ensured); e != nil {
+			return e
+		}
+		if len(raw) <= budget {
+			budget -= len(raw)
+			cached[key] = raw
+		}
+		lanes, e := o.jobs()
+		if e != nil {
+			q.report(fmt.Errorf("tammar: skipped damaged jobs in persistence object %s: %w", key, e))
+		}
+		plan.add(key, o, lanes)
+		if len(o.packs) > 0 {
+			frames = append(frames, key)
+		}
+		separate[key] = len(lanes) > 0
+		return nil
+	}); !ok {
+		return e
+	}
+	restore := func(key string, run func(page *restorePage, o *persistObject) error) error {
+		raw, e := load(key)
+		if e != nil || raw == nil {
+			return e
+		}
+		o, e := decodePersist(raw)
+		if e != nil {
+			return e
+		}
+		return run(&restorePage{persistProgress[0], key, o.size, true}, o)
+	}
+	if ok, e := each(frames, func(key string) error {
+		e := restore(key, func(page *restorePage, o *persistObject) error {
+			return q.restorePacks(ctx, s.shard, page, o.packs, plan)
+		})
+		if !separate[key] {
+			delete(cached, key)
+		}
+		return e
+	}); !ok {
+		return e
+	}
+	// A packet can span objects. Finish them only after every packet is back.
+	if ok, e := each(started, func(key string) error {
+		if separate[key] {
+			e := restore(key, func(page *restorePage, o *persistObject) error {
+				lanes, _ := o.jobs()
+				return q.restoreJobs(ctx, s.shard, page, lanes, plan)
+			})
+			if e != nil {
+				return e
+			}
+			delete(cached, key)
+		}
+		_, e := progress(key, "finish")
+		return e
+	}); !ok {
+		return e
 	}
 	s.recovery, s.recovered = nil, true
 	if ok, e := s.begin(ctx, ""); !ok {

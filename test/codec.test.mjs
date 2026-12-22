@@ -8,7 +8,7 @@ import {
 } from '../dist/arrays.js'
 import { eventSignature, PayloadCodec, reservedRawFrame } from '../dist/codec.js'
 import { singlePublish, singleTemplate, singleTurn } from '../dist/single-wire.js'
-import { CommandDeadlines, EventCommand, template } from '../dist/wire.js'
+import { CommandDeadlines, EventCommand, Pipeline, template } from '../dist/wire.js'
 
 test('UUIDs round-trip across native and JavaScript packing boundaries', () => {
   for (const count of [1, 7, 8, 16, 17, 63, 64, 65, 127, 128, 1000]) {
@@ -237,4 +237,23 @@ test('large raw writes place command fields around private frames without overwr
     pool.put(storage)
   }
   pool.close()
+})
+
+test('only an unanswered request narrows the shared publishing window', async () => {
+  const pipeline = new Pipeline()
+  const fail = error => assert.rejects(pipeline.send(() => Promise.reject(error)), error)
+  const width = async () => {
+    const reply = Promise.withResolvers()
+    let started = 0
+    const sends = Array.from({ length: 64 }, () => pipeline.send(() => { started++; return reply.promise }))
+    const open = started
+    reply.resolve()
+    await Promise.all(sends)
+    return open
+  }
+  const conflict = Object.assign(new Error('ERR conflicting event ID'), { name: 'ReplyError' })
+  for (let i = 0; i < 5; i++) await fail(conflict)
+  assert.equal(await width(), 16)
+  await fail(new Error('Command timed out'))
+  assert.ok(await width() < 16)
 })

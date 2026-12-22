@@ -1,10 +1,12 @@
 """Direct event pages, fanout and opaque local receipt ranges."""
 from __future__ import annotations
 
+from random import randrange
 from uuid import uuid4
 
 from . import _tokens, _uuid
 from ._codec import SUFFIX
+from ._probes import rounds
 from ._protocol import ack_count, lane_id, name, number, flag, subscriber
 from ._router import _seed, scatter
 
@@ -172,7 +174,11 @@ class Pages:
             key = (group, fixed, p.get("scheduled"), tuple(ids))
             cap = number(routes.get("maxPages", routes.get("max_pages", 8)), 1, 16)
             wanted = min(len(ids) * (1 if "scheduled" in p else 2), cap)
-            p.update(scan=ids, maxPages=wanted, cursor=self._scans.get(key, 0))
+            start = self._scans.get(key)
+            if start is None:
+                # Vary the first route when more scans compete than the cache holds.
+                start = 0 if len(self._scans) < 256 else randrange(0, 2 * len(ids), 2 if "scheduled" in p else 1)
+            p.update(scan=ids, maxPages=wanted, cursor=start)
             if limit is None:
                 limit = 256
         else:
@@ -306,13 +312,15 @@ class Pages:
                  groups=self._fanout, **_owner_args(worker))
         cache = self._codec.fanout_cache(p)
         fallback = False
-        for i in self._cycle(read_shard):
-            p["seed"] = _seed(i)
-            rows = await self._local(i, "e:joint", p)
-            if rows == -4:
-                fallback = True
-            elif rows:
-                return self._fanout_page(lane, rows, cache)
+        route = f"{p['lane']}|{int(scheduled)}|" + "\n".join(self._fanout)
+        for part in rounds(self._cycle(read_shard)):
+            for i in await self._due_shards(part, route):
+                p["seed"] = _seed(i)
+                rows = await self._local(i, "e:joint", p)
+                if rows == -4:
+                    fallback = True
+                elif rows:
+                    return self._fanout_page(lane, rows, cache)
         return dict(blocks=[], fallback=fallback)
 
     def _joint_tokens(self, lane, blocks):
@@ -353,26 +361,27 @@ class Pages:
                 _drop(submitted)
                 if n != expected:
                     return n, []
-        for i in active:
-            p["seed"] = _seed(i)
-            pages = await self._local(i, "e:dispatch", p)
-            if "pages" in p:
-                if not isinstance(pages, list):
-                    n = ack_count(pages, expected)
+        for part in rounds(active):
+            for i in await self._due_shards(part, ""):
+                p["seed"] = _seed(i)
+                pages = await self._local(i, "e:dispatch", p)
+                if "pages" in p:
+                    if not isinstance(pages, list):
+                        n = ack_count(pages, expected)
+                        _drop(submitted)
+                        return n, []
                     _drop(submitted)
-                    return n, []
-                _drop(submitted)
-                del p["pages"], p["expected"]
-            pages = _results(pages, max_pages)
-            if not pages:
-                continue
-            result = []
-            for lane, scheduled, rows in pages:
-                if rows == -7:
-                    rows = await self._local(i, "e:joint", dict(p, lane=str(int(lane)), scheduled=bool(scheduled)))
-                result.append(dict(lane=int(lane), scheduled=bool(scheduled),
-                                   **self._fanout_page(int(lane), rows, cache)))
-            return expected, result
+                    del p["pages"], p["expected"]
+                pages = _results(pages, max_pages)
+                if not pages:
+                    continue
+                result = []
+                for lane, scheduled, rows in pages:
+                    if rows == -7:
+                        rows = await self._local(i, "e:joint", dict(p, lane=str(int(lane)), scheduled=bool(scheduled)))
+                    result.append(dict(lane=int(lane), scheduled=bool(scheduled),
+                                       **self._fanout_page(int(lane), rows, cache)))
+                return expected, result
         return expected, []
 
     async def consume_ready_fanout_blocks(self, limit=512, **options):

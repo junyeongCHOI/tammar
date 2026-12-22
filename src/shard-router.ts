@@ -1,16 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { CommandDeadlines } from './wire.js';
 import { checkNamespace, endpoint as parseEndpoint } from './endpoint.js';
-import { createRequire } from 'node:module';
-import { Engine, GroupReads, assignmentLost, checkGroupRows, pollsShard, type ConnectionOptions } from './engine.js';
+import keySlot from 'cluster-key-slot';
+import { Engine, GroupReads, assignmentLost, checkGroupRows, lostShard, LOST_SHARD, pollsShard, type ConnectionOptions } from './engine.js';
 import { fanoutTicket, type FanoutRoute } from './fanout.js';
 import { EVENT_PAGE_BYTES } from './events.js';
 import { Assignment, validateAssignment } from './assignment.js';
 import type { AutoBatchOptions } from './auto-batch.js';
+import { Backoff } from './backoff.js';
 import { ShardBudget } from './shard-budget.js';
 import { owner, ShardData } from './shard-data.js';
+import { repairShards } from './shard-repair.js';
 
-const keySlot: (key: string) => number = createRequire(import.meta.url)('cluster-key-slot');
 const edits = new Set([
   'g:retention', 'g:delete', 'g:deleteQuota', 'g:deleteConsumer',
   'g:lane', 'g:quota', 'g:quotas', 'g:create', 'g:rate', 'g:state', 'g:scale', 'g:delay', 'g:fair',
@@ -96,11 +97,15 @@ export class ShardRouter extends ShardData {
   private readonly control: ShardBudget;
   private readonly chunk: number;
   private readonly manifest: string;
+  private readonly layout: string;
+  private readonly rotate: boolean;
   private readonly pending = new Set<Promise<unknown>>();
   private startup?: Promise<void>;
   private initialized = false;
   private readonly observations = new GroupReads(keys => this.readGroups(keys));
   private recovery?: Promise<unknown>;
+  private repairing?: Promise<void>;
+  private readonly idle: Backoff[] = [];
   private closed = false;
 
   constructor(options: ConnectionOptions & { autoBatch?: boolean | AutoBatchOptions }) {
@@ -120,6 +125,8 @@ export class ShardRouter extends ShardData {
     const topology = namespaceSlots ? [addresses, slots] : addresses;
     const layout = (namespaceSlots ? 'v2-' : 'v1-') + createHash('sha256').update(JSON.stringify(topology)).digest('hex').slice(0, 24);
     this.manifest = '{tammar:' + name + '}:layout';
+    this.layout = layout;
+    this.rotate = namespaceSlots;
     const labels = tags(name, slots);
     const pools = new Map<string, Engine>();
     const deadlines = new CommandDeadlines();
@@ -137,20 +144,43 @@ export class ShardRouter extends ShardData {
   }
 
   private async initialize() {
-    // A completed layout must never reseed a missing shard after data loss.
-    const manifests = (phase?: 'start' | 'finish') =>
-      Promise.all(this.pools.map((node) => node.manifest(this.manifest, phase)));
-    let layouts = await manifests();
-    const active = () => layouts.some((v) => v?.startsWith('v'));
-    if (!active()) layouts = await manifests('start');
-    const create = !active();
-    const revisions = await Promise.all(this.nodes.map((node) => node.revision(create)));
-    if (layouts.includes(null)) layouts = await manifests();
-    if (layouts.includes(null)) throw new Error('Missing shard configuration');
-    if (layouts.some((v) => v?.startsWith('+'))) await manifests('finish');
-    if (revisions.some((r) => r.pending || !r.active || r.done !== revisions[0].seq)) await this.recover('startup');
+    await this.configure();
     await this.assignment?.refresh();
     this.initialized = true;
+  }
+
+  // Data loss can take some shards and leave others. Only a namespace without any configuration starts empty.
+  private async configure() {
+    const manifests = (value?: string) => Promise.all(this.pools.map((node) => node.manifest(this.manifest, value)));
+    const read = () => Promise.all(this.nodes.map((node) => node.revision()));
+    const layouts = await manifests();
+    let revisions = await read();
+    if (revisions.some((row) => !row)) {
+      // Older clients create missing shards while the layout is marked as unfinished.
+      if (revisions.every((row) => !row)) await manifests('+' + this.layout);
+      await repairShards(this.nodes, revisions, this.layout, this.rotate);
+      revisions = await read();
+    }
+    if (layouts.some((value) => value !== this.layout)) await manifests(this.layout);
+    const seq = revisions[0]?.seq;
+    if (revisions.some((row) => !row || row.pending || !row.active || row.done !== seq)) await this.recover('startup');
+  }
+
+  // The caller sends a refused call again once its shard is repaired.
+  private async repair(error: unknown) {
+    if (!lostShard(error)) throw error;
+    try {
+      await (this.repairing ??= this.configure().finally(() => { this.repairing = undefined; }));
+    } catch (cause) {
+      throw new Error('Missing shard configuration', { cause });
+    }
+  }
+
+  private async change(request: Parameters<ShardBudget['change']>[0]) {
+    for (;;) {
+      try { return await this.control.change(request); }
+      catch (error) { await this.repair(error); }
+    }
   }
 
   async refreshAssignment(): Promise<void> {
@@ -163,13 +193,15 @@ export class ShardRouter extends ShardData {
     // Startup needs a stable revision. A blocked call rechecks its own gate after one pass.
     do {
       const head = await this.nodes[0].revision();
+      if (!head) throw new Error(LOST_SHARD);
       if (head.pending) {
         await this.control.change();
         continue;
       }
       const rows = await Promise.all(this.nodes.map((node) => node.revision()));
-      if (rows.every((r) => r.active && r.done === head.seq)) return;
-      if ((await this.nodes[0].revision()).seq !== head.seq) continue;
+      if (rows.every((r) => r?.active && r.done === head.seq)) return;
+      if (rows.some((r) => !r)) throw new Error(LOST_SHARD);
+      if ((await this.nodes[0].revision())?.seq !== head.seq) continue;
       throw new Error('Shard revisions diverged. Restore a consistent snapshot.');
     } while (mode === 'startup');
   }
@@ -205,17 +237,15 @@ export class ShardRouter extends ShardData {
     const offset = previous ? active.indexOf(this.receiptOwner(previous)) : this.nextOffset(count);
     // The ordinary claim settles a handed-off receipt with limit zero.
     if (offset < 0) return { row: -4, seed: next, acknowledged: false };
+    if (!count) return { row: 0, seed: next, acknowledged: false };
     const suffix = next.slice(2);
-    let acknowledged = false;
-    let shift = 0;
-    for (let i = 0; i < count; i++) {
-      if (i && this.assignment && active !== this.active) break;
-      if (i === 1) shift = this.retryShift(count);
-      const distance = i && shift ? 1 + (shift + i - 1) % (count - 1) : i;
-      const shard = active[(offset + distance) % count];
-      const seed = this.tags[shard] + suffix;
-      const row = await this.nodes[shard].turn(route, i ? '' : previous, seed, worker);
-      if (!i && previous && (row === 0 || Buffer.isBuffer(row))) acknowledged = true;
+    let seed = this.tags[active[offset]] + suffix;
+    let row = await this.nodes[active[offset]].turn(route, previous, seed, worker);
+    const acknowledged = !!previous && (row === 0 || Buffer.isBuffer(row));
+    if (row !== 0) return { row, seed, acknowledged };
+    for await (const shard of this.dueShards(active, offset, route)) {
+      seed = this.tags[shard] + suffix;
+      row = await this.nodes[shard].turn(route, '', seed, worker);
       if (row !== 0) return { row, seed, acknowledged };
     }
     return { row: 0, seed: next, acknowledged };
@@ -231,24 +261,28 @@ export class ShardRouter extends ShardData {
     const offset = previous ? active.indexOf(owner) : this.nextOffset(count);
     if (offset < 0) {
       const row = await this.local(owner, 'e:fanout', { ...route, previous, force: true });
-      return { row, acknowledged: row === 1 };
+      return { row, acknowledged: row === 1, ticket: undefined };
     }
-    let acknowledged = false;
-    let shift = 0;
-    for (let i = 0; i < count; i++) {
-      if (i && this.assignment && active !== this.active) break;
-      if (i === 1) shift = this.retryShift(count);
-      const distance = i && shift ? 1 + (shift + i - 1) % (count - 1) : i;
-      const shard = active[(offset + distance) % count];
+    if (!count) return { row: 0, acknowledged: false, ticket: undefined };
+    const poll = async (shard: number, prior: string) => {
       const ticket = fanoutTicket(route.groups.length, shard);
-      const prior = i ? '' : previous;
       let row = await this.nodes[shard].turn(route.who, prior, ticket.token, worker, 2);
       if (row === -1 || row === -4)
         row = await this.local(shard, 'e:fanout', { ...route, previous: prior || undefined, force: row === -4 });
-      if (prior && (row === 0 || row === 1 || Buffer.isBuffer(row))) acknowledged = true;
-      if (row !== 0) return { row, acknowledged, ticket };
+      return { row, ticket };
+    };
+    const first = await poll(active[offset], previous);
+    const acknowledged = !!previous && (first.row === 0 || first.row === 1 || Buffer.isBuffer(first.row));
+    if (first.row !== 0) return { ...first, acknowledged };
+    for await (const shard of this.dueShards(active, offset, route.who)) {
+      const next = await poll(shard, '');
+      if (next.row !== 0) return { ...next, acknowledged };
     }
-    return { row: 0, acknowledged };
+    return { ...first, acknowledged };
+  }
+
+  protected mayClaim(shard: number, route: string) {
+    return this.nodes[shard].mayClaim(route);
   }
 
   protected async local(
@@ -274,12 +308,18 @@ export class ShardRouter extends ShardData {
           return [];
         }
       }
-      const result = await this.nodes[shard].run(op, params, bodies, indexes);
-      if (result === assignmentLost) continue;
-      if (result === -8) {
-        await (this.control.barrier ?? (this.recovery ??= this.recover('retry').finally(() => { this.recovery = undefined; })));
+      let result;
+      try {
+        result = await this.nodes[shard].run(op, params, bodies, indexes);
+        if (result === -8) {
+          await (this.control.barrier ?? (this.recovery ??= this.recover('retry').finally(() => { this.recovery = undefined; })));
+          continue;
+        }
+      } catch (error) {
+        await this.repair(error);
         continue;
       }
+      if (result === assignmentLost) continue;
       if (result === -10 && op === 'e:claim' && !params.rebalanced) {
         // A peer started a refill on this shard. The preceding ACK is already durable.
         await this.control.waitForRefill(shard);
@@ -300,7 +340,7 @@ export class ShardRouter extends ShardData {
       const groups = op === 'e:joint' ? params.groups : undefined;
       // A single fanout can cost more than an entire transfer quantum.
       for (let pass = 0; pass < (groups?.length ?? 1); pass++) {
-        const result = await this.control.change({
+        const result = await this.change({
           id: randomUUID(), op: 'm:credit',
           params: { lane: params.lane, name: params.name, groups, target: shard, chunk: this.chunk,
             required: params.limit, scheduled: op === 'e:claim' ? !!params.scheduled : undefined,
@@ -316,13 +356,18 @@ export class ShardRouter extends ShardData {
   }
 
   // A fixed readShard limits polling only. Worker assignments also scope maintenance.
-  async maintainAssigned(): Promise<void> {
+  // The timer passes its interval and visits a quiet shard less often.
+  async maintainAssigned(intervalMs?: number): Promise<void> {
     await this.ready();
     this.observations.flush();
     this.writes?.flush();
     const shards = this.assignment ? this.active : this.nodes.map((_, i) => i);
     await finishMaintenance(shards.map(async index => {
-      const due = await this.nodes[index].maintenanceDue();
+      const idle = intervalMs ? this.idle[index] ??= new Backoff(intervalMs) : undefined;
+      if (idle?.resting) return;
+      const [due, nextMs] = await this.nodes[index].deadline();
+      if (due) idle?.reset();
+      else idle?.rest(nextMs);
       if (this.assignment && shards !== this.active) return;
       const tasks: Promise<unknown>[] = [];
       if (due & 1) tasks.push(this.sweepAssigned(index, shards));
@@ -389,7 +434,7 @@ export class ShardRouter extends ShardData {
     if (op === 'g:info') return this.observations.get(p.key);
     this.observations.flush();
     if (edits.has(op)) {
-      const reply = await this.control.change({ id: randomUUID(), op, params: p });
+      const reply = await this.change({ id: randomUUID(), op, params: p });
       return Buffer.from(reply!);
     }
     const all = () => Promise.all(this.nodes.map((_, i) => this.local(i, op, p, bodies, indexes)));

@@ -7,6 +7,7 @@ struct Route {
     kind: String,
     scheduled: bool,
     ttl: Option<u64>,
+    required: Vec<String>,
 }
 struct Item {
     id: Uuid,
@@ -21,6 +22,11 @@ struct Window {
     bytes: usize,
     full: bool,
     completion: CompletionSender,
+}
+impl Route {
+    fn required(&self) -> Vec<&str> {
+        self.required.iter().map(String::as_str).collect()
+    }
 }
 #[derive(Default)]
 struct Bucket {
@@ -37,36 +43,49 @@ impl Bucket {
         self.items = 0;
     }
 }
-// A result is written once. Readers can inspect the same mask concurrently
+/// Whether the event is new, or why its call failed.
+type Outcome = std::result::Result<bool, String>;
+/// A window that found no company. It owns a copy of its only event.
+struct Single {
+    route: Arc<Route>,
+    window: Window,
+}
+impl Single {
+    fn event(&self) -> Event<'_> {
+        Event {
+            id: self.window.first,
+            kind: &self.route.kind,
+            payload: &self.window.data,
+            scheduled_at_ms: self.window.copied.and_then(|(_, at)| at),
+        }
+    }
+}
+// Results are written once. Readers can inspect them concurrently
 // without serializing all woken publishers on a second mutex.
 #[derive(Default)]
 struct Completion {
     wake: Condvar,
-    result: OnceLock<(Vec<bool>, Option<String>)>,
+    result: OnceLock<Vec<Outcome>>,
 }
 impl Completion {
     fn wait(&self, index: usize) -> Result<bool> {
-        let (mask, error) = self.result.wait();
-        mask.get(index)
-            .copied()
-            .ok_or_else(|| error.clone().unwrap_or_else(|| INVALID.to_owned()).into())
+        let lost = || Err("Publisher stopped with unknown outcome".to_owned());
+        let outcome = self.result.wait().get(index).cloned();
+        Ok(outcome.unwrap_or_else(lost)?)
     }
 }
 #[derive(Default)]
 struct CompletionSender(Arc<Completion>);
 impl CompletionSender {
-    fn finish(&self, mask: Vec<bool>, error: Option<String>) {
-        let _ = self.0.result.set((mask, error));
+    fn finish(&self, outcomes: Vec<Outcome>) {
+        let _ = self.0.result.set(outcomes);
         self.0.wake.notify_one();
     }
 }
 impl Drop for CompletionSender {
     fn drop(&mut self) {
         if self.0.result.get().is_none() && Arc::strong_count(&self.0) > 1 {
-            self.finish(
-                Vec::new(),
-                Some("Publisher stopped with unknown outcome".into()),
-            );
+            self.finish(Vec::new());
         }
     }
 }
@@ -78,6 +97,8 @@ struct State {
     flush: usize,
     recent: Option<Arc<Route>>,
     buckets: HashMap<Arc<Route>, Bucket>,
+    // Events that found no company, waiting for the connection of their shard.
+    alone: HashMap<(usize, i64), Vec<Single>>,
 }
 pub(super) struct Batcher {
     state: Mutex<State>,
@@ -226,13 +247,34 @@ impl Batcher {
         }
         s.flush -= 1;
     }
+    #[cfg(test)]
+    pub fn wait_alone(&self, n: usize) {
+        let start = Instant::now();
+        let waiting = || -> usize {
+            self.state
+                .lock()
+                .unwrap()
+                .alone
+                .values()
+                .map(Vec::len)
+                .sum()
+        };
+        while waiting() < n {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
     pub fn submit(
         &self,
         q: &DistributedQueue,
         l: i64,
         e: Event<'_>,
         ttl: Option<u64>,
+        required: &[&str],
     ) -> Result<bool> {
+        for name in required {
+            check_name(name)?;
+        }
         let (_guard, mut state) = self.admit(1, e.payload.len())?;
         if !check_kind(e.kind)
             || ttl.is_some_and(|v| v == 0 || v > MAX_MS)
@@ -243,18 +285,22 @@ impl Batcher {
         }
         if !self.enabled || self.items == 1 || e.payload.len() + 24 > self.bytes {
             drop(state);
-            return q.direct(l, e, ttl);
+            return q.direct(l, e, ttl, required);
         }
         // A synchronous caller cannot add a second item while waiting for this call.
         if self.adaptive && state.items == 1 && q.0.t.opts["autoBatch"].is_null() {
             drop(state);
-            return q.direct(l, e, ttl);
+            return q.direct(l, e, ttl, required);
         }
         let shard = owner(e.id, q.n());
         let scheduled = e.scheduled_at_ms.is_some();
         let key = match &state.recent {
             Some(k)
-                if k.lane == l && k.scheduled == scheduled && k.ttl == ttl && k.kind == e.kind =>
+                if k.lane == l
+                    && k.scheduled == scheduled
+                    && k.ttl == ttl
+                    && k.kind == e.kind
+                    && k.required == required =>
             {
                 k.clone()
             }
@@ -264,6 +310,7 @@ impl Batcher {
                     kind: e.kind.to_string(),
                     scheduled,
                     ttl,
+                    required: required.iter().map(|name| name.to_string()).collect(),
                 });
                 state.recent = Some(key.clone());
                 key
@@ -284,14 +331,14 @@ impl Batcher {
                     w.completion.0.wake.notify_one();
                 }
                 drop(state);
-                return q.direct(l, e, ttl);
+                return q.direct(l, e, ttl, required);
             }
             // The final caller can send a full window immediately, without
             // waking and rescheduling the publisher waiting on its deadline.
             if single && bucket.items + 1 == self.items && w.copied.is_some() {
                 let window = state.buckets.remove(&key).unwrap().windows.pop().unwrap().1;
                 drop(state);
-                return window.publish(q, shard, l, e, ttl, true);
+                return window.publish(q, shard, &key, e, true);
             }
             let index = w.items.len() + 1;
             let completion = w.completion.0.clone();
@@ -370,25 +417,71 @@ impl Batcher {
             }
             state = ready.wake.wait_timeout(state, left).unwrap().0;
         }
-        drop(ready);
         let bucket = state.buckets.get_mut(&key).unwrap();
         let index = bucket
             .windows
             .iter()
             .position(|(i, _)| *i == shard)
             .unwrap();
-        let (_, window) = bucket.windows.swap_remove(index);
+        let (_, mut window) = bucket.windows.swap_remove(index);
         if !window.full {
             bucket.items -= window.items.len() + 1;
         }
         if bucket.windows.is_empty() {
             state.buckets.remove(&key);
         }
-        drop(state);
-        if window.items.is_empty() {
-            return q.direct(l, e, ttl);
+        if !window.items.is_empty() {
+            drop(state);
+            return window.publish(q, shard, &key, e, false);
         }
-        window.publish(q, shard, l, e, ttl, false)
+        if q.joint_or_compact() {
+            drop(state);
+            return q.direct(l, e, ttl, required);
+        }
+        if window.copied.is_none() {
+            window.data = e.payload.to_vec();
+            window.copied = Some((window.data.len(), e.scheduled_at_ms));
+        }
+        let waiting = state.alone.entry((shard, l)).or_default();
+        waiting.push(Single { route: key, window });
+        drop(state);
+        self.send_alone(q, shard, l, &ready);
+        ready.wait(0)
+    }
+    /// The next caller to get the connection sends every event that waited for it. They keep
+    /// their own records and terms but share the round trip.
+    fn send_alone(&self, q: &DistributedQueue, shard: usize, lane: i64, own: &Completion) {
+        let mut node = q.node(shard);
+        while own.result.get().is_none() {
+            let mut batch = Vec::new();
+            {
+                let mut state = self.state.lock().unwrap();
+                let Some(waiting) = state.alone.get_mut(&(shard, lane)) else {
+                    return;
+                };
+                let mut size = 0;
+                let mut ids = HashSet::new();
+                let count = waiting
+                    .iter()
+                    .take(self.items)
+                    .take_while(|single| {
+                        size += single.window.bytes;
+                        ids.insert(single.window.first) && (size <= self.bytes || ids.len() == 1)
+                    })
+                    .count();
+                batch.extend(waiting.drain(..count));
+                if waiting.is_empty() {
+                    state.alone.remove(&(shard, lane));
+                }
+            }
+            let outcomes = match &mut node {
+                Ok(conn) => attempt_alone(q, conn, &batch),
+                Err(error) => vec![Err(error.to_string()); batch.len()],
+            };
+            for (single, outcome) in batch.into_iter().zip(outcomes) {
+                single.window.completion.finish(vec![outcome]);
+            }
+        }
     }
 }
 
@@ -397,9 +490,8 @@ impl Window {
         self,
         q: &DistributedQueue,
         shard: usize,
-        lane: i64,
+        route: &Route,
         event: Event<'_>,
-        ttl: Option<u64>,
         last: bool,
     ) -> Result<bool> {
         let mut rows = Vec::with_capacity(self.items.len() + 1 + usize::from(last));
@@ -428,15 +520,56 @@ impl Window {
             rows.push(event);
         }
         let own = if last { rows.len() - 1 } else { 0 };
-        let mut mask = Vec::with_capacity(rows.len());
-        let result = q
-            .node(shard)
-            .and_then(|mut conn| conn.publish_mask(lane, &rows, ttl, Some(&mut mask), true, None));
-        let added = mask.get(own).copied();
-        self.completion
-            .finish(mask, result.as_ref().err().map(ToString::to_string));
-        result?;
-        added.ok_or_else(|| INVALID.into())
+        let outcomes = attempt(q, shard, route, &rows);
+        let added = outcomes[own].clone();
+        self.completion.finish(outcomes);
+        Ok(added?)
+    }
+}
+
+/// Send the events of one window. Valkey refuses a conflicting ID before it writes anything, so
+/// halve the window until only that call fails. Nothing else is ever sent again.
+fn attempt(q: &DistributedQueue, shard: usize, route: &Route, rows: &[Event<'_>]) -> Vec<Outcome> {
+    let names = route.required();
+    let checks = publish::RequiredGroups::common(&names);
+    let sent = q
+        .node(shard)
+        .and_then(|mut conn| conn.publish_valid(route.lane, rows, route.ttl, checks.as_ref()));
+    match sent {
+        Ok(mask) => mask.into_iter().map(Ok).collect(),
+        Err(error) if rows.len() > 1 && publish::conflicting(&*error) => {
+            let (left, right) = rows.split_at(rows.len() / 2);
+            let mut outcomes = attempt(q, shard, route, left);
+            outcomes.extend(attempt(q, shard, route, right));
+            outcomes
+        }
+        Err(error) => vec![Err(error.to_string()); rows.len()],
+    }
+}
+
+/// Send single events of one lane together. Any of them can be at fault for a refusal.
+fn attempt_alone(q: &DistributedQueue, conn: &mut Queue, batch: &[Single]) -> Vec<Outcome> {
+    let lane = batch[0].route.lane;
+    let events: Vec<_> = batch.iter().map(Single::event).collect();
+    let terms: Vec<_> = batch
+        .iter()
+        .map(|single| (single.route.ttl, single.route.required()))
+        .collect();
+    let sent = if let ([event], [(ttl, required)]) = (&events[..], &terms[..]) {
+        q.store_single(conn, lane, *event, *ttl, required)
+            .map(|added| vec![added])
+    } else {
+        conn.publish_each(lane, &events, &terms)
+    };
+    match sent {
+        Ok(mask) => mask.into_iter().map(Ok).collect(),
+        Err(error) if batch.len() > 1 && publish::refused(&*error) => {
+            let (left, right) = batch.split_at(batch.len() / 2);
+            let mut outcomes = attempt_alone(q, conn, left);
+            outcomes.extend(attempt_alone(q, conn, right));
+            outcomes
+        }
+        Err(error) => vec![Err(error.to_string()); batch.len()],
     }
 }
 
@@ -521,13 +654,13 @@ fn failed_window_does_not_wake_the_next_batch_on_the_same_route() -> Result<()> 
         wait_for(3, 1);
         drop(locked);
         assert!(a.join().unwrap().is_err());
-        assert!(b.join().unwrap().is_err());
+        assert!(b.join().unwrap()?);
         wait_for(1, 1);
         assert!(q.publish_event(1, make(), None)?);
         assert!(c.join().unwrap()?);
         Ok(())
     })?;
-    assert_eq!(q.consume_events(1, "g", 4, false)?.len(), 3);
+    assert_eq!(q.consume_events(1, "g", 8, false)?.len(), 4);
     q.close()
 }
 

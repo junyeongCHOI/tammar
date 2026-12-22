@@ -231,15 +231,17 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
             call('HSET',G,lock(id),value,field(id),encode(t))
             return value
         end
-        -- Rotate through at most eight policies per turn, even if most are idle.
+        -- Rotate through at most 64 policies per turn, even if most are idle. A sweep passes where it
+        -- began, and gets that place back while policies are left.
         local start=cursor and '('..cursor or '[\000'
         local last,first
-        for i=1,8 do
+        local more=p.from
+        for i=1,64 do
             local member=call('ZRANGEBYLEX',GL,start,'(\001','LIMIT',0,1)[1]
             if not member and cursor then
                 member=call('ZRANGEBYLEX',GL,'[\000','['..cursor,'LIMIT',0,1)[1]
             end
-            if not member or first==member then break end
+            if not member or first==member or member==p.from then more=false; break end
             first=first or member
             last=member
             local selected=pick(member)
@@ -247,11 +249,12 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
                 if cursor~=member then call('HSET',G,'#retentionCursor',member) end
                 return selected
             end
-            if member==cursor or checked>=64 then break end
+            if member==cursor then more=false; break end
+            if checked>=64 then break end
             start='('..member
         end
         if last and last~=cursor then call('HSET',G,'#retentionCursor',last) end
-        return nil
+        return more and encode({from=more~='' and more or first}) or nil
     end
     local job=load(G,lock(p.id))
     if not job or job.token~=p.token then return 0 end

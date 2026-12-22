@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync"
 
 	"github.com/google/uuid"
@@ -14,99 +13,30 @@ import (
 
 var errClosed = errors.New("tammar: client closed")
 
-func (q *DistributedClient) initialize(ctx context.Context) error {
-	key := "{tammar:" + q.opts.Namespace + "}:layout"
-	active, missing := false, false
-	check := func(start bool) error {
-		for _, c := range q.pools {
-			db := c.db
-			if start {
-				err := db.Do(ctx, db.B().Set().Key(key).Value("+"+q.layout).Nx().Build()).Error()
-				if err != nil && !valkey.IsValkeyNil(err) {
-					return err
-				}
-			}
-			v, err := db.Do(ctx, db.B().Get().Key(key).Build()).ToString()
-			if valkey.IsValkeyNil(err) {
-				missing = true
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if v != q.layout && v != "+"+q.layout {
-				return errLayout
-			}
-			active = active || v == q.layout
+// change applies an edit, or finishes a pending one without op. A lost shard returns first.
+func (q *DistributedClient) change(ctx context.Context, op string, p params) (message, error) {
+	var request Object
+	if op != "" {
+		request = Object{"id": uuid.NewString(), "op": op, "params": p}
+	}
+	for attempt := 1; ; attempt++ {
+		m, err := q.revise(ctx, request)
+		if err == nil || attempt == 32 || !lostShard(err) {
+			return m, err
 		}
-		return nil
-	}
-	if err := check(false); err != nil {
-		return err
-	}
-	if !active {
-		missing = false
-		if err := check(true); err != nil {
-			return err
+		if e := q.repair(ctx); e != nil {
+			return message{}, errors.Join(err, e)
 		}
 	}
-	if missing {
-		return errLayout
-	}
-	for pass := 0; pass < 16; pass++ {
-		var revision string
-		pending := false
-		for i, c := range q.nodes {
-			db, k := c.db, c.control[4]
-			if !active && pass == 0 {
-				if err := db.Do(ctx, db.B().Hsetnx().Key(k).Field("#gate").Value(q.layout).Build()).Error(); err != nil {
-					return err
-				}
-			}
-			v, err := db.Do(ctx, db.B().Hmget().Key(k).Field("#gate", "#done", "#seq", "#request").Build()).ToArray()
-			if err != nil {
-				return err
-			}
-			gate, e := v[0].ToString()
-			if e != nil {
-				return errLayout
-			}
-			if gate != q.layout {
-				if _, err := strconv.ParseUint(gate, 10, 64); err != nil {
-					return errLayout
-				}
-				pending = true
-			}
-			if i == 0 {
-				revision, _ = v[2].ToString()
-			}
-			done, _ := v[1].ToString()
-			if done != revision || !v[3].IsNil() {
-				pending = true
-			}
-		}
-		if !pending {
-			for _, c := range q.pools {
-				if err := c.db.Do(ctx, c.db.B().Set().Key(key).Value(q.layout).Xx().Build()).Error(); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-		if _, err := q.change(ctx, "", nil); err != nil {
-			return err
-		}
-	}
-	return errLayout
 }
 
 // Every change is journaled at the coordinator before applying the shard steps.
-func (q *DistributedClient) change(ctx context.Context, op string, p params) (message, error) {
+func (q *DistributedClient) revise(ctx context.Context, request Object) (message, error) {
 	q.plan.Lock()
 	defer q.plan.Unlock()
 	state := Object{"size": len(q.nodes), "rotate": q.opts.NamespaceSlots, "layout": q.layout}
-	if op != "" {
-		state["request"] = Object{"id": uuid.NewString(), "op": op, "params": p}
+	if request != nil {
+		state["request"] = request
 	}
 	b, err := json.Marshal(state)
 	if err != nil {

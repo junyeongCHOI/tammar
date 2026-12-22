@@ -58,6 +58,14 @@ pub(super) fn tokens<T>(messages: &[T], receipt: impl Fn(&T) -> Uuid) -> Result<
     Ok(ids)
 }
 
+pub(super) enum Claim {
+    Events(Vec<Delivery>, i64),
+    /// The shard holds this subscription in the compact layout.
+    Compact,
+    /// The previous receipt was no longer valid, so nothing was claimed.
+    Rejected,
+}
+
 impl Queue {
     fn advertise_cache(&mut self, args: &mut Value, count: usize) {
         if count <= 64 {
@@ -202,11 +210,10 @@ impl Queue {
     pub fn dead_letters(&mut self, lane: i64, name: &str, count: usize) -> Result<Vec<DeadLetter>> {
         check_name(name)?;
         limit(count)?;
-        let reply = self.call(
-            "e:dead",
-            json!({"lane":lane.to_string(),"name":name,"limit":count}),
-            &[],
-        )?;
+        self.dead_page(json!({"lane":lane.to_string(),"name":name,"limit":count}))
+    }
+    pub(super) fn dead_page(&mut self, params: Value) -> Result<Vec<DeadLetter>> {
+        let reply = self.call("e:dead", params, &[])?;
         let mut page = self.decode(reply, true)?;
         if page.indexed.is_empty() {
             return Ok(page.dead);
@@ -246,15 +253,20 @@ impl Queue {
         mut params: Value,
         timed: bool,
         count: usize,
-    ) -> Result<(Vec<Delivery>, i64)> {
+    ) -> Result<Claim> {
         self.advertise_cache(&mut params, count);
-        let mut data = rows(self.call("e:claim", params, &[])?)?;
+        let mut data = match self.call("e:claim", params, &[])? {
+            Reply::Int(-1) => return Ok(Claim::Compact),
+            Reply::Nil => return Ok(Claim::Rejected),
+            reply => rows(reply)?,
+        };
         let clock = if timed && !data.is_empty() {
             number(data.pop().ok_or(INVALID)?)? as i64
         } else {
             0
         };
-        Ok((self.decode(Reply::Array(data), false)?.live, clock))
+        let live = self.decode(Reply::Array(data), false)?.live;
+        Ok(Claim::Events(live, clock))
     }
     fn decode(&mut self, reply: Reply, dead: bool) -> Result<Page> {
         let mut page = Page::default();

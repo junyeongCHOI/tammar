@@ -623,7 +623,7 @@ func (q *DistributedClient) bufferCall(ctx context.Context, op string, a [8]any)
 	switch str(a[1]) {
 	case "enqueue":
 		id, raw := str(args[0]), args[1].([]byte)
-		return b.pub.add(ctx, b.lane, Event{ID: id, Payload: raw, Type: "buffered", ScheduledAt: b.at}, b.ttl)
+		return b.pub.add(ctx, b.lane, Event{ID: id, Payload: raw, Type: "buffered", ScheduledAt: b.at}, b.ttl, nil)
 	case "close", "flush":
 		if a[1] == "close" {
 			b.pub.mu.Lock()

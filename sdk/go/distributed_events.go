@@ -1,10 +1,13 @@
 package tammar
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,7 +62,7 @@ func routedIDs(count, width, index int) ([]string, error) {
 
 func (q *DistributedClient) PublishEvent(ctx context.Context, lane int64, e Event, ttl int64) (bool, error) {
 	if q.batch.maxItems > 1 {
-		return q.batch.add(ctx, lane, e, ttl)
+		return q.batch.add(ctx, lane, e, ttl, nil)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -88,10 +91,16 @@ func (q *DistributedClient) PublishEvent(ctx context.Context, lane int64, e Even
 }
 
 // PublishEventWithRequiredGroups checks each subscription on the destination shard.
-// An independent command keeps a failed check out of other callers' auto batches.
+// A failed check never rejects another caller's event.
 func (q *DistributedClient) PublishEventWithRequiredGroups(ctx context.Context, lane int64, e Event, ttl int64, requiredGroups []string) (bool, error) {
 	if len(requiredGroups) == 0 {
 		return q.PublishEvent(ctx, lane, e, ttl)
+	}
+	if q.batch.maxItems > 1 {
+		if err := validateGroupNames(requiredGroups); err != nil {
+			return false, err
+		}
+		return q.batch.add(ctx, lane, e, ttl, requiredGroups)
 	}
 	n, err := q.PublishEventsWithRequiredGroups(ctx, lane, []Event{e}, ttl, requiredGroups)
 	return n == 1, err
@@ -199,7 +208,7 @@ func (q *DistributedClient) publishEvents(ctx context.Context, lane int64, event
 	for i, ix := range ids[:len(events)] {
 		pages[ix] = append(pages[ix], events[i])
 	}
-	prepared := make([]publication, len(shards))
+	prepared := make([]*publication, len(shards))
 	_, err := scatter(len(shards), func(i int) (int, error) {
 		ix := shards[i]
 		node := q.nodes[ix]
@@ -207,9 +216,9 @@ func (q *DistributedClient) publishEvents(ctx context.Context, lane int64, event
 		if e != nil {
 			return 0, e
 		}
-		n, e := node.publishPrepared(ctx, lane, batch, ttl, true, nil, groups)
+		n, e := node.checkPrepared(ctx, lane, &batch, ttl, groups)
 		if n > 0 && e == nil {
-			prepared[i] = batch
+			prepared[i] = &batch
 		}
 		return n, e
 	})
@@ -218,10 +227,10 @@ func (q *DistributedClient) publishEvents(ctx context.Context, lane int64, event
 	}
 	return scatter(len(shards), func(i int) (int, error) {
 		ix := shards[i]
-		if prepared[i].events == nil {
+		if prepared[i] == nil {
 			return 0, nil
 		}
-		return q.nodes[ix].publishPrepared(ctx, lane, prepared[i], ttl, false, nil, groups)
+		return q.nodes[ix].publishPrepared(ctx, lane, prepared[i], ttl, nil, groups)
 	})
 }
 
@@ -288,12 +297,14 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 	if n == 1 && clock == nil && q.fast() && len(q.opts.FanoutGroups) == 0 {
 		who = singleReader(route, g, scheduled)
 	}
-	for j := range ids {
-		ix := ids[(start+j)%len(ids)]
+	for ix := range q.dueShards(ctx, ids, start, singleReader(route, g, scheduled)) {
 		c := q.nodes[ix]
+	retry:
 		seed := q.seed(ix)
-		cold := false
-		if who != "" {
+		var cold any
+		if who != "" && c.ordinary.Load() {
+			cold = "probe"
+		} else if who != "" {
 			d, status, e := c.compactRead(ctx, "turn", who, "", seed, w, scheduled)
 			if e == errAssignmentLost {
 				continue
@@ -307,11 +318,14 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 			if status == 0 {
 				continue
 			}
-			cold = status == -1
+			if status == -1 {
+				c.ordinary.Store(true)
+				cold = true
+			}
 		}
 		a := params{"lane": route, "name": g, "limit": n, "scheduled": scheduled, "decode": true, "seed": seed}
-		if cold {
-			a["cold"] = true
+		if cold != nil {
+			a["cold"] = cold
 		}
 		if w != "" {
 			a["worker"] = w
@@ -326,6 +340,9 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 		}
 		if e != nil {
 			return nil, e
+		}
+		if c.compactAgain(m) {
+			goto retry
 		}
 		rows, e := m.ToArray()
 		if e != nil {
@@ -345,6 +362,11 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 	}
 	return nil, nil
 }
+
+func receiptShard(id string, width int) int {
+	return int((id[0]&15+9*(id[0]>>6))*16+(id[1]&15)+9*(id[1]>>6)) % width
+}
+
 func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string, ids []string, reason string, turn bool) (int, error) {
 	if !validCount(len(ids)) || !validName(g) {
 		return 0, errInvalid
@@ -358,7 +380,7 @@ func (q *DistributedClient) settle(ctx context.Context, lane int64, g, op string
 		if byID {
 			return owner(id, width)
 		}
-		return int((id[0]&15+9*(id[0]>>6))*16+(id[1]&15)+9*(id[1]>>6)) % width
+		return receiptShard(id, width)
 	}
 	first := -1
 	var parts map[int][]string
@@ -413,6 +435,7 @@ type publishRoute struct {
 	lane, ttl int64
 	kind      string
 	scheduled bool
+	groups    string
 }
 type channelKey struct {
 	publishRoute
@@ -421,9 +444,10 @@ type channelKey struct {
 type packet struct {
 	events   []Event
 	ids      []byte
+	groups   []string
 	done     chan struct{}
 	inserted []bool
-	err      error
+	errs     []error // Set when any call failed.
 	deadline time.Time
 	target   int
 	bytes    int
@@ -464,21 +488,18 @@ func (p *publisher) init(q *DistributedClient, opt any) error {
 	if !validCount(p.maxItems) || p.maxBytes <= 0 || p.wait < time.Millisecond || p.wait > 2147483647*time.Millisecond || p.limit < 1 || p.byteLimit < 1 {
 		return errInvalid
 	}
+	p.maxBytes = min(p.maxBytes, pageBytes)
 	return nil
 }
-func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bool, error) {
+func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64, groups []string) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	id, err := uuid.Parse(e.ID)
-	if len(e.ID) != 36 || err != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || !validEventType(e.Type) {
+	if len(e.ID) != 36 || err != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || !validEventType(e.Type) || !validSchedule(e.ScheduledAt) {
 		return false, errInvalid
 	}
-	if err := p.q.acquire(1, len(e.Payload)); err != nil {
-		return false, err
-	}
-	defer p.q.release(1, len(e.Payload))
-	k := channelKey{publishRoute{lane, ttl, e.Type, !e.ScheduledAt.IsZero()}, owner(e.ID, len(p.q.nodes))}
+	k := channelKey{publishRoute{lane, ttl, e.Type, !e.ScheduledAt.IsZero(), strings.Join(groups, "\x00")}, owner(e.ID, len(p.q.nodes))}
 	p.mu.Lock()
 	select {
 	case <-p.q.done:
@@ -490,7 +511,13 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 		p.mu.Unlock()
 		return false, errClosed
 	}
+	// The writer, not the caller, returns this capacity in finish.
+	if err := p.q.acquire(1, len(e.Payload)); err != nil {
+		p.mu.Unlock()
+		return false, err
+	}
 	if p.pending >= p.limit || p.used+len(e.Payload) > p.byteLimit {
+		p.q.release(1, len(e.Payload))
 		p.mu.Unlock()
 		return false, errors.New("tammar: publication backlog full")
 	}
@@ -504,13 +531,22 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 	p.used += len(e.Payload)
 	// A serial producer cannot fill its own window. Keep the request counted
 	// until it returns so concurrent calls still batch, and Flush waits for it.
-	if p.directIdle && p.pending == 1 {
+	direct := p.directIdle && p.pending == 1
+	if direct && ctx.Done() == nil {
 		p.mu.Unlock()
-		// As in drain, cancellation after admission cannot abandon a write
-		// while the caller's payload may still be in use.
-		n, err := p.q.nodes[k.shard].PublishEvents(context.Background(), lane, []Event{e}, ttl)
+		n, err := p.q.nodes[k.shard].PublishEventsWithRequiredGroups(ctx, lane, []Event{e}, ttl, groups)
 		p.finish(1, len(e.Payload), nil)
 		return n == 1, err
+	}
+	if ctx.Done() != nil {
+		// The write can outlive this call, which returns the payload to the caller.
+		e.Payload = bytes.Clone(e.Payload)
+	}
+	if direct {
+		p.mu.Unlock()
+		b := &packet{events: []Event{e}, groups: slices.Clone(groups), done: make(chan struct{}), bytes: len(e.Payload)}
+		go p.write(k, b)
+		return b.wait(ctx, 0)
 	}
 	b := p.windows[k]
 	if b != nil && (b.bytes+len(e.Payload) > p.maxBytes || b.keys[id]) {
@@ -531,7 +567,7 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 		}
 		b = &packet{
 			events: make([]Event, 0, size), done: make(chan struct{}),
-			keys: make(map[uuid.UUID]bool, size), deadline: time.Now().Add(p.wait), target: target,
+			groups: slices.Clone(groups), keys: make(map[uuid.UUID]bool, size), deadline: time.Now().Add(p.wait), target: target,
 		}
 		if !p.legacy {
 			b.ids = make([]byte, 0, size*16)
@@ -567,11 +603,31 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64) (bo
 		}
 	}
 	p.mu.Unlock()
-	// Payload ownership returns to the caller only after the writer has stopped reading it.
-	<-b.done
-	return b.inserted[index], b.err
+	return b.wait(ctx, index)
 }
+
+func (b *packet) wait(ctx context.Context, index int) (bool, error) {
+	select {
+	case <-b.done:
+	case <-ctx.Done():
+		select {
+		case <-b.done:
+		default:
+			return false, fmt.Errorf("%w: %w", ErrUnknownOutcome, ctx.Err())
+		}
+	}
+	if b.errs != nil {
+		return b.inserted[index], b.errs[index]
+	}
+	return b.inserted[index], nil
+}
+
 func (p *publisher) drain(k channelKey, b *packet) {
+	p.seal(k, b)
+	go p.write(k, b)
+}
+
+func (p *publisher) seal(k channelKey, b *packet) {
 	delete(p.windows, k)
 	if p.queued != nil {
 		route := k.publishRoute
@@ -586,30 +642,135 @@ func (p *publisher) drain(k channelKey, b *packet) {
 	if p.adaptive && len(b.events) >= b.target {
 		p.target[k.shard] = uint16(min(p.maxItems, 2*b.target))
 	}
-	go func() {
-		count := len(b.events)
-		mask := make([]bool, count)
-		var err error
-		if p.legacy {
-			ids := make([]string, len(mask))
-			payloads := make([][]byte, len(mask))
-			for i, e := range b.events {
-				ids[i], payloads[i] = e.ID, e.Payload
-			}
-			var at any
-			if k.scheduled {
-				at = b.events[0].ScheduledAt
-			}
-			_, err = p.q.legacyWrite(context.Background(), k.lane, "u", ids, payloads, at, k.ttl, mask)
-		} else {
-			_, err = p.q.nodes[k.shard].publish(context.Background(), k.lane, b.events, k.ttl, mask, b.ids, nil)
+}
+
+type window struct {
+	key channelKey
+	*packet
+}
+
+// release sends the windows. A lone event keeps its own record. Lifetimes, types, due times
+// and requirements may differ within a command, so events that found no company still share
+// round trips.
+func (p *publisher) release(windows []window) {
+	type target struct {
+		lane  int64
+		shard int
+	}
+	lone := map[target][]window{}
+	for _, w := range windows {
+		if len(w.events) > 1 || p.legacy || p.q.nodes[0].fanout() {
+			p.drain(w.key, w.packet)
+			continue
 		}
-		b.events, b.ids, b.inserted, b.err = nil, nil, mask, err
-		p.finish(count, b.bytes, b.done)
-	}()
+		p.seal(w.key, w.packet)
+		to := target{w.key.lane, w.key.shard}
+		lone[to] = append(lone[to], w)
+	}
+	for _, peers := range lone {
+		for len(peers) > 0 {
+			n, size := 1, peers[0].bytes
+			for n < min(len(peers), p.maxItems) && size+peers[n].bytes <= p.maxBytes {
+				size += peers[n].bytes
+				n++
+			}
+			go p.writeTogether(peers[:n])
+			peers = peers[n:]
+		}
+	}
+}
+
+// writeTogether skips the batch checks. add validated each event and release bounds the size.
+func (p *publisher) writeTogether(peers []window) {
+	if len(peers) > 1 {
+		batch := &publication{}
+		for _, w := range peers {
+			batch.events = append(batch.events, w.events[0])
+			batch.each = append(batch.each, terms{w.key.ttl, w.groups})
+		}
+		mask, key := make([]bool, len(peers)), peers[0].key
+		_, err := p.q.nodes[key.shard].publishItems(context.Background(), decimal(key.lane), batch, false, false, mask, nil)
+		if !refused(err) {
+			for i, w := range peers {
+				w.inserted = mask[i : i+1]
+				if err != nil {
+					w.errs = []error{err}
+				}
+				p.finish(1, w.bytes, w.done)
+			}
+			return
+		}
+	}
+	// Nothing was written. Each call gets its own result.
+	for _, w := range peers {
+		go p.write(w.key, w.packet)
+	}
+}
+
+func (p *publisher) write(k channelKey, b *packet) {
+	count := len(b.events)
+	b.inserted = make([]bool, count)
+	b.errs = p.attempt(k, b.events, b.ids, b.groups, b.inserted)
+	b.events, b.ids = nil, nil
+	p.finish(count, b.bytes, b.done)
+}
+
+// attempt returns an error for each call, or nil if all succeeded. The store refuses a
+// conflict before writing, so halve the events until only that call fails.
+func (p *publisher) attempt(k channelKey, events []Event, ids []byte, groups []string, mask []bool) []error {
+	n := len(events)
+	err := p.send(k, events, ids, groups, mask)
+	if err == nil {
+		return nil
+	}
+	errs := make([]error, n)
+	if n == 1 || !refused(err) {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	var wait sync.WaitGroup
+	for _, r := range [][2]int{{0, n / 2}, {n / 2, n}} {
+		from, to := r[0], r[1]
+		var part []byte
+		if ids != nil {
+			part = ids[16*from : 16*to]
+		}
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			copy(errs[from:to], p.attempt(k, events[from:to], part, groups, mask[from:to]))
+		}()
+	}
+	wait.Wait()
+	return errs
+}
+
+func (p *publisher) send(k channelKey, events []Event, ids []byte, groups []string, mask []bool) error {
+	if !p.legacy {
+		var required *publicationGroups
+		if len(groups) != 0 {
+			required = &publicationGroups{all: groups}
+		}
+		_, err := p.q.nodes[k.shard].publish(context.Background(), k.lane, events, k.ttl, mask, ids, required)
+		return err
+	}
+	names := make([]string, len(events))
+	payloads := make([][]byte, len(events))
+	for i, e := range events {
+		names[i], payloads[i] = e.ID, e.Payload
+	}
+	var at any
+	if k.scheduled {
+		at = events[0].ScheduledAt
+	}
+	_, err := p.q.legacyWrite(context.Background(), k.lane, "u", names, payloads, at, k.ttl, mask)
+	return err
 }
 
 func (p *publisher) finish(count, size int, done chan struct{}) {
+	p.q.release(count, size)
 	p.mu.Lock()
 	p.pending -= count
 	p.used -= size
@@ -627,9 +788,11 @@ func (p *publisher) finish(count, size int, done chan struct{}) {
 
 func (p *publisher) flush(ctx context.Context) error {
 	p.mu.Lock()
+	var ready []window
 	for k, b := range p.windows {
-		p.drain(k, b)
+		ready = append(ready, window{k, b})
 	}
+	p.release(ready)
 	d := p.drained
 	p.mu.Unlock()
 	if d != nil {
@@ -646,8 +809,10 @@ func (p *publisher) flush(ctx context.Context) error {
 func (p *publisher) expire() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
+	// Windows opened within a millisecond close together.
+	now := time.Now().Add(time.Millisecond)
 	var first time.Time
+	var ready []window
 	for k, b := range p.windows {
 		if b.deadline.After(now) {
 			if first.IsZero() || b.deadline.Before(first) {
@@ -662,8 +827,9 @@ func (p *publisher) expire() {
 			}
 			p.target[k.shard] = uint16(min(p.maxItems, target))
 		}
-		p.drain(k, b)
+		ready = append(ready, window{k, b})
 	}
+	p.release(ready)
 	if first.IsZero() {
 		p.timer = nil
 	} else {

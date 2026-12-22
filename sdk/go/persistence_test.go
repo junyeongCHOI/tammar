@@ -1553,10 +1553,10 @@ func TestPersistenceFrameTwoEpochsInterrupted(t *testing.T) {
 	peer := manual(t, name, store, 20, graceMS(0))
 	db := peer.nodes[0].db
 	peer.nodes[0].db = &restores{Client: db, op: "p:progress", fail: func(p Object) bool {
-		return p["field"] == keys[1] && p["start"] == nil && p["finish"] == nil
+		return p["field"] == keys[1] && p["finish"] == true
 	}}
 	if e := peer.MaintainPersistence(bg, false); e == nil || !strings.Contains(e.Error(), "TAMMAR.LOST") {
-		t.Fatal("expected the lost progress read:", e)
+		t.Fatal("expected the lost progress write:", e)
 	}
 	seen := drain(t, peer, 1, "a")
 	peer.nodes[0].db = db
@@ -1615,11 +1615,11 @@ func TestPersistenceInterruptedBetweenObjects(t *testing.T) {
 	peer := manual(t, name, store, 20, graceMS(0))
 	db := peer.nodes[0].db
 	// Stop when the second object starts. The first restored its packets for both subscriptions.
-	peer.nodes[0].db = &restores{Client: db, op: "p:progress", fail: func(p Object) bool {
-		return p["field"] == keys[1] && p["start"] == nil && p["finish"] == nil
+	peer.nodes[0].db = &restores{Client: db, op: "e:pack", fail: func(p Object) bool {
+		return obj(p["restore"])["pages"].([]any)[0].([]any)[0] == keys[1]
 	}}
 	if e := peer.MaintainPersistence(bg, false); e == nil || !strings.Contains(e.Error(), "TAMMAR.LOST") {
-		t.Fatal("expected the lost progress read:", e)
+		t.Fatal("expected the lost packet:", e)
 	}
 	a, b := drainPacked(t, peer, "a"), drainPacked(t, peer, "b")
 	if len(b) == 0 {
@@ -1654,4 +1654,115 @@ func TestPersistenceShardedPackets(t *testing.T) {
 	packed(t, c, name, before)
 	same(t, ids(drainPacked(t, peer, "a")), ids(batch))
 	same(t, ids(drainPacked(t, peer, "b")), ids(without(batch, read)))
+}
+
+// One subscription's retry is a separate job while another still has the packet that holds it.
+func TestPersistenceRestoresRetriesBesidePackets(t *testing.T) {
+	container(t)
+	retry := 1
+	for _, x := range [][2]string{{"a", "b"}, {"b", "a"}} {
+		frames, separate := x[0], x[1]
+		name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+		q := open(t, name, store, nil)
+		for _, g := range []string{"a", "b"} {
+			_, e := q.CreateConsumerGroup(bg, 1, g, ConsumerOptions{MaxRetries: 3, RetryDelayMS: &retry})
+			check(t, e)
+		}
+		batch := jobs(256, 0)
+		publish(t, q, batch)
+		rows, e := q.ConsumeEvents(bg, 1, separate, 100, ReadOptions{})
+		check(t, e)
+		var failed []string
+		var done []Delivery
+		read := map[string]bool{}
+		for i, row := range rows {
+			if i%10 == 0 {
+				failed = append(failed, row.Receipt)
+			} else {
+				done = append(done, row)
+				read[row.ID] = true
+			}
+		}
+		ackBatch(t, q, 1, separate, done)
+		age := func() { time.Sleep(40 * time.Millisecond) }
+		age()
+		persist(t, q, false)
+		_, e = q.FailEvents(bg, 1, separate, failed, "retry")
+		check(t, e)
+		age()
+		_, e = q.MaintainConsumerEvents(bg, 2048)
+		check(t, e)
+		age()
+		persist(t, q, true)
+		before := usage(t, c, name)
+		wipe(t, c, name)
+		peer := manual(t, name, store, 20, nil)
+		db := peer.nodes[0].db
+		seen := map[string]map[string]bool{"a": {}, "b": {}}
+		collect := func() {
+			for g := range seen {
+				for _, d := range drainPacked(t, peer, g) {
+					seen[g][d.ID] = true
+				}
+			}
+		}
+		// A worker finishes whatever is back before recovery restores the next part.
+		early := func() {
+			if peer.nodes[0].db != db {
+				peer.nodes[0].db = db
+				packed(t, c, name, before)
+				collect()
+			}
+		}
+		peer.nodes[0].db = &restores{Client: &restores{Client: db, after: early}, op: "e:pack", after: early}
+		persist(t, peer, false)
+		collect()
+		for g, want := range map[string][]Event{frames: batch, separate: without(batch, read)} {
+			if missing := len(without(want, seen[g])); missing != 0 || len(seen[g]) != len(want) {
+				t.Errorf("%s lost %d of %d jobs", g, missing, len(want))
+			}
+		}
+	}
+}
+
+func TestPersistenceMergesSubscriptionsOfOneJob(t *testing.T) {
+	container(t)
+	retry := 1
+	name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+	q := open(t, name, store, func(o *DistributedOptions) { o.Extra = Object{"autoBatch": false} })
+	for _, g := range []string{"a", "b"} {
+		_, e := q.CreateConsumerGroup(bg, 1, g, ConsumerOptions{MaxRetries: 3, RetryDelayMS: &retry})
+		check(t, e)
+	}
+	only := job(time.Time{})
+	_, e := q.PublishEvent(bg, 1, only, 0)
+	check(t, e)
+	d, e := q.ConsumeEvent(bg, 1, "b", ReadOptions{})
+	check(t, e)
+	age := func() { time.Sleep(40 * time.Millisecond) }
+	age()
+	persist(t, q, false)
+	_, e = q.FailEvent(bg, 1, "b", d.Receipt, "retry")
+	check(t, e)
+	age()
+	_, e = q.MaintainConsumerEvents(bg, 2048)
+	check(t, e)
+	age()
+	persist(t, q, false)
+	if n := count(store); n != 2 {
+		t.Fatal("objects:", n)
+	}
+	wipe(t, c, name)
+	peer := manual(t, name, store, 20, nil)
+	db := peer.nodes[0].db
+	var seen []string
+	peer.nodes[0].db = &restores{Client: db, after: func() {
+		for _, g := range []string{"a", "b"} {
+			for _, d := range drain(t, peer, 1, g) {
+				seen = append(seen, g+d.ID)
+			}
+		}
+	}}
+	persist(t, peer, false)
+	same(t, seen, []string{"a" + only.ID, "b" + only.ID})
 }

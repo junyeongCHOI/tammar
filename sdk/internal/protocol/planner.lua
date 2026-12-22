@@ -116,12 +116,12 @@ end
 local begin
 local function complete(result,proof)
     if s.ticket then
-        if proof then call('HSET',G,'#empty',write(proof)) end
         call('HDEL',G,'#request','#transfer')
+        if proof then call('HSET',G,'#empty',write(proof)) end
     else
         if gate==s.rev then
-            call('HSET',G,'#gate',layout,'#done',s.rev)
             call('HDEL',G,'#snapshot','#request')
+            call('HSET',G,'#gate',layout,'#done',s.rev)
         else call('HDEL',G,'#request') end
     end
     if s.mine then return done(result) end
@@ -291,6 +291,8 @@ begin=function()
         local nextId=tonumber(borrow and (prev or '0') or (seq or '0'))+1
         assert(nextId<9007199254740992,'Revision exhausted')
         assert(redis.acl_check_cmd('HDEL',G,'#request'),'Shard recovery permissions required')
+        -- Over maxmemory, a script's first write must not need memory.
+        call('HDEL',G,'')
         if borrow then
             ticket=string.format('%.0f',nextId)
             call('HSET',G,'#transferSeq',ticket,'#transfer',ticket,'#request',write(change))

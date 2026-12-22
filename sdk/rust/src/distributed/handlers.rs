@@ -54,7 +54,10 @@ impl DistributedQueue {
         let started = Instant::now();
         let (rows, clock) = self.claim(lane, group, limit, options, true)?;
         let mut ok = Vec::with_capacity(rows.len());
-        let mut failed: HashMap<String, Vec<Uuid>> = HashMap::new();
+        let mut failed = Vec::new();
+        // Most failures share the first reason. Name only the receipts that differ.
+        let mut first = String::new();
+        let mut reasons = HashMap::new();
         let mut error = None;
         let ack = |ids: &mut Vec<Uuid>| -> Result<()> {
             if !ids.is_empty()
@@ -83,17 +86,27 @@ impl DistributedQueue {
                 }
                 Err(e) => {
                     let reason = failure_reason(&*e);
-                    failed.entry(reason).or_default().push(row.receipt);
+                    if failed.is_empty() {
+                        first = reason;
+                    } else if reason != first {
+                        reasons.insert(row.receipt, reason);
+                    }
+                    failed.push(row.receipt);
                     error.get_or_insert(e);
                 }
             }
         }
         let acked = ack(&mut ok);
-        for (reason, ids) in failed {
-            let n = ids.len();
-            if self.settle(lane, group, ids.into_iter(), Settlement::Fail(&reason))? != n {
-                return Err("One or more failures were rejected".into());
-            }
+        let n = failed.len();
+        if n > 0
+            && self.settle(
+                lane,
+                group,
+                failed.into_iter(),
+                Settlement::Failures(&first, &reasons),
+            )? != n
+        {
+            return Err("One or more failures were rejected".into());
         }
         acked?;
         if let Some(cause) = error {

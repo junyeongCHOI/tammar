@@ -75,12 +75,11 @@ const nonnegative = (value: bigint) => value < 0n ? 0n : value;
 
 // Distribute remainder permits without changing the sum or event ownership.
 // The donor hint in m:quote uses the same policy identity and hash prefix.
-function origin(args: Change['params'], count: number) {
-  const name = args.key === undefined ? 'n:' + args.lane + ':' + args.name : 'q' + args.key;
+export function origin(name: string | Buffer, count: number) {
   return createHash('sha1').update(name).digest().readUInt32BE() % count;
 }
 
-function share(capacity: bigint, count: number, index: number, start: number): bigint {
+export function share(capacity: bigint, count: number, index: number, start: number): bigint {
   index = (index + count - start) % count;
   const width = BigInt(count);
   return capacity / width + (BigInt(index) < capacity % width ? 1n : 0n);
@@ -379,7 +378,8 @@ export class ShardBudget {
     const fairHold = snapshots.some(s => s.now < latestCharge) ? latestCharge : undefined;
     const concurrent = parallel && !blocked && snapshots.every(s => s.ready);
     const offsets = changes.map(({ params }) =>
-      this.rotate && (params.capacity || params.config?.capacity) ? origin(params, all.length) : 0);
+      this.rotate && (params.capacity || params.config?.capacity)
+        ? origin(params.key === undefined ? 'n:' + params.lane + ':' + params.name : 'q' + params.key, all.length) : 0);
     const adjustments = blocked ? [] : plan(change, snapshots, instant, offsets);
     const apply = async (i: number) => {
       const local = (op: string, args: Change['params'], index = 0) => {

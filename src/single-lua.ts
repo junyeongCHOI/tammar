@@ -186,6 +186,8 @@ if id then
         forgetShared(f,previous,id,history)
         history=nil
     elseif not row then
+        -- A delete must come first to acknowledge over maxmemory.
+        call('HDEL',f,'')
         call('HSET',f,previous,'+'..slot,'a'..id,history..slot..ARGV[2])
     end
 elseif ack then call('HDEL',f,previous,string.sub(ack,28,63)) end

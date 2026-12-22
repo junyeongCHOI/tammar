@@ -216,8 +216,8 @@ if string.sub(op,1,2)=='l:' then
       end
     end
     if p.validateOnly or not added then return mask end
-    wake(LB,L,LR,dead)
     local seq=string.format('%016.0f',call('HINCRBY',L,'order',1))
+    wake(LB,L,LR,dead)
     if fixed then call('HSET',L,fixed.d,fixed.sig,'n:'..fixed.d,n) end
     local positions={}
     for first=1,n,256 do

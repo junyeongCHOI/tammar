@@ -1,8 +1,8 @@
 import { FramePool, type FrameBudget } from './frame-pool.js';
 import type { LaneId } from './lane.js';
-import { finishFrames, mixedTimes, packedByteLimit, validateMask, type AutoBatchOptions, type Batch } from './auto-batch.js';
+import { finishFrames, mixedTimes, packedByteLimit, selectRows, validateMask, type AutoBatchOptions, type Batch } from './auto-batch.js';
 import { unpackBodies } from './arrays.js';
-import { packEventBatch } from './events.js';
+import { dueOrder } from './schedule.js';
 
 type Call = { resolve(n: number): void; reject(error: unknown): void; added: number; failure?: unknown; writes?: Error[] };
 type Slice = { call: Call; end: number; due: number };
@@ -10,6 +10,8 @@ interface Stream extends Batch {
   size: number;
   cuts?: number[];
   tail?: number;
+  /** Submission order of the scheduled rows, if several calls had to be sorted together. */
+  order?: number[];
 }
 interface Part extends Stream {
   later?: Stream;
@@ -37,6 +39,8 @@ function required(stream: Stream | undefined, n: number, bytes: number) {
 function finish(stream: Stream, storage: Buffer[]) {
   storage.push(stream.bodies);
   finishFrames(stream);
+  const order = stream.timestamps && dueOrder(stream.timestamps);
+  if (order) Object.assign(stream, selectRows(stream, order), { order });
 }
 
 // Join metadata only. Each mode was written directly into its outgoing frames.
@@ -54,8 +58,21 @@ function seal(part: Part, storage: Buffer[]) {
     part.frames = frames;
     part.timestamps = mixedTimes(part.ids.length, due.timestamps!);
     part.ids.push(...due.ids);
+    part.order = due.order;
   }
   part.later = undefined;
+}
+
+// Name the submitting call of each row, in the order of the sealed frames.
+function callers({ slices, order }: Part): Call[] {
+  const now: Call[] = [], due: Call[] = [];
+  for (const { call, end, due: last } of slices) {
+    while (now.length < end) now.push(call);
+    while (due.length < last) due.push(call);
+  }
+  if (!order) return now.concat(due);
+  // A window of scheduled calls alone keeps its rows in the first stream.
+  return due.length ? now.concat(order.map(i => due[i])) : order.map(i => now[i]);
 }
 
 // A window groups compatible requests. Each shard keeps the original response boundaries.
@@ -99,7 +116,7 @@ export class BulkBatcher {
   }
 
   push(lane: LaneId, ttl: number | null, ids: string[], types: string[] | string, times: number[] | undefined,
-       payloads: Buffer[], groups: Map<number, number[]>): Promise<number> | undefined {
+       payloads: Buffer[], groups: Map<number, number[]>, requiredGroups?: string[]): Promise<number> | undefined {
     const commonType = typeof types === 'string' ? types : types[0];
     if (Array.isArray(types) && types.some(t => t !== commonType)) return;
     // Compute sizes while classifying schedules, before mutating a pending window.
@@ -136,7 +153,9 @@ export class BulkBatcher {
     const charge = bytes + ids.length * (64 + commonType.length);
     // Oversize explicit calls retain their original immediate execution path.
     if (charge > this.maxPendingBytes || ids.length > this.maxPending) return;
-    const key = lane + '/' + (ttl ?? '') + '/' + commonType + '/' + (mixed ? 'mixed' : bucket ?? '');
+    // A missing group must not refuse a caller that never required it.
+    const key = lane + '/' + (ttl ?? '') + '/' + commonType + '/' + (mixed ? 'mixed' : bucket ?? '') +
+      (requiredGroups ? '\0' + requiredGroups.join('\0') : '');
     let w = this.windows.get(key);
     if (this.pending + ids.length > this.maxPending || this.pendingBytes + charge > this.maxPendingBytes) {
       this.dispatchAll();
@@ -186,17 +205,20 @@ export class BulkBatcher {
         let part = window.parts.get(shard);
         const due = mixed ? this.dueCounts[shard] : 0;
         if (!part) {
-          part = { kind: 'event', lane, ttl, ids: [], commonType, timestamps: !mixed && times ? [] : undefined,
-            bodies: EMPTY, size: 0, slices: [] };
+          part = { kind: 'event', lane, ttl, ids: [], commonType, requiredGroups,
+            timestamps: !mixed && times ? [] : undefined, bodies: EMPTY, size: 0, slices: [] };
           window.parts.set(shard, part);
         }
         if (due) {
-          const later = part.later ??= { kind: 'event', lane, ttl, ids: [], commonType, timestamps: [], bodies: EMPTY, size: 0 };
+          const later = part.later ??= { kind: 'event', lane, ttl, ids: [], commonType, requiredGroups,
+            timestamps: [], bodies: EMPTY, size: 0 };
           this.reserve(window, later, due, this.dueSizes[shard], true);
         }
         if (indices.length > due) this.reserve(window, part, indices.length - due, this.sizes[shard], mixed);
-        for (let j = 0; j < indices.length; j++) {
-          const i = indices[j];
+        // Write the rows of a call in due-time order, so a window of one call needs no second copy.
+        const rows = times && dueOrder(times, indices) || indices;
+        for (let j = 0; j < rows.length; j++) {
+          const i = rows[j];
           const stream = due && times![i] !== undefined ? part.later! : part;
           const payload = payloads[i];
           const n = stream.ids.length;
@@ -339,12 +361,7 @@ export class BulkBatcher {
     try {
       const mask = await this.commit(part);
       validateMask(mask, part.ids.length);
-      const offset = part.slices.at(-1)!.end;
-      let start = 0, later = 0;
-      for (const { call, end, due } of part.slices) {
-        for (; start < end; start++) if (mask[start]) call.added++;
-        for (; later < due; later++) if (mask[offset + later]) call.added++;
-      }
+      for (const [i, call] of callers(part).entries()) if (mask[i]) call.added++;
     } catch (error) {
       const failure = new Error('Request failed on shard ' + shard, { cause: error });
       for (const { call } of part.slices) (call.writes ??= []).push(failure);
@@ -355,17 +372,13 @@ export class BulkBatcher {
     const requests = new Map(w.calls.map((call) => [call, new Map<number, Batch>()]));
     for (const [shard, part] of w.parts) {
       const bodies = (part.frames ?? [part.bodies]).flatMap((data) => unpackBodies(data));
-      const offset = part.slices.at(-1)!.end;
-      let start = 0, later = 0;
-      for (const { call, end, due } of part.slices) {
-        const slice = <T>(values: T[]) => values.slice(start, end).concat(values.slice(offset + later, offset + due));
-        const now = bodies.slice(start, end);
-        const scheduled = due > later ? bodies.slice(offset + later, offset + due) : undefined;
-        requests.get(call)!.set(shard, packEventBatch(part.lane, part.ttl, slice(part.ids), part.commonType!,
-          part.timestamps && slice(part.timestamps), now.length ? now : scheduled!, now.length ? scheduled : undefined, true));
-        start = end;
-        later = due;
+      const rows = new Map<Call, number[]>();
+      for (const [i, call] of callers(part).entries()) {
+        const own = rows.get(call);
+        if (own) own.push(i);
+        else rows.set(call, [i]);
       }
+      for (const [call, indexes] of rows) requests.get(call)!.set(shard, selectRows(part, indexes, bodies));
     }
     for (const [call, parts] of requests) {
       try { call.added = await this.original(parts); }

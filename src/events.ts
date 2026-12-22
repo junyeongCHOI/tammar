@@ -1,12 +1,13 @@
 import { millis } from './types.js';
 import type { BulkBatcher } from './bulk.js';
-import type { Batch } from './auto-batch.js';
+import type { Batch, Section } from './auto-batch.js';
 import { owner, partition, routeId } from './shard-data.js';
 import type { PayloadCodec } from './codec.js';
 import { bodyFrames, byteaArray, FRAME_LIMIT, normalizedUuid, reserveFrames } from './arrays.js';
 import type { FramePool } from './frame-pool.js';
 import { rateParams } from './groups.js';
 import { laneParam, type LaneId } from './lane.js';
+import { dueOrder } from './schedule.js';
 
 export const MAX_READY_PAGES = 32;
 export const PAGE_FRAMES = 96;
@@ -261,6 +262,11 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
       times[i] = millis(at);
     }
   }
+  // One type needs one list. Only a mixed batch carries requirements by type.
+  if (requiredByType && !types) {
+    requiredGroups = [...new Set([...requiredGroups ?? [], ...requiredByType.get(firstType)!])].sort();
+    requiredByType = undefined;
+  }
   return { ids, firstType, types, payloads, times, bytes, width, requiredGroups, requiredByType,
     groups: groups && groups.size > 1 ? groups : undefined };
 }
@@ -279,29 +285,35 @@ export function eventBatch(
   let { types } = input;
   const length = ids.length;
   const groups = input.width === shards ? input.groups : shards > 1 && partition(ids, (id) => owner(id, shards));
-  if (groups && bulk && !types && !input.requiredGroups && !input.requiredByType) {
-    const joined = bulk.push(lane, ttl, ids, firstType, times, payloads, groups);
+  if (groups && bulk && !types) {
+    const joined = bulk.push(lane, ttl, ids, firstType, times, payloads, groups, input.requiredGroups);
     if (joined) return joined;
   }
 
   if (!pack) types ??= new Array<string>(length).fill(firstType);
   const snapshot = (indices?: number[]): Batch => {
+    let requiredGroups = input.requiredGroups;
+    let kind: string[] | string = firstType;
+    if (types) {
+      const first = types[indices?.[0] ?? 0];
+      const rows = indices ?? [...types.keys()];
+      if (pack && rows.some(i => types![i] !== first))
+        return packTypes(lane, ttl, ids, types, times, payloads, rows, requiredGroups, input.requiredByType);
+      kind = pack ? first : indices ? indices.map(i => types![i]) : types;
+      const names = pack && input.requiredByType?.get(first);
+      if (names) requiredGroups = [...new Set([...requiredGroups ?? [], ...names])].sort();
+    }
     const n = indices?.length ?? length;
     let immediate = 0;
     if (pack && times) {
-      const first = types?.[indices?.[0] ?? 0];
-      for (let j = 0; j < n; j++) {
-        const i = indices ? indices[j] : j;
-        if (types && types[i] !== first) { immediate = 0; break; }
-        if (times[i] === undefined) immediate++;
-      }
+      for (let j = 0; j < n; j++) if (times[indices ? indices[j] : j] === undefined) immediate++;
+      indices = dueOrder(times, indices) ?? indices;
     }
     const mixed = immediate > 0 && immediate < n;
-    let keys = ids, kinds = types, rows = payloads, timestamps = times;
+    let keys = ids, rows = payloads, timestamps = times;
     const later = mixed ? new Array<Buffer>(n - immediate) : undefined;
     if (indices || mixed) {
       keys = new Array<string>(n);
-      if (types) kinds = new Array<string>(n);
       rows = new Array<Buffer>(mixed ? immediate : n);
       timestamps = times && new Array<number>(n);
       // Route once, keeping the order within each mode and a single shard ID check.
@@ -316,15 +328,14 @@ export function eventBatch(
           rows[slot] = payloads[i];
         }
         keys[slot] = ids[i];
-        if (types) kinds![slot] = types[i];
         if (timestamps) timestamps[slot] = times![i];
       }
     }
-    const envelopes = pool && pack && !indices && !later && !types && n > 64
+    const envelopes = pool && pack && !groups && !later && n > 64
       ? reserveFrames(pool, n, input.bytes) : undefined;
-    const batch = packEventBatch(lane, ttl, keys, kinds ?? firstType, timestamps, rows, later, pack, input.bytes, envelopes);
-    if (input.requiredGroups) batch.requiredGroups = input.requiredGroups;
-    if (input.requiredByType) batch.requiredByType = input.requiredByType;
+    const batch = packEventBatch(lane, ttl, keys, kind, timestamps, rows, later, pack, input.bytes, envelopes);
+    if (requiredGroups) batch.requiredGroups = requiredGroups;
+    if (!pack && input.requiredByType) batch.requiredByType = input.requiredByType;
     return batch;
   };
   if (!groups) return snapshot();
@@ -333,7 +344,36 @@ export function eventBatch(
   return parts;
 }
 
-export function packEventBatch(
+// Give each type its own frames, immediate ones first. One command can still store them all.
+export function packTypes(
+  lane: LaneId, ttl: number | null, ids: string[], types: string[], times: number[] | undefined, payloads: Buffer[],
+  indices: number[], requiredGroups?: string[], requiredByType?: Map<string, Set<string>>
+): Batch {
+  const byType = new Map<string, number[]>();
+  for (const i of indices) {
+    const rows = byType.get(types[i]);
+    if (rows) rows.push(i);
+    else byType.set(types[i], [i]);
+  }
+  const frames: Buffer[] = [], order: number[] = [], sections: Section[] = [];
+  for (const [type, rows] of byType) {
+    const first = order.length, start = frames.length;
+    const now = times ? rows.filter(i => times[i] === undefined) : rows;
+    const later = times && now.length < rows.length ? rows.filter(i => times[i] !== undefined) : [];
+    if (now.length) frames.push(...bodyFrames(now.map(i => payloads[i])));
+    const immediate = later.length ? frames.length : start;
+    if (later.length) {
+      const due = dueOrder(times!, later) ?? later;
+      frames.push(...bodyFrames(due.map(i => payloads[i])));
+      order.push(...now, ...due);
+    } else order.push(...now);
+    sections.push({ type, first, immediate, end: frames.length });
+  }
+  return { kind: 'event', lane, ttl, ids: order.map(i => ids[i]), types: order.map(i => types[i]),
+    timestamps: times && order.map(i => times[i]), bodies: frames[0], frames, sections, requiredGroups, requiredByType };
+}
+
+function packEventBatch(
   lane: LaneId, ttl: number | null, ids: string[], types: string[] | string, timestamps: number[] | undefined,
   rows: Buffer[], later: Buffer[] | undefined, pack: boolean, bytes = rows.reduce((n, row) => n + row.length, 0),
   envelopes?: Buffer

@@ -10,7 +10,7 @@ var ErrCapacity = errors.New("tammar: publication capacity exceeded")
 
 type compression struct {
 	threshold, savings, limit, level int
-	custom                           func() *zstd.Encoder
+	custom                           *sync.Pool
 }
 
 func (q *DistributedClient) configureLimits() error {
@@ -35,14 +35,7 @@ func (q *DistributedClient) configureLimits() error {
 		return errInvalid
 	}
 	if c.level != 1 {
-		level := zstd.EncoderLevelFromZstd(c.level)
-		c.custom = sync.OnceValue(func() *zstd.Encoder {
-			enc, e := zstd.NewWriter(nil, zstd.WithEncoderLevel(level), zstd.WithEncoderConcurrency(1), zstd.WithSingleSegment(true), zstd.WithEncoderCRC(true), zstd.WithWindowSize(1<<20))
-			if e != nil {
-				panic(e)
-			}
-			return enc
-		})
+		c.custom = encoderPool(zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(c.level)))
 	}
 	return nil
 }

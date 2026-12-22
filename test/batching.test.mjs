@@ -8,6 +8,7 @@ import { FRAME_LIMIT, unpackBodies } from '../dist/arrays.js'
 import { Engine, UnknownOutcomeError } from '../dist/engine.js'
 import { claimedBlock } from '../dist/event-block.js'
 import { Queue } from '../dist/index.js'
+import { dueOrder } from '../dist/schedule.js'
 import { shardIndex } from '../dist/shard-data.js'
 
 const hex = n => (n >>> 0).toString(16).padStart(8, '0')
@@ -42,8 +43,9 @@ test('plain publishes keep their wire shape and group requirements share one com
   await q.flush()
   assert.deepEqual(await Promise.all(writes), [true, true, true, true])
   assert.deepEqual(calls.slice(3).map(([op, args]) => [op, args.requiredGroups]), [
-    ['e:pack', ['a', 'b']], ['e:publish', undefined], ['e:publish', ['a']]
+    ['e:pack', ['a', 'b']], ['e:publish', undefined]
   ])
+  assert.deepEqual(calls[4][1].items.map(item => item.slice(8)), [[false, false], [['a'], false]])
   calls.length = 0
   batch[511].requiredGroups = ['b']
   await q.publishEvents(1, batch, { requiredGroups: ['a'], ttlMs: 100 })
@@ -194,6 +196,210 @@ test('mixed shard conflicts retry each original call with its own immediate and 
   assert.deepEqual(retries, [1, 2].map(n => [
     [uuid(2 * n), undefined, n], [uuid(0), 0, 0], [uuid(2 * n + 1), n, 10 + n]
   ]))
+})
+
+test('a conflicting ID rejects only its own call in an automatic batch', async () => {
+  const stored = new Map()
+  let lost
+  const batcher = new AutoBatcher({ maxItems: 512, adaptive: true }, async batch => {
+    const bodies = (batch.frames ?? [batch.bodies]).flatMap(frame => unpackBodies(frame, true))
+    assert.equal(bodies.length, batch.ids.length)
+    if (batch.ids.includes(uuid(77))) throw new Error('ERR conflicting event ID')
+    if (batch.ids.includes(lost)) throw new Error('lost reply')
+    return batch.ids.map((id, i) => {
+      assert.equal(stored.has(id), false)
+      stored.set(id, [bodies[i][0], batch.timestamps?.[i]])
+      return true
+    })
+  }, true)
+  const push = i => batcher.push('event', 1, uuid(i), Buffer.of(i), new Date(i), null, 'job')
+  const results = Promise.allSettled(Array.from({ length: 200 }, (_, i) => push(i)))
+  await assert.rejects(batcher.flush(), /Automatic batch failed/)
+  for (const [i, result] of (await results).entries()) {
+    if (i === 77) assert.match(result.reason.message, /conflicting event ID/)
+    else assert.equal(result.value, true)
+  }
+  assert.equal(stored.size, 199)
+  for (const [i, at] of stored.values()) assert.equal(i, at)
+
+  // Only a refusal proves that nothing was written. An unconfirmed part is never sent again.
+  stored.clear()
+  lost = uuid(78)
+  const partial = await Promise.allSettled(Array.from({ length: 80 }, (_, i) => push(i)))
+  await batcher.close().catch(() => {})
+  assert.equal(partial[0].value, true)
+  assert.match(partial[77].reason.message, /conflicting event ID/)
+  assert.match(partial[78].reason.message, /lost reply/)
+  assert.equal(partial.filter(result => result.value).length, stored.size)
+})
+
+test('events alone in their window share commands and keep their own terms and results', async () => {
+  const batches = []
+  let refuse
+  const batcher = new AutoBatcher({ maxItems: 32, maxWaitMs: 50 }, async batch => {
+    const bodies = (batch.frames ?? [batch.bodies]).flatMap(frame => unpackBodies(frame, true))
+    batches.push(batch.ids.length)
+    if (refuse && batch.ids.includes(uuid(5))) throw refuse
+    return batch.ids.map((id, i) => {
+      const n = bodies[i].readUInt32BE()
+      assert.equal(id, uuid(n))
+      const { ttl, requiredGroups } = batch.each?.[i] ?? batch
+      assert.equal(ttl, n % 3 ? 1000 + n : null)
+      assert.deepEqual(requiredGroups, n % 2 ? ['g' + n] : undefined)
+      assert.equal(batch.commonType ?? batch.types[i], 'job.' + n)
+      assert.equal(batch.timestamps?.[i] ?? batch.dates?.[i]?.getTime(), n % 5 ? undefined : n)
+      return n % 7 > 0
+    })
+  }, true)
+  const publish = async count => {
+    batches.length = 0
+    const tasks = Array.from({ length: count }, (_, n) => {
+      const body = Buffer.alloc(4)
+      body.writeUInt32BE(n)
+      return batcher.push('event', 1, uuid(n), body, n % 5 ? null : new Date(n), n % 3 ? 1000 + n : null, 'job.' + n, n,
+        n % 2 ? ['g' + n] : undefined)
+    })
+    await batcher.flush().catch(() => {})
+    return Promise.allSettled(tasks)
+  }
+  assert.deepEqual((await publish(100)).map(result => result.value), Array.from({ length: 100 }, (_, n) => n % 7 > 0))
+  assert.deepEqual(batches, [32, 32, 32, 4])
+
+  // A refusal wrote nothing. Find the event at fault without failing its neighbors.
+  for (const message of ['conflicting event ID', 'no subscriber for event type', 'required consumer group missing or not subscribed']) {
+    refuse = new Error('ERR ' + message)
+    const results = await publish(8)
+    assert.deepEqual(batches, [8, ...Array(8).fill(1)])
+    assert.equal(results[5].reason, refuse)
+    assert.deepEqual(results.toSpliced(5, 1).map(result => result.value), [false, true, true, true, true, true, false])
+  }
+  refuse = new Error('lost reply')
+  assert.ok((await publish(8)).every(result => result.reason === refuse))
+  assert.deepEqual(batches, [8])
+})
+
+test('a paired immediate and scheduled window is sent once, on flush and on the timer', async () => {
+  for (const flush of [true, false]) {
+    const admission = new Admission({ maxPending: 8, maxPendingBytes: 64 })
+    const sent = []
+    const batcher = new AutoBatcher({ maxWaitMs: 5 }, async batch => {
+      sent.push(batch.ids.slice())
+      return batch.ids.map(() => true)
+    }, true, 1, admission, undefined, true, 25)
+    const now = Date.now()
+    // The first pair shares a type. The others find no partner in the same pass.
+    const tasks = [
+      batcher.push('event', 1, uuid(0), Buffer.of(0), null, null, 'job'),
+      batcher.push('event', 1, uuid(1), Buffer.of(1), new Date(now), null, 'job'),
+      batcher.push('event', 1, uuid(2), Buffer.of(2), new Date(now), null, 'other'),
+      batcher.push('event', 1, uuid(3), Buffer.of(3), null, 1000, 'job')
+    ]
+    if (flush) await batcher.flush()
+    assert.deepEqual(await Promise.all(tasks), [true, true, true, true])
+    await batcher.flush()
+    assert.deepEqual(sent, [[uuid(0), uuid(1)], [uuid(2)], [uuid(3)]])
+    // Every reservation is returned exactly once.
+    admission.reserve(8, 64)
+    assert.throws(() => admission.reserve(1, 0), { code: 'TAMMAR_CAPACITY' })
+    admission.release(8, 64)
+    await batcher.close()
+  }
+})
+
+test('merged scheduled calls are framed by due time while each call keeps its own count and rows', async () => {
+  const batches = [], times = new Map(), own = new Map()
+  let conflict = false
+  const rows = batch => {
+    const bodies = (batch.frames ?? [batch.bodies]).flatMap(frame => unpackBodies(frame))
+    assert.equal(bodies.length, batch.ids.length)
+    return batch.ids.map((id, i) => {
+      const n = bodies[i].readUInt32BE()
+      assert.equal(id, uuid(n))
+      assert.equal(batch.timestamps?.[i], times.get(n))
+      return n
+    })
+  }
+  const bulk = new BulkBatcher({}, 2, async (batch, checking) => {
+    if (checking) {
+      batches.push(batch)
+      if (conflict) throw new Error('ERR conflicting event ID')
+    }
+    return rows(batch).map(n => n % 3 > 0)
+  }, async parts => {
+    const seen = [...parts.values()].flatMap(rows)
+    own.get(seen[0]).retried = seen.sort((a, b) => a - b)
+    return seen.length
+  })
+  // The calls cover the same minute in a different order. Rows of a large call are also out of order among themselves.
+  for (const [width, size] of [[8, 20], [2, 160]]) for (const immediate of [0, 1]) for (conflict of [false, true]) {
+    batches.length = 0
+    const calls = Array.from({ length: width }, (_, call) => {
+      const ids = Array.from({ length: size + 4 * immediate }, (_, i) => call * 1000 + i)
+      for (const [i, n] of ids.entries()) {
+        times.set(n, i < size ? 1700000000000 + (i * 7 + call * 13) % 40 * 1000 : undefined)
+        own.set(n, ids)
+      }
+      const body = n => { const data = Buffer.alloc(4); data.writeUInt32BE(n); return data }
+      ids.result = bulk.push(1, null, ids.map(n => uuid(n)), 'job', ids.map(n => times.get(n)), ids.map(body),
+        new Map([[0, ids.flatMap((_, i) => i % 2 ? [] : [i])], [1, ids.flatMap((_, i) => i % 2 ? [i] : [])]]))
+      return ids
+    })
+    bulk.dispatchAll()
+    for (const ids of calls) {
+      assert.equal(await ids.result, conflict ? ids.length : ids.filter(n => n % 3 > 0).length)
+      if (conflict) assert.deepEqual(ids.retried, [...ids])
+    }
+    assert.equal(batches.length, 2)
+    for (const batch of batches) {
+      const due = batch.timestamps.filter(at => at !== undefined)
+      assert.equal(due.length, width * size / 2)
+      assert.equal(batch.immediateFrames, immediate || undefined)
+      assert.deepEqual(due, due.toSorted((a, b) => a - b))
+    }
+  }
+})
+
+test('due ordering keeps every row and leaves ordered batches alone', () => {
+  for (const span of [67, 2 ** 22 - 3, 2 ** 22, 2 ** 42, 9e13]) {
+    const times = Array.from({ length: 1000 }, (_, i) => i % 9 ? Math.floor((i * 389 % 1000) / 999 * span) : undefined)
+    // Spans beyond 2^42 ms are ordered in steps of up to 23 ms.
+    const at = i => times[i] === undefined ? -1 : span > 2 ** 42 ? Math.floor(times[i] / (span / 2 ** 42)) : times[i]
+    for (const rows of [undefined, [...times.keys()].filter(i => i % 5)]) {
+      const order = dueOrder(times, rows)
+      assert.deepEqual(order, (rows ?? [...times.keys()]).toSorted((a, b) => at(a) - at(b) || a - b))
+      if (span <= 2 ** 42) assert.equal(dueOrder(order.map(i => times[i])), undefined)
+    }
+    assert.equal(dueOrder(times.slice(0, 72)), undefined)
+  }
+})
+
+test('bulk calls share a window only with the same required groups, also after a conflict', async () => {
+  for (const conflict of [false, true]) {
+    const checks = [], writes = [], retries = []
+    const bulk = new BulkBatcher({}, 2, async (batch, checking) => {
+      ;(checking ? checks : writes).push(batch.requiredGroups)
+      if (conflict && checking) throw new Error('ERR conflicting event ID')
+      return batch.ids.map(() => true)
+    }, async parts => {
+      let count = 0
+      for (const batch of parts.values()) {
+        retries.push(batch.requiredGroups)
+        count += batch.ids.length
+      }
+      return count
+    })
+    const push = (n, guard) => bulk.push(1, null, [uuid(2 * n), uuid(2 * n + 1)], 'job', undefined,
+      [Buffer.of(n), Buffer.of(n)], new Map([[0, [0]], [1, [1]]]), guard)
+    const tasks = [push(1, ['a', 'b']), push(2), push(3, ['a', 'b']), push(4), push(5, ['a'])]
+    bulk.close()
+    assert.deepEqual(await Promise.all(tasks), Array(5).fill(2))
+    const shared = [['a', 'b'], ['a', 'b'], undefined, undefined]
+    assert.deepEqual(checks, shared)
+    // A lone call checks and writes through the ordinary path.
+    assert.deepEqual(writes, conflict ? [] : shared)
+    assert.deepEqual(retries.sort(), conflict
+      ? [['a'], ['a'], ...Array(4).fill(['a', 'b']), ...Array(4).fill(undefined)] : [['a'], ['a']])
+  }
 })
 
 test('closing waits for accepted sends and releases shared capacity only after settlement', async () => {

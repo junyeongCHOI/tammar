@@ -9,12 +9,12 @@ from uuid import uuid4
 
 import orjson
 
-from . import _uuid, _MAX_TIME
+from . import _isolate, _resolve, _uuid, _MAX_TIME
 from ._codec import MAX_BYTES
 from ._pages import Handle
 from ._protocol import number, lane_id, flag
 from ._router import _seeds, scatter
-from ._workers import _call
+from ._workers import _call, _reason as _error_text, _settled
 
 _TIMEOUT = 900000
 
@@ -425,16 +425,16 @@ class BufferedLane:
 
     async def _send(self, batch):
         size = sum(item[3] for item in batch)
+
+        async def send(rows):
+            ids, bodies = [row[0] for row in rows], [row[1] for row in rows]
+            results = await self.q._put(self.lane, self.mode, ids, bodies, self.at, self.ttl)
+            if len(results) != len(rows):
+                raise RuntimeError("Invalid publish reply length")
+            return results
+
         try:
-            args = [item[0] for item in batch], [item[1] for item in batch]
-            results = await self.q._put(self.lane, self.mode, *args, self.at, self.ttl)
-            for (_, _, done, _), result in zip(batch, results, strict=True):
-                if not done.done():
-                    done.set_result(bool(result))
-        except Exception as error:
-            for _, _, done, _ in batch:
-                if not done.done():
-                    done.set_exception(error)
+            _resolve([item[2] for item in batch], await _isolate(send, batch))
         finally:
             self.q._count -= len(batch)
             self.q._bytes -= size
@@ -465,17 +465,24 @@ class BufferedLane:
         block = self.q._block(rows)
         failures, first = [], None
         loop = asyncio.get_running_loop()
+
+        def settle(count):
+            reasons = dict(failures)
+            return _settled(scatter(self.q._settle_block(block, k, reasons.get(k)) for k in range(count)))
+
         for index, (uid, body) in enumerate(zip(block["eventIds"], block["payloads"])):
             if loop.time() >= clock + block["ackDueAt"] / 1000:
-                reasons = dict(failures)
-                await scatter(self.q._settle_block(block, k, reasons.get(k)) for k in range(index))
+                await settle(index)
                 raise TimeoutError("Buffered delivery lease expired")
             try:
                 await _call(handler, uid, body)
+            except asyncio.CancelledError:
+                await settle(index)
+                raise
             except Exception as error:
                 first = first or error
-                failures.append([index, str(error).replace("\0", "").strip()[:512] or "Handler failed"])
-        if not await self.q._settle_block(block, failures=failures):
+                failures.append([index, _error_text(error, "Handler failed")])
+        if not await _settled(self.q._settle_block(block, failures=failures)):
             raise RuntimeError("Buffered settlement rejected")
         if first:
             raise RuntimeError("Buffered processing failed") from first

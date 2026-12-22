@@ -145,12 +145,14 @@ const ETAG = /^"[^"\r\n]+"$/;
 const WRITE_ATTEMPTS = 3;
 const zip = promisify(gzip);
 
-let commands: Promise<S3Commands> | undefined;
-function s3Commands(): Promise<S3Commands> {
-  const dependency = '@aws-sdk/client-s3';
-  return commands ??= import(dependency).catch((cause: unknown) => {
+// A literal name inside a try block lets bundlers include the optional package, or leave it out if it is absent.
+async function s3Commands(): Promise<S3Commands> {
+  try {
+    // @ts-ignore The package may be absent.
+    return await import('@aws-sdk/client-s3');
+  } catch (cause) {
     throw new Error('S3 archives require @aws-sdk/client-s3 ^3.1000.0', { cause });
-  });
+  }
 }
 
 function sha256(bytes: Buffer): string {

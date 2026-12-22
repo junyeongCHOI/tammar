@@ -13,6 +13,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Cluster, Redis, type RedisOptions } from 'ioredis';
 import { CommandDeadlines, EventCommand, Pipeline, template } from './wire.js';
 import { membership } from './assignment.js';
+import { repairScript } from './shard-repair.js';
+import { dueKeys, dueProbe } from './due-probe.js';
 import { controlLua, appliedLua } from './shard-control.js';
 import { groupBudgetLua, groupLua } from './group-script.js';
 import { legacyLua } from './legacy-lua.js';
@@ -29,6 +31,12 @@ export class UnknownOutcomeError extends Error {
 }
 
 class BeforeDispatchError extends Error {}
+
+/** The server refused the call before any effect because the shard has no configuration. */
+export const LOST_SHARD = 'ERR missing shard configuration';
+export function lostShard(error: unknown) {
+  return error instanceof Error && error.message === LOST_SHARD;
+}
 
 // Internal only. No command was sent, so the router can settle on the old owner.
 export const assignmentLost = Symbol('assignmentLost');
@@ -80,7 +88,9 @@ class DurableRedis extends Redis {
 }
 
 function online(client: Redis | Cluster) {
-  return client.status === 'ready' && (!(client instanceof DurableRedis) || client.verified === client.stream);
+  if (client.status !== 'ready') return false;
+  if (client instanceof Cluster) return client.nodes('master').length > 0;
+  return !(client instanceof DurableRedis) || client.verified === client.stream;
 }
 
 // Share one handshake and durability check per socket.
@@ -92,7 +102,7 @@ function connected(client: Redis | Cluster, ms: number) {
     const timer = setTimeout(() => finish(new BeforeDispatchError('Valkey connection timed out before dispatch')), ms);
     function finish(error?: Error) {
       clearTimeout(timer);
-      client.off('ready', online);
+      client.off('ready', check);
       client.off('end', ended);
       if (error) {
         redact(error);
@@ -100,15 +110,23 @@ function connected(client: Redis | Cluster, ms: number) {
           new BeforeDispatchError('Valkey connection failed before dispatch', { cause: error }));
       } else resolve();
     }
-    const online = () => {
+    const check = () => {
       if (client instanceof DurableRedis) void client.verify().then(() => finish(), finish);
-      else finish();
+      else if (online(client)) finish();
+      else if (client instanceof Cluster) {
+        // The driver forgets a primary when its socket closes, and would run scripts on a replica.
+        // Ask the remaining nodes for the current primary, or start again from the configured endpoint.
+        client.refreshSlotsCache(() => {
+          if (online(client)) finish();
+          else if (client.status === 'ready') client.disconnect(true);
+        });
+      }
     };
     const ended = () => finish(new BeforeDispatchError('Valkey connection closed before dispatch'));
-    if (client.status === 'ready') return online();
-    client.once('ready', online);
+    client.on('ready', check);
     client.once('end', ended);
-    if (client.status === 'wait' || client.status === 'end') client.connect().catch(finish);
+    if (client.status === 'ready') check();
+    else if (client.status === 'wait' || client.status === 'end') client.connect().catch(finish);
   }).finally(() => connecting.delete(client));
   connecting.set(client, ready);
   return ready;
@@ -141,8 +159,9 @@ function failed(client: Redis | Cluster, error: unknown, key?: string, op?: stri
     }
   }
   if (!op || error instanceof BeforeDispatchError) throw error;
-  if (error instanceof Error && error.name === 'ReplyError' && !/user_script:|Error running script/.test(error.message))
-    throw error;
+  // A script refused over maxmemory has written nothing. Any other script error can follow a write.
+  if (error instanceof Error && error.name === 'ReplyError' &&
+      (error.message.startsWith('OOM ') || !/user_script:|Error running script/.test(error.message))) throw error;
   throw new UnknownOutcomeError(op, error);
 }
 
@@ -213,9 +232,21 @@ events=events or due(t) or due(h)
 if layout and idle(gt,lt,lr) then return events and 1 or 0 end
 return (events and 1 or 0)+(due(gt) and 2 or 0)+((due(lt) or due(lr)) and 4 or 0)
 `;
+// With nothing due, also report the wait until the next timer. Finished IDs can expire late.
 const deadlineText = `local call=redis.call
 local expected=ARGV[2]~='' and ARGV[2]
-${clock}${checkDeadlines}`;
+${clock}
+local function check()
+${checkDeadlines}
+end
+local due=check()
+if due>0 then return {due} end
+local soon=call('HGET',KEYS[8],'p') and tonumber(call('HGET',KEYS[8],'end'))
+for _,i in ipairs({3,5,6}) do
+    local at=tonumber(call('ZRANGEBYSCORE',KEYS[i],'('..now,'+inf','WITHSCORES','LIMIT',0,1)[2])
+    if at and (not soon or at<soon) then soon=at end
+end
+return {0,soon and soon-now}`;
 const deadlineScript = { text: deadlineText, sha: createHash('sha1').update(deadlineText).digest('hex') };
 
 const common = String.raw`
@@ -241,6 +272,11 @@ if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.b
         if #dueTimers==0 and #dueHistory==0 then return 0 end
     end
 end
+-- Over maxmemory, Valkey refuses a script's first growing write but none after another write.
+-- A no-op delete lets everything except publication run, so consumers can drain a full server.
+if op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
+    redis.pcall('HDEL',S,'')
+end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
 local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
@@ -255,7 +291,6 @@ local publishEpoch,verifiedLane
 const commonHelpers = String.raw`
 local function wake(bodies,state,history,dead,knownSize)
     if (knownSize or call('HLEN',bodies))>0 then return end
-    if op=='e:pack' and not p.separate and call('HLEN',S)==0 then call('HSET',S,'#bin',2) end
     call('PERSIST',state)
     call('PERSIST',history)
     if dead then call('PERSIST',dead) end
@@ -349,6 +384,8 @@ function connect(options: ConnectionOptions): Redis | Cluster {
     enableAutoPipelining: false,
     lazyConnect: true,
     enableReadyCheck: false,
+    // A socket that closes during CLIENT SETINFO leaves the driver ready without a connection.
+    disableClientInfo: true,
   };
   if (options.requireAof !== undefined && typeof options.requireAof !== 'boolean')
     throw new TypeError('Expected a boolean requireAof');
@@ -586,6 +623,7 @@ export class Engine {
   private readonly oneHeaders = Array.from({ length: oneScripts.length }, () => new Map<string, ReturnType<typeof singleTemplate>>());
   private readonly eventKeys: string[];
   private readonly deadlineKeys: string[];
+  private readonly dueKeys: string[];
   private readonly controlKeys: string[];
   private readonly prefix: string;
   private readonly client: BinaryClient;
@@ -658,6 +696,7 @@ export class Engine {
     this.suffix = options.readyFanout ? [this.prefix + 'dueLanes', ...this.fifo] : this.fifo;
     this.keys = fixed.map((k) => this.prefix + k);
     this.deadlineKeys = deadlineNames.map(k => this.prefix + k);
+    this.dueKeys = dueKeys.map(k => this.prefix + k);
     this.controlKeys = this.keys.concat(this.suffix);
     this.eventKeys = this.keys.slice(0, eventKeys.length).concat(this.suffix);
     const open = () => {
@@ -689,7 +728,7 @@ export class Engine {
       await c.ping().catch((e) => failed(c, e));
     }));
     const servers = this.client instanceof Cluster ? this.client.nodes('master') : [this.client];
-    const scripts = [...(this.placement ? partitioned : [events, legacy]), ...oneScripts, deadlineScript];
+    const scripts = [...(this.placement ? partitioned : [events, legacy]), ...oneScripts, deadlineScript, ...(this.placement ? [dueProbe] : [])];
     await Promise.all(servers.map(async (c) => {
       const exists = await c.script('EXISTS', ...scripts.map((s) => s.sha))
         .catch((e) => failed(c, e)) as number[];
@@ -706,47 +745,56 @@ export class Engine {
     }));
   }
 
-  async membership(key: string, member: string, lease: number, count: number): Promise<string> {
+  private async evaluate({ text, sha }: { text: string; sha: string }, op: string, keys: string[], args: (string | Buffer)[]) {
     if (!online(this.client)) await connected(this.client, this.timeout);
-    const live = this.prefix + key;
-    const args = [live, live + ':plan', member, String(lease), String(count)];
     try {
-      return await this.client.evalsha(membership.sha, 2, ...args) as string;
+      return await this.client.evalshaBuffer(sha, keys.length, ...keys, ...args);
     } catch (err) {
-      if (!(err instanceof Error) || !err.message.startsWith('NOSCRIPT ')) failed(this.client, err, live, 'membership');
-      return await this.client.eval(membership.text, 2, ...args)
-        .catch((e) => failed(this.client, e, live, 'membership')) as string;
+      if (!(err instanceof Error) || !err.message.startsWith('NOSCRIPT ')) failed(this.client, err, keys[0], op);
+      return await this.client.evalBuffer(text, keys.length, ...keys, ...args)
+        .catch((e) => failed(this.client, e, keys[0], op));
     }
   }
 
-  async manifest(key: string, phase?: 'start' | 'finish'): Promise<string | null> {
+  async membership(key: string, member: string, lease: number, count: number): Promise<string> {
+    const live = this.prefix + key;
+    return String(await this.evaluate(membership, 'membership', [live, live + ':plan'], [member, String(lease), String(count)]));
+  }
+
+  /** Read or rebuild the replicated configuration of this shard. */
+  configuration(...args: (string | Buffer)[]): Promise<any> {
+    return this.evaluate(repairScript, 'repair', [this.keys[4], this.keys[5], this.keys[13], this.keys[8]], args);
+  }
+
+  /** Whether a claim on this route may find work. A failed check leaves the answer to the claim. */
+  async mayClaim(route: string): Promise<boolean> {
+    return await this.evaluate(dueProbe, 'due', this.dueKeys, [this.placement!.layout, route]).catch(() => 1) !== 0;
+  }
+
+  /** Read the namespace's layout, storing the given value if there is none. */
+  async manifest(key: string, value?: string): Promise<string | null> {
     const layout = this.placement!.layout;
     if (!online(this.client)) await connected(this.client, this.timeout);
     const fail = (e: unknown) => failed(this.client, e, key, 'manifest');
-    if (phase === 'finish') {
-      if (!await this.client.set(key, layout, 'XX').catch(fail)) throw new Error('Missing shard manifest');
-      return layout;
-    }
-    let value: unknown;
-    if (phase === 'start') {
-      const replies = await this.client.pipeline().set(key, '+' + layout, 'NX').get(key).exec();
-      for (const [error] of replies ?? []) if (error) fail(error);
-      value = replies?.[1][1];
-    } else value = await this.client.get(key).catch(fail);
-    if (value !== null && value !== layout && value !== '+' + layout) throw new Error('Shard topology mismatch');
-    return value as string | null;
+    if (value !== undefined) await this.client.set(key, value, 'NX').catch(fail);
+    const found = await this.client.get(key).catch(fail) as string | null;
+    if (found !== null && found !== layout && found !== '+' + layout) throw new Error('Shard topology mismatch');
+    if (value === layout && found !== layout) await this.client.set(key, layout).catch(fail);
+    return found;
   }
 
-  async revision(create = false) {
+  /** The shard's configuration state. Undefined when the shard has none. */
+  async revision() {
     const layout = this.placement!.layout;
     const key = this.keys[4];
     if (!online(this.client)) await connected(this.client, this.timeout);
-    const fail = (e: unknown) => failed(this.client, e, key, 'revision');
-    if (create) await this.client.hsetnx(key, '#gate', layout).catch(fail);
-    const [gate, done, seq, request] = await this.client.hmget(key, '#gate', '#done', '#seq', '#request').catch(fail);
-    if (!gate) throw new Error('Missing shard configuration');
+    const [gate, done, seq, request, ticket, applied] = await this.client
+      .hmget(key, '#gate', '#done', '#seq', '#request', '#ticket', '#applied')
+      .catch((e: unknown) => failed(this.client, e, key, 'revision'));
+    if (!gate) return;
     if (gate !== layout && !/^\d+$/.test(gate)) throw new Error('Shard topology mismatch');
-    return { active: gate === layout, pending: !!request, done: done ?? '0', seq: seq ?? '0' };
+    return { active: gate === layout, pending: !!request, done: done ?? '0', seq: seq ?? '0',
+      latest: Math.max(Number(done), gate === layout ? 0 : Number(gate)), applied: Number(applied), ticket: Number(ticket) };
   }
 
   private header(mode: number, route: string) {
@@ -764,7 +812,11 @@ export class Engine {
   private prime(route: string, at: number | false) {
     const active = this.priming;
     if (active && active.route === route) return active.pending;
-    const pending = this.run('e:prime', { route, at }).finally(() => {
+    // Ordinary publication repairs a lost shard.
+    const pending = this.run('e:prime', { route, at }).catch(error => {
+      if (lostShard(error)) return 0;
+      throw error;
+    }).finally(() => {
       if (this.priming?.pending === pending) this.priming = undefined;
     });
     this.priming = { route, pending };
@@ -1166,11 +1218,16 @@ export class Engine {
   // Bits 1, 2 and 4 select consumer, group and legacy work respectively.
   // A failed read-only check must never prevent the independent sweeps.
   async maintenanceDue(): Promise<number> {
+    return (await this.deadline())[0];
+  }
+
+  /** The due work, or 0 and the milliseconds until the next known timer. */
+  async deadline(): Promise<[due: number, nextMs?: number]> {
     try {
-      const mask = await this.run('m:due', {});
-      if (Number.isInteger(mask) && mask >= 0 && mask <= 7) return mask;
+      const [mask, next] = await this.run('m:due', {});
+      if (Number.isInteger(mask) && mask >= 0 && mask <= 7) return [mask, next ?? undefined];
     } catch { /* Full sweeps report individual errors. */ }
-    return 7;
+    return [7];
   }
 
   run(op: string, params: object, bodies: Buffer[] = [], indexes: string[] = []): Promise<any> {

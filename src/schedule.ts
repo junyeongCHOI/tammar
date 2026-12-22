@@ -9,7 +9,7 @@ const millis = (date: number | Date) => typeof date === 'number' ? date : Date.p
 
 // Sort by exact due millisecond, preserving input order on ties. Each word
 // holds an 18-bit delta from the frame minimum and a 6-bit source index.
-export function compactSchedule(dates: number[] | (Date | null)[], groups: [string, number][], immediateFrames = 0) {
+export function compactSchedule(dates: number[] | (Date | null)[], groups: [string, number][]) {
   const schedule = Buffer.allocUnsafe(dates.length * 3);
   const mins = new Array<number>(groups.length);
   const maxes = new Array<number>(groups.length);
@@ -18,7 +18,7 @@ export function compactSchedule(dates: number[] | (Date | null)[], groups: [stri
     const n = groups[i][1];
     if (!Number.isInteger(n) || n < 1 || n > 64 || start + n > dates.length)
       throw new Error('Invalid schedule frame size');
-    if (i < immediateFrames) {
+    if (dates[start] == null) {
       immediate.copy(schedule, 3 * start, 0, 3 * n);
       mins[i] = maxes[i] = 0;
       start += n;
@@ -51,6 +51,39 @@ export function compactSchedule(dates: number[] | (Date | null)[], groups: [stri
   }
   if (start !== dates.length) throw new Error('Inconsistent schedule size');
   return { schedule, mins, maxes };
+}
+
+/**
+ * Order rows by due time, so a frame holds neighbors in time and a claim never reads far ahead.
+ * Immediate rows lead and ties keep their order. A single frame ranks its own schedule.
+ */
+export function dueOrder(times: (number | undefined)[], rows?: number[]): number[] | undefined {
+  const n = rows ? rows.length : times.length;
+  let low = Infinity, high = -Infinity, due = 0, ordered = true;
+  for (let j = 0; j < n; j++) {
+    const at = times[rows ? rows[j] : j];
+    if (at === undefined) continue;
+    if (at < low) low = at;
+    if (at < high) ordered = false;
+    else high = at;
+    due++;
+  }
+  if (ordered || due <= 64) return;
+  // Sort numbers, not rows. The low 10 bits hold the row and immediate rows count as zero.
+  // Beyond 2^42 ms the order is only approximate, so that a key stays a safe integer.
+  const unit = Math.max(1, (high - low) / 2 ** 42);
+  const keys = high - low < 2 ** 22 - 2 ? new Uint32Array(n) : new Float64Array(n);
+  for (let j = 0; j < n; j++) {
+    const at = times[rows ? rows[j] : j];
+    keys[j] = (at === undefined ? 0 : Math.floor((at - low) / unit) + 1) * 1024 + j;
+  }
+  keys.sort();
+  const order = new Array<number>(n);
+  for (let j = 0; j < n; j++) {
+    const row = keys[j] & 1023;
+    order[j] = rows ? rows[row] : row;
+  }
+  return order;
 }
 
 /** The caller checks the frame length and rank once per block. */

@@ -21,6 +21,15 @@ fn run(q: &mut Queue, mode: usize, args: &mut [Vec<u8>; 5]) -> Result<Reply> {
         mode != 0,
     )
 }
+/// The subscriptions and delivery mode that a compact call or a probe reads.
+pub(super) fn route(lane: i64, read: ReadOptions<'_>, groups: &[&str]) -> String {
+    format!(
+        "{}{lane}|{}|{}",
+        if groups.len() > 1 { "!" } else { "" },
+        read.scheduled as u8,
+        groups.join("\n")
+    )
+}
 fn unpack(q: &mut Queue, row: Vec<u8>, receipt: Uuid, scheduled: bool) -> Result<Delivery> {
     let n = *row.get(85).ok_or(INVALID)? as usize;
     if !(1..=128).contains(&n) || row.len() < 86 + n || !matches!(row[84], b'0' | b'1') {
@@ -77,6 +86,10 @@ impl DistributedQueue {
                 .is_some_and(|t| !(1_000_000_000_000..9_000_000_000_000).contains(&t))
             || e.payload.len() > q.codec.max
             || !check_kind(e.kind)
+            || self
+                .compact(q)
+                .offer_after
+                .is_some_and(|at| Instant::now() < at)
         {
             return Ok(None);
         }
@@ -132,7 +145,12 @@ impl DistributedQueue {
             }
         }
         match r {
-            Reply::Int(-1 | -2) => Ok(None),
+            Reply::Int(-1 | -2) => {
+                // A shard has one compact route. Mixed lanes or types would
+                // otherwise repeat both refusals before each publication.
+                self.compact(q).offer_after = Some(Instant::now() + Duration::from_millis(100));
+                Ok(None)
+            }
             Reply::Int(n) if n >= 0 => Ok(Some(n > 0)),
             _ => Err(INVALID.into()),
         }
@@ -146,7 +164,7 @@ impl DistributedQueue {
     ) -> Result<(usize, Vec<Delivery>)> {
         check_name(group)?;
         let settle = || self.settle(lane, group, std::iter::once(previous), Settlement::Turn);
-        if !self.fast() || previous.get_version_num() != 4 {
+        if !self.fast() {
             if settle()? != 1 {
                 return Ok((0, vec![]));
             }
@@ -156,32 +174,65 @@ impl DistributedQueue {
         // shard if this worker is eligible and that shard is next.
         let order = self.poll_order(read.read_shard, Some(read.scheduled))?;
         let owner = previous.as_bytes()[0] as usize % self.n();
+        let route = route(lane, read, &[group]);
+        let claim = |shard| self.claim_on(shard, lane, group, 1, read, false);
+        let rows = |found: Option<(Vec<Delivery>, i64)>| found.unwrap_or_default().0;
         if order.first() == Some(&(owner as u8)) {
-            let (status, row) = {
-                let mut node = self.node(owner)?;
-                let mut buf = [0; 36];
-                let token = previous.hyphenated().encode_lower(&mut buf);
-                self.compact_claim(&mut node, lane, &[group], read, token)?
+            let turn =
+                self.claim_single(&mut *self.node(owner)?, lane, group, read, Some(previous))?;
+            return match turn {
+                Claim::Events(rows, _) if !rows.is_empty() => Ok((1, rows)),
+                // The ACK succeeded. Only other shards can still have work.
+                Claim::Events(..) => Ok((1, rows(self.poll(&order, 1, &route, claim)?))),
+                Claim::Rejected => Ok((0, vec![])),
+                Claim::Compact => Err(INVALID.into()),
             };
-            match (status, row) {
-                (1, Some((event, _))) => return Ok((1, vec![event])),
-                (0, None) => {
-                    // The ACK succeeded. Only other shards can still have work.
-                    let (rows, _) = self.claim_ordered(lane, group, 1, read, false, &order[1..])?;
-                    return Ok((1, rows));
-                }
-                (-2, None) => return Ok((0, vec![])),
-                (-1 | -3 | -4, None) => {} // Nothing was settled.
-                _ => return Err(INVALID.into()),
-            }
         }
         if settle()? != 1 {
             return Ok((0, vec![]));
         }
-        Ok((
-            1,
-            self.claim_ordered(lane, group, 1, read, false, &order)?.0,
-        ))
+        Ok((1, rows(self.poll(&order, 0, &route, claim)?)))
+    }
+    /// Read one event, starting with the layout that the last read found.
+    pub(super) fn claim_single(
+        &self,
+        q: &mut Queue,
+        lane: i64,
+        group: &str,
+        read: ReadOptions<'_>,
+        previous: Option<Uuid>,
+    ) -> Result<Claim> {
+        let params = |q: &Queue, cold: Value| -> Result<Value> {
+            let mut p = claim_params(q, lane, group, 1, read)?;
+            p["cold"] = cold;
+            if let Some(token) = previous {
+                p["previous"] = json!(token);
+            }
+            Ok(p)
+        };
+        if self.compact(q).regular_reads {
+            // This refuses a compact route before it settles the receipt.
+            let cold = previous.map_or("probe", |_| "turn");
+            match q.claim_with(params(q, json!(cold))?, false, 1)? {
+                Claim::Compact => self.compact(q).regular_reads = false,
+                claim => return Ok(claim),
+            }
+        }
+        let token = previous.map_or(String::new(), |id| id.to_string());
+        let cold = match self.compact_claim(q, lane, &[group], read, &token)? {
+            (1, Some((event, _))) => return Ok(Claim::Events(vec![event], 0)),
+            (0, None) => return Ok(Claim::Events(vec![], 0)),
+            (-2, None) => return Ok(Claim::Rejected),
+            (-1, None) => {
+                // A publisher may open the compact route between this probe
+                // and e:claim. Let the next poll read it without expanding it.
+                self.compact(q).regular_reads = true;
+                true
+            }
+            (-3 | -4, None) => false,
+            _ => return Err(INVALID.into()),
+        };
+        q.claim_with(params(q, json!(cold))?, false, 1)
     }
     pub(super) fn compact_claim(
         &self,
@@ -192,12 +243,7 @@ impl DistributedQueue {
         previous: &str,
     ) -> Result<SingleReply> {
         let multi = groups.len() > 1;
-        let who = format!(
-            "{}{lane}|{}|{}",
-            if multi { "!" } else { "" },
-            read.scheduled as u8,
-            groups.join("\n")
-        );
+        let who = route(lane, read, groups);
         let worker = read.worker.or(q.options.worker.as_deref()).unwrap_or("");
         if !worker.is_empty() {
             check_name(worker)?;

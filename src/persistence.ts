@@ -94,13 +94,14 @@ export interface S3PersistenceStoreOptions {
   readonly prefix?: string;
 }
 
-let s3: Promise<Record<string, new (input: object) => object>> | undefined;
-function commands() {
-  const dependency = '@aws-sdk/client-s3';
-  return s3 ??= import(dependency).catch((cause: unknown) => {
-    s3 = undefined;
+// A literal name inside a try block lets bundlers include the optional package, or leave it out if it is absent.
+async function commands(): Promise<Record<string, new (input: object) => object>> {
+  try {
+    // @ts-ignore The package may be absent.
+    return await import('@aws-sdk/client-s3');
+  } catch (cause) {
     throw new Error('S3 persistence requires @aws-sdk/client-s3', { cause });
-  });
+  }
 }
 
 function absent(error: any) {
@@ -407,6 +408,7 @@ export interface RestoreContext {
   /** Completion grace. Packets restored under a positive grace carry digests, as published ones do. */
   grace?: number;
   report?: (error: Error) => void;
+  closing?: () => boolean;
 }
 
 export interface RestoreItem {
@@ -554,24 +556,30 @@ function objectItems(namespace: string, decoder: PayloadCodec | undefined, bytes
   return { sources, lanes, packs, size: slot };
 }
 
-/** Restore one saved object. Each lane's items share one call per batch. */
-async function restoreObject(ctx: RestoreContext, shard: number, key: string,
-  { sources, lanes, packs, size }: ReturnType<typeof objectItems>, ensured: Set<string>, plan: Plan) {
-  await ensureSubscriptions(ctx.run, sources, ensured);
-  const page = { index: PROGRESS[0], key, size, recover: true };
-  for (const [lane, { names, items }] of lanes) await restoreItems(ctx, shard, lane, names, items, page);
-  return restorePacks(ctx, shard, page, packs, plan);
-}
-
 /**
  * Every saved copy of a packet, by its last ID. The object holding the longest suffix restores it
  * for every subscription and marks each copy, so no other object restores it again.
  */
 interface Planned { object: string; first: number; targets: Map<string, number>; copies: [string, string, number, number][] }
-interface Plan { packets: Map<string, Planned>; sizes: Map<string, number>; restored: Set<string> }
+interface Plan {
+  packets: Map<string, Planned>;
+  sizes: Map<string, number>;
+  /** Subscriptions waiting for each separately saved job, by lane and ID. Its first restore takes them all. */
+  jobs: Map<string, Map<string, string[]>>;
+}
 
-function planPackets(plan: Plan, key: string, { packs, size }: ReturnType<typeof objectItems>) {
+function planObject(plan: Plan, key: string, { lanes, packs, size }: ReturnType<typeof objectItems>) {
   plan.sizes.set(key, size);
+  for (const [lane, { names, items }] of lanes) {
+    let jobs = plan.jobs.get(lane);
+    if (!jobs) plan.jobs.set(lane, jobs = new Map());
+    const single = names.map(name => [name]);
+    for (const { id, targets: [target] } of items) {
+      const waiting = jobs.get(id);
+      if (!waiting) jobs.set(id, single[target - 1]);
+      else if (!waiting.includes(names[target - 1])) jobs.set(id, [...waiting, names[target - 1]]);
+    }
+  }
   for (const { ids, name, first, slot } of packs) {
     const last = ids[ids.length - 1];
     let packet = plan.packets.get(last);
@@ -582,26 +590,45 @@ function planPackets(plan: Plan, key: string, { packs, size }: ReturnType<typeof
   }
 }
 
+/** Restore the separately saved jobs of one object that no packet or earlier object restored. */
+async function restoreJobs(ctx: RestoreContext, shard: number, page: { index: string; key: string; size: number; recover: boolean },
+  lanes: ReturnType<typeof objectItems>['lanes'], plan: Plan) {
+  for (const [lane, { items }] of lanes) {
+    const jobs = plan.jobs.get(lane)!, names = new Map<string, number>(), left: RestoreItem[] = [];
+    for (const item of items) {
+      const waiting = jobs.get(item.id);
+      if (!waiting) continue;
+      jobs.delete(item.id);
+      left.push({ ...item, targets: waiting.map(name => position(names, name)) });
+    }
+    await restoreItems(ctx, shard, lane, [...names.keys()], left, page);
+  }
+}
+
+function position(names: Map<string, number>, name: string) {
+  if (!names.has(name)) names.set(name, names.size + 1);
+  return names.get(name)!;
+}
+
 /** A run of packet positions for the subscriptions that have not read it, with the saved slots it covers. */
 interface Segment { pack: Pack; from: number; to: number; names: string[]; marks: [string, number, number][] }
 
 /**
  * Restore saved frames as packets. Subscriptions at different offsets split a packet into segments,
- * so no ID lands in two packets. A declined call restores its jobs one by one.
+ * so no ID lands in two packets. A packet cannot take another delivery of its jobs, so a job that
+ * another subscription saved separately stays out of it. A declined call restores its jobs one by one.
  */
 async function restorePacks(ctx: RestoreContext, shard: number, page: { index: string; key: string; size: number; recover: boolean },
   packs: Pack[], plan: Plan) {
   const calls = new Map<string, Segment[]>();
   const fallback: Segment[] = [];
-  let sealer: PayloadCodec | undefined, waits = false;
+  let sealer: PayloadCodec | undefined;
   for (const packed of Map.groupBy(packs, p => p.body).values()) {
     packed.sort((a, b) => a.first - b.first);
     const head = packed[0], n = head.parts.length;
     const planned = plan.packets.get(head.ids[head.ids.length - 1])!;
-    if (planned.object !== page.key || planned.first !== head.first) {
-      if (!plan.restored.has(planned.object)) waits = true;
-      continue;
-    }
+    if (planned.object !== page.key || planned.first !== head.first) continue;
+    const jobs = plan.jobs.get(head.lane);
     // Every saved suffix must be the tail of the longest one.
     const same = packed.every(p => p.lane === head.lane && p.kind === head.kind && p.at === head.at && p.ex === head.ex &&
       (p.ids === head.ids || p.ids.every((id, k) => id === head.ids[p.first - head.first + k])));
@@ -610,20 +637,30 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
     for (let i = 0; i < firsts.length; i++) {
       const from = firsts[i], to = firsts[i + 1] ?? n;
       const names = [...planned.targets].filter(([, first]) => first <= from).map(([name]) => name);
-      const marks: [string, number, number][] = [];
-      for (const [, object, slot, first] of planned.copies) {
-        const start = Math.max(from, first);
-        if (start < to) marks.push([object, slot + start - first, to - start]);
+      const add = (from: number, to: number, packed: boolean) => {
+        const marks: [string, number, number][] = [];
+        for (const [, object, slot, first] of planned.copies) {
+          const start = Math.max(from, first);
+          if (start < to) marks.push([object, slot + start - first, to - start]);
+        }
+        const segment = { pack: head, from, to, names, marks };
+        if (!packed) {
+          fallback.push(segment);
+          return;
+        }
+        const call = JSON.stringify([head.lane, head.kind, head.at, names]);
+        let list = calls.get(call);
+        if (!list) calls.set(call, list = []);
+        list.push(segment);
+      };
+      let start = from;
+      for (let pos = from; jobs && pos < to; pos++) {
+        if (!jobs.has(head.ids[pos - head.first])) continue;
+        if (start < pos) add(start, pos, same && owned);
+        add(pos, pos + 1, false);
+        start = pos + 1;
       }
-      const segment = { pack: head, from, to, names, marks };
-      if (!same || !owned) {
-        fallback.push(segment);
-        continue;
-      }
-      const call = JSON.stringify([head.lane, head.kind, head.at, names]);
-      let list = calls.get(call);
-      if (!list) calls.set(call, list = []);
-      list.push(segment);
+      if (start < to) add(start, to, same && owned);
     }
   }
   for (const segments of calls.values()) {
@@ -681,21 +718,21 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
   }
   // Declined segments go item by item, which handles existing IDs, closed lanes and other shards.
   for (const [lane, segments] of Map.groupBy(fallback, s => s.pack.lane)) {
-    const names: string[] = [], items: RestoreItem[] = [];
+    const jobs = plan.jobs.get(lane), names = new Map<string, number>(), items: RestoreItem[] = [];
     for (const { pack, from, to, names: dest } of segments) {
-      for (const name of dest) {
-        const targets = [(names.indexOf(name) + 1) || names.push(name)];
-        // Only this object's copy can be marked here.
-        const copy = plan.packets.get(pack.ids[pack.ids.length - 1])!.copies
-          .find(([n, object, , first]) => n === name && object === page.key && first <= from);
-        for (let pos = from; pos < to; pos++)
-          items.push({ id: pack.ids[pos - pack.first], type: pack.kind, at: pack.at, expires: pack.ex,
-            payload: pack.parts[pos], targets, slot: copy && copy[2] + pos - copy[3] });
+      // Only this object's copy can be marked here.
+      const copy = plan.packets.get(pack.ids[pack.ids.length - 1])!.copies
+        .find(([, object, , first]) => object === page.key && first <= from)!;
+      for (let pos = from; pos < to; pos++) {
+        const id = pack.ids[pos - pack.first];
+        const waiting = new Set([...dest, ...jobs?.get(id) ?? []]);
+        jobs?.delete(id);
+        items.push({ id, type: pack.kind, at: pack.at, expires: pack.ex, payload: pack.parts[pos],
+          targets: [...waiting].map(name => position(names, name)), slot: copy[2] + pos - copy[3] });
       }
     }
-    await restoreItems(ctx, shard, lane, names, items, page);
+    await restoreItems(ctx, shard, lane, [...names.keys()], items, page);
   }
-  return waits;
 }
 
 /** Drop the receipts of archived pages. The pages stay in the archive. */
@@ -737,7 +774,8 @@ export async function restorePages(ctx: RestoreContext, sink: ArchiveSink, shard
   for (;;) {
     const pages: Buffer[] = await ctx.run('p:pages', { shard, id, lane, name, offset, start, done }, [], indexes);
     done = [];
-    if (!pages.length) return result;
+    // Another worker's timer continues a restore that nobody waits for.
+    if (!pages.length || (!start && ctx.closing?.())) return result;
     for await (const { page, read } of readPages(sink, pages)) {
       let bytes: Uint8Array | undefined;
       if (read.status === 'fulfilled') bytes = read.value;
@@ -899,9 +937,10 @@ class ShardPersister {
   private async recover() {
     const { run } = this.ctx;
     const ensured = new Set<string>();
-    // A packet's subscriptions can be saved in different objects. Find every copy before restoring any.
-    const plan: Plan = { packets: new Map(), sizes: new Map(), restored: new Set() };
-    const later: string[] = [];
+    const open = (bytes: Uint8Array) => objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
+    // A job's subscriptions can be saved in different objects. Find every copy before restoring any.
+    const plan: Plan = { packets: new Map(), sizes: new Map(), jobs: new Map() };
+    const started: string[] = [], packed: string[] = [], separate = new Set<string>();
     const cached = new Map<string, Uint8Array>();
     let single: ReturnType<typeof objectItems> | undefined;
     let budget = 64 * MIB;
@@ -912,22 +951,25 @@ class ShardPersister {
       if (!granted) return this.reset();
       const reads = await Promise.allSettled(keys.slice(i, i + batch).map(async key => {
         const state = await run('p:progress', { shard: this.shard, field: key, start: true }, [], PROGRESS);
-        if (state?.toString() === '+') return;
+        if (state?.toString() === '+') return null;
         return this.settings.store.get(key, AbortSignal.timeout(60_000));
       }));
       for (let j = 0; j < reads.length; j++) {
         const key = keys[i + j], read = reads[j];
         if (read.status === 'rejected') throw read.reason;
         const bytes = read.value;
+        if (bytes === null) continue;
+        started.push(key);
         if (!bytes) continue;
         let object;
         try {
-          object = objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
-        } catch {
-          // The restore pass reports it.
+          object = open(bytes);
+        } catch (error) {
+          // Retrying cannot repair a damaged object. Report it and restore the rest.
+          this.settings.report(new Error('Skipped damaged persistence object ' + key, { cause: error }));
           continue;
         }
-        // A planned packet can reach subscriptions listed only in a later object.
+        // A planned job can reach subscriptions listed only in a later object.
         await ensureSubscriptions(run, object.sources, ensured);
         // With just one object, pass its decoded frames straight to restore.
         // Larger recoveries retain only the bounded compressed cache.
@@ -936,30 +978,34 @@ class ShardPersister {
           budget -= bytes.length;
           cached.set(key, bytes);
         }
-        planPackets(plan, key, object);
+        planObject(plan, key, object);
+        if (object.packs.length) packed.push(key);
+        if (object.lanes.size) separate.add(key);
       }
     }
-    for (const key of keys) {
+    const load = async (key: string) => {
+      const bytes = single ? undefined : cached.get(key) ?? await this.settings.store.get(key, AbortSignal.timeout(60_000));
+      return bytes ? open(bytes) : single;
+    };
+    const page = (key: string) => ({ index: PROGRESS[0], key, size: plan.sizes.get(key)!, recover: true });
+    for (const key of packed) {
       const [granted] = await this.lease();
       if (!granted) return this.reset();
-      const state = await run('p:progress', { shard: this.shard, field: key }, [], PROGRESS);
-      if (state?.toString() === '+') continue;
-      const bytes = single ? undefined : cached.get(key) ?? await this.settings.store.get(key, AbortSignal.timeout(60_000));
-      cached.delete(key);
-      let object = single;
-      try {
-        if (bytes) object = objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
-      } catch (error) {
-        // Retrying cannot repair a damaged object. Report it and restore the rest.
-        this.settings.report(new Error('Skipped damaged persistence object ' + key, { cause: error }));
-      }
-      // An object holding packets that a later object restores finishes after it.
-      const waits = object && await restoreObject(this.ctx, this.shard, key, object, ensured, plan);
-      plan.restored.add(key);
-      if (waits) later.push(key);
-      else await run('p:progress', { shard: this.shard, field: key, finish: true }, [], PROGRESS);
+      const object = await load(key);
+      if (!separate.has(key)) cached.delete(key);
+      if (object) await restorePacks(this.ctx, this.shard, page(key), object.packs, plan);
     }
-    for (const key of later) await run('p:progress', { shard: this.shard, field: key, finish: true }, [], PROGRESS);
+    // A packet can span objects. Finish them only after every packet is back.
+    for (const key of started) {
+      const [granted] = await this.lease();
+      if (!granted) return this.reset();
+      if (separate.has(key)) {
+        const object = await load(key);
+        cached.delete(key);
+        if (object) await restoreJobs(this.ctx, this.shard, page(key), object.lanes, plan);
+      }
+      await run('p:progress', { shard: this.shard, field: key, finish: true }, [], PROGRESS);
+    }
     this.recovery = undefined;
     this.recovered = true;
     if (!await this.begin(false)) this.reset();

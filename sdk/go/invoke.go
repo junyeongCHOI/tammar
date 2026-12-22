@@ -220,19 +220,9 @@ func (q *DistributedClient) invoke(ctx context.Context, op string, args ...any) 
 		}
 		return q.settle(ctx, lane, g, action, sliceOf[string](a[2]), "", false)
 	case "deadLetters":
-		limit := n(2, 100)
-		var rows []Delivery
-		for _, node := range q.nodes {
-			v, e := node.DeadLetters(ctx, lane, g, limit)
-			if e != nil {
-				return nil, e
-			}
-			rows = append(rows, v...)
-			slices.SortStableFunc(rows, func(x, y Delivery) int { return y.FailedAt.Compare(x.FailedAt) })
-			if len(rows) > limit {
-				clear(rows[limit:])
-				rows = rows[:limit]
-			}
+		rows, e := q.deadLetters(ctx, lane, g, n(2, 100))
+		if e != nil {
+			return nil, e
 		}
 		out := make([]Object, len(rows))
 		for i, d := range rows {

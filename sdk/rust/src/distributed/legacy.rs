@@ -415,8 +415,12 @@ impl DistributedQueue {
         if wait {
             positive(&a[1]["maxPollMs"], 200, 1000)?;
         }
-        let mut active = self.polling(None)?;
         let prev = &cfg["prev"];
+        let mut active = if prev.is_null() {
+            self.polling(None)?
+        } else {
+            self.poll_order(None, None)?
+        };
         if !prev.is_null() {
             p["prev"] = if block {
                 let stored = self.resolve(prev)?;

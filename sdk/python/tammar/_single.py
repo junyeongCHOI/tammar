@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 from base64 import urlsafe_b64encode
+from time import monotonic
 
 import orjson
 
 from . import Event, _digest, _required_groups, _ttl, _uuid
 from ._codec import Delivery
 from ._pages import event_dict
+from ._probes import rounds
 from ._protocol import flag, lane_id, name
 from ._router import _eval, _seed, _seeds
 
@@ -66,7 +68,9 @@ class Single:
         scheduled = at is not None
         wire = self._codec.encode(event.payload)
         signature = urlsafe_b64encode(_digest(key, event))[:-1]
-        if (len(wire) <= 4096 and (not scheduled or 10**12 <= at < 9 * 10**12) and ttl < 10**12):
+        i = self._event_shard(event) if self._width > 1 else 0
+        if (len(wire) <= 4096 and (not scheduled or 10**12 <= at < 9 * 10**12) and ttl < 10**12
+                and monotonic() >= self._offer_after[i]):
             # Keep just the last route. IDs, timestamps and bodies remain per event.
             args = (key, kind, scheduled, ttl)
             cached = self._offer_header
@@ -78,15 +82,18 @@ class Single:
                 self._offer_header = (args, route, kind_header)
             header = str(at).encode() if scheduled else b""
             row = b"".join((header, uid.encode(), b"0" if wire is event.payload else b"1", kind_header, wire))
-            i = self._event_shard(event) if self._width > 1 else 0
             # The row already contains the event ID after the optional timestamp.
             answer = await self._compact(i, "offer.lua", route, b"", signature, row)
-            if answer == -1 and await self._local(i, "e:prime", dict(route=route.decode(), at=at or False)) == 1:
+            if (answer == -1 and monotonic() >= self._offer_after[i]
+                    and await self._local(i, "e:prime", dict(route=route.decode(), at=at or False)) == 1):
                 answer = await self._compact(i, "offer.lua", route, b"", signature, row)
             if answer >= 0:
                 return bool(answer)
             if answer not in (-1, -2):
                 raise RuntimeError("Invalid offer response")
+            # A shard has one compact route. Mixed lanes or types would otherwise
+            # repeat both refusals before each publication.
+            self._offer_after[i] = monotonic() + 0.1
         # A full or incompatible compact queue can reuse the same body and signature.
         return await self._publish_one(key, event, ttl, wire=wire, signature=signature)
 
@@ -122,59 +129,60 @@ class Single:
                 return row == 1, None, True
             if active[0] != owner:
                 active = (owner, *(i for i in active if i != owner))
-        for i in active:
-            if self._worker and i not in self._active():
-                break
-            if not joint and self._regular_reads[i]:
-                # Prefer the last successful layout. Only an explicit preflight
-                # refusal can switch a live receipt back to the compact script.
-                tickets = (token,) if token else ()
-                count, rows, _ = await self._turn_claim(lane, group, 1, tickets, len(tickets),
-                    scheduled=scheduled, worker=worker, read_shard=i, _probe=True)
-                if rows is not None:
-                    if token and not count:
-                        return ack, None, False
-                    ack = ack or bool(count)
+        for part in rounds(active):
+            for i in await self._due_shards(part, route):
+                if self._worker and i not in self._active():
+                    return ack, None, False
+                if not joint and self._regular_reads[i]:
+                    # Prefer the last successful layout. Only an explicit preflight
+                    # refusal can switch a live receipt back to the compact script.
+                    tickets = (token,) if token else ()
+                    count, rows, _ = await self._turn_claim(lane, group, 1, tickets, len(tickets),
+                        scheduled=scheduled, worker=worker, read_shard=i, _probe=True)
+                    if rows is not None:
+                        if token and not count:
+                            return ack, None, False
+                        ack = ack or bool(count)
+                        if rows:
+                            return ack, rows[0], False
+                        token = ""
+                        continue
+                    self._regular_reads[i] = 0
+                seed = "".join(_seeds(i, len(groups))) if joint else _seed(i)
+                row = await self._compact(i, file, route, token, seed, who)
+                if row == -1 and not joint and not token:
+                    # A publisher can open a compact queue between these two reads.
+                    # Probe just this shard so a new queue survives until the next poll.
+                    _, rows, _ = await self._turn_claim(lane, group, 1, scheduled=scheduled,
+                                                        worker=worker, read_shard=i, _probe=True)
+                    self._regular_reads[i] = int(rows is not None)
                     if rows:
                         return ack, rows[0], False
-                    token = ""
                     continue
-                self._regular_reads[i] = 0
-            seed = "".join(_seeds(i, len(groups))) if joint else _seed(i)
-            row = await self._compact(i, file, route, token, seed, who)
-            if row == -1 and not joint and not token:
-                # A publisher can open a compact queue between these two reads.
-                # Probe just this shard so a new queue survives until the next poll.
-                _, rows, _ = await self._turn_claim(lane, group, 1, scheduled=scheduled,
-                                                    worker=worker, read_shard=i, _probe=True)
-                self._regular_reads[i] = int(rows is not None)
-                if rows:
-                    return ack, rows[0], False
-                continue
-            if row == -3:
-                if await self._local(i, "e:renew", {}) == 1 and i in self._active():
-                    row = await self._compact(i, file, route, token, seed, who)
                 if row == -3:
-                    row = -1
-            if isinstance(row, bytes):
-                return bool(token) or ack, self._decode_single(row, seed, scheduled), False
-            if row in (-1, -4):
-                if not joint:
-                    if row == -1:
-                        self._regular_reads[i] = 1
-                    return ack, None, True
-                params = dict(lane=lane_id(lane), groups=groups, who=route, scheduled=scheduled, force=row == -4)
-                if token:
-                    params["previous"] = token
-                row = await self._local(i, "e:fanout", params)
-            if row == -2:
-                return ack, None, joint
-            if row in (1, -4):
-                return ack or row == 1, None, True
-            if row != 0:
-                raise RuntimeError("Unexpected single delivery response")
-            ack = ack or bool(token)
-            token = ""
+                    if await self._local(i, "e:renew", {}) == 1 and i in self._active():
+                        row = await self._compact(i, file, route, token, seed, who)
+                    if row == -3:
+                        row = -1
+                if isinstance(row, bytes):
+                    return bool(token) or ack, self._decode_single(row, seed, scheduled), False
+                if row in (-1, -4):
+                    if not joint:
+                        if row == -1:
+                            self._regular_reads[i] = 1
+                        return ack, None, True
+                    params = dict(lane=lane_id(lane), groups=groups, who=route, scheduled=scheduled, force=row == -4)
+                    if token:
+                        params["previous"] = token
+                    row = await self._local(i, "e:fanout", params)
+                if row == -2:
+                    return ack, None, joint
+                if row in (1, -4):
+                    return ack or row == 1, None, True
+                if row != 0:
+                    raise RuntimeError("Unexpected single delivery response")
+                ack = ack or bool(token)
+                token = ""
         return ack, None, False
 
     async def turn_event(self, lane, group, previous=None, *, scheduled=False, worker=None):

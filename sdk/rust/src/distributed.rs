@@ -1,4 +1,5 @@
 use super::*;
+use crate::read::Claim;
 use crate::runtime::index;
 use std::{
     collections::HashMap,
@@ -11,11 +12,15 @@ use std::{
 };
 mod archive;
 mod auto;
+mod idle;
 mod legacy;
 mod ops;
 mod pages;
 mod persist;
+mod repair;
 mod router;
+use idle::Backoff;
+pub(crate) use repair::lost;
 pub(crate) use router::Placement;
 use router::{owner, Member, Topology};
 
@@ -39,11 +44,21 @@ enum Settlement<'a> {
     // Plain ACKs accept replays during grace. A turn must only count new ACKs.
     Turn,
     Fail(&'a str),
+    /// A reason, and the receipts that failed for another one.
+    Failures(&'a str, &'a HashMap<Uuid, String>),
+}
+/// What each logical shard last answered to compact requests.
+#[derive(Default)]
+struct Compact {
+    offer_after: Option<Instant>,
+    regular_reads: bool,
 }
 struct Core {
     t: Arc<Topology>,
+    compact: Vec<Mutex<Compact>>,
     member: Mutex<Option<Member>>,
     assignments: Assignments,
+    renewal_error: Mutex<Option<String>>,
     cursor: AtomicUsize,
     recent_write: AtomicUsize,
     write: AtomicUsize,
@@ -55,6 +70,7 @@ struct Core {
     on_idle_error: Option<IdleErrorHandler>,
     archives: Mutex<usize>,
     retention_enabled: AtomicBool,
+    retention_idle: Mutex<Backoff>,
     auto: auto::Batcher,
     persist: Option<persist::Worker>,
 }
@@ -65,7 +81,7 @@ impl Drop for Core {
             task.thread().unpark();
         }
         if let Some(m) = self.member.get_mut().unwrap() {
-            let _ = m.refresh(self.t.nodes.len(), true);
+            let _ = m.refresh(&self.t, true);
         }
     }
 }
@@ -182,14 +198,17 @@ impl DistributedQueue {
         };
         let refresh = member.is_some();
         let q = Self(Arc::new(Core {
+            compact: t.nodes.iter().map(|_| Mutex::default()).collect(),
             t,
             sink,
             on_idle_error: hooks.on_idle_error,
             auto,
             persist,
             retention_enabled,
+            retention_idle: Mutex::new(Backoff::new(interval)),
             member: Mutex::new(member),
             assignments: Arc::new(Mutex::new((assigned, None))),
+            renewal_error: Mutex::new(None),
             cursor: AtomicUsize::new(0),
             recent_write: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
@@ -209,18 +228,13 @@ impl DistributedQueue {
             q.spawn(lease / 3, false, |q| q.refresh_assignment().map(drop))?;
         }
         if interval > 0 {
-            q.spawn(interval, false, |q| q.maintain())?;
+            let mut idle = vec![Backoff::new(interval); q.n()];
+            q.spawn(interval, false, move |q| q.maintain(&mut idle))?;
             q.spawn(interval, false, |q| {
-                if q.0.retention_enabled.load(Ordering::Relaxed) {
-                    let pages = q.0.t.opts["retention"]["pagesPerTick"]
-                        .as_u64()
-                        .unwrap_or(8) as usize;
-                    let retained = q.retention(pages, true);
-                    // Restores continue even when an archive upload fails.
-                    if let Err(e) = q.continue_restores() {
-                        q.report(&*e);
-                    }
-                    retained?;
+                if q.0.retention_enabled.load(Ordering::Relaxed)
+                    && !q.0.retention_idle.lock().unwrap().resting()
+                {
+                    q.maintain_policies()?;
                 }
                 Ok(())
             })?;
@@ -230,8 +244,32 @@ impl DistributedQueue {
         }
         Ok(q)
     }
+    fn maintain_policies(&self) -> Result<()> {
+        let pages = self.0.t.opts["retention"]["pagesPerTick"]
+            .as_u64()
+            .unwrap_or(8) as usize;
+        let retained = self.retention(pages, true);
+        // Restores continue even when an archive upload fails.
+        let restoring = self.continue_restores().unwrap_or_else(|e| {
+            self.report(&*e);
+            true
+        });
+        let retained = retained?;
+        let mut idle = self.0.retention_idle.lock().unwrap();
+        if restoring || retained["scanned"] != 0 || retained["expiredObjects"] != 0 {
+            idle.reset();
+        } else {
+            idle.rest(None);
+        }
+        Ok(())
+    }
     // Paced work runs at once, then every `ms` counted from the start of each run.
-    fn spawn(&self, ms: u64, paced: bool, work: fn(&Self) -> Result<()>) -> Result<()> {
+    fn spawn(
+        &self,
+        ms: u64,
+        paced: bool,
+        mut work: impl FnMut(&Self) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
         let weak = Arc::downgrade(&self.0);
         let period = Duration::from_millis(ms);
         let handle = thread::Builder::new()
@@ -260,12 +298,16 @@ impl DistributedQueue {
         Ok(())
     }
     fn report(&self, error: &(dyn std::error::Error + Send + Sync)) {
+        // Work that close() interrupted stays queued for the next worker.
+        if self.0.closed.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(report) = &self.0.on_idle_error {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(error))).is_ok() {
                 return;
             }
         }
-        eprintln!("Tammar background operation failed");
+        eprintln!("Tammar background operation failed: {error}");
     }
     fn check(&self) -> Result<()> {
         if self.0.closed.load(Ordering::Acquire) {
@@ -274,6 +316,12 @@ impl DistributedQueue {
         Ok(())
     }
     fn node(&self, i: usize) -> Result<MutexGuard<'_, Queue>> {
+        let q = self.settling(i)?;
+        self.check()?;
+        Ok(q)
+    }
+    /// Background work can finish its current step while close() waits for it.
+    fn settling(&self, i: usize) -> Result<MutexGuard<'_, Queue>> {
         let mut q = self
             .0
             .t
@@ -282,9 +330,15 @@ impl DistributedQueue {
             .ok_or("Invalid shard")?
             .lock()
             .map_err(|_| "Invalid connection")?;
-        self.check()?;
+        if q.conn.is_none() {
+            self.check()?;
+        }
         self.0.t.select(&mut q, i);
         Ok(q)
+    }
+    fn compact(&self, q: &Queue) -> MutexGuard<'_, Compact> {
+        let shard = q.placement.as_ref().map_or(0, |p| p.index);
+        self.0.compact[shard].lock().unwrap()
     }
     fn n(&self) -> usize {
         self.0.t.nodes.len()
@@ -314,7 +368,7 @@ impl DistributedQueue {
         let mut member = self.0.member.lock().unwrap().take();
         let result = member
             .as_mut()
-            .map(|m| m.refresh(self.n(), true))
+            .map(|m| m.refresh(&self.0.t, true))
             .transpose();
         for q in &self.0.t.nodes {
             q.lock().unwrap().conn = None;
@@ -344,12 +398,25 @@ impl DistributedQueue {
         let mut worker = self.0.member.lock().unwrap();
         if let Some(member) = worker.as_mut() {
             let deadline = Instant::now() + Duration::from_millis(member.lease);
-            let a = member.refresh(self.n(), false)?;
-            *self.0.assignments.lock().unwrap() = (a, Some(deadline));
+            let result = member.refresh(&self.0.t, false);
+            *self.0.renewal_error.lock().unwrap() = result.as_ref().err().map(|e| e.to_string());
+            *self.0.assignments.lock().unwrap() = (result?, Some(deadline));
         }
         self.assigned_shards()
     }
+    // A lost lease must not look like an empty queue. Turns that carry a receipt
+    // skip this check because any worker can still settle it.
+    fn check_lease(&self) -> Result<()> {
+        let deadline = self.0.assignments.lock().unwrap().1;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if let Some(cause) = &*self.0.renewal_error.lock().unwrap() {
+                return Err(format!("Worker lease expired: {cause}").into());
+            }
+        }
+        Ok(())
+    }
     fn polling(&self, read: Option<u8>) -> Result<Vec<u8>> {
+        self.check_lease()?;
         self.poll_order(read, None)
     }
     fn poll_order(&self, read: Option<u8>, preferred_schedule: Option<bool>) -> Result<Vec<u8>> {
@@ -406,9 +473,9 @@ impl DistributedQueue {
         archive::read(wire)
     }
     pub fn publish_event(&self, lane: i64, event: Event<'_>, ttl_ms: Option<u64>) -> Result<bool> {
-        self.0.auto.submit(self, lane, event, ttl_ms)
+        self.0.auto.submit(self, lane, event, ttl_ms, &[])
     }
-    /// Check subscriptions in the write itself, outside automatic batches and cached offers.
+    /// Check subscriptions in the write itself. Concurrent calls can still share a request.
     pub fn publish_event_with_required_groups(
         &self,
         lane: i64,
@@ -416,19 +483,48 @@ impl DistributedQueue {
         ttl_ms: Option<u64>,
         required_groups: &[&str],
     ) -> Result<bool> {
-        if required_groups.is_empty() {
-            return self.publish_event(lane, event, ttl_ms);
-        }
-        Ok(self.publish_events_with_required_groups(lane, &[event], ttl_ms, required_groups)? == 1)
+        let mut groups = required_groups.to_vec();
+        groups.sort_unstable();
+        groups.dedup();
+        self.0.auto.submit(self, lane, event, ttl_ms, &groups)
     }
-    fn direct(&self, lane: i64, event: Event<'_>, ttl_ms: Option<u64>) -> Result<bool> {
-        let shard = owner(event.id, self.n());
-        let mut q = self.node(shard)?;
-        let added = match self.offer(&mut q, lane, event, ttl_ms)? {
-            Some(added) => added,
-            // Batcher::submit validated this single event before choosing a route.
-            None => q.publish_mask(lane, &[event], ttl_ms, None, true, None)? == 1,
+    /// Joint readers need frames, and compact routes take single events before any other layout.
+    fn joint_or_compact(&self) -> bool {
+        let q = &self.0.t.opts;
+        q.get("fanoutGroups").is_some() || self.fast() && q["completionGraceMs"] == 0
+    }
+    fn direct(
+        &self,
+        lane: i64,
+        event: Event<'_>,
+        ttl_ms: Option<u64>,
+        required: &[&str],
+    ) -> Result<bool> {
+        let mut q = self.node(owner(event.id, self.n()))?;
+        self.store_single(&mut q, lane, event, ttl_ms, required)
+    }
+    /// The batcher validated this event.
+    fn store_single(
+        &self,
+        q: &mut Queue,
+        lane: i64,
+        event: Event<'_>,
+        ttl_ms: Option<u64>,
+        required: &[&str],
+    ) -> Result<bool> {
+        let offered = if required.is_empty() {
+            self.offer(q, lane, event, ttl_ms)?
+        } else {
+            None
         };
+        let added = match offered {
+            Some(added) => added,
+            None => {
+                let checks = publish::RequiredGroups::common(required);
+                q.publish_valid(lane, &[event], ttl_ms, checks.as_ref())?[0]
+            }
+        };
+        let shard = owner(event.id, self.n());
         if added && self.n() > 1 {
             let hint = ((shard + 1) << 1) | usize::from(event.scheduled_at_ms.is_some());
             self.0.recent_write.store(hint, Ordering::Relaxed);
@@ -480,7 +576,7 @@ impl DistributedQueue {
         if self.n() == 1 || events.iter().all(|e| owner(e.id, self.n()) == i) {
             return self
                 .node(i)?
-                .publish_mask(lane, events, ttl_ms, None, false, required);
+                .publish_checked(lane, events, ttl_ms, required);
         }
         let mut groups = vec![Vec::new(); self.n()];
         let mut size = 0usize;
@@ -501,17 +597,17 @@ impl DistributedQueue {
             }
             groups[owner(e.id, self.n())].push(e);
         }
-        for (i, b) in groups.iter().enumerate() {
+        for (i, b) in groups.iter_mut().enumerate() {
             if !b.is_empty() {
-                self.node(i)?.preflight(lane, b, ttl_ms, required)?;
+                let fresh = self.node(i)?.preflight(lane, b, ttl_ms, required)?;
+                *b = publish::select(b, &fresh);
             }
         }
         let mut total = 0;
         for (i, b) in groups.iter().enumerate() {
             if !b.is_empty() {
-                total += self
-                    .node(i)?
-                    .publish_mask(lane, b, ttl_ms, None, true, required)?;
+                let fresh = self.node(i)?.publish_valid(lane, b, ttl_ms, required)?;
+                total += fresh.into_iter().filter(|&new| new).count();
             }
         }
         Ok(total)
@@ -560,54 +656,39 @@ impl DistributedQueue {
     ) -> Result<(Vec<Delivery>, i64)> {
         check_name(group)?;
         limit(n)?;
+        self.check_lease()?;
         let order = self.poll_order(
             read.read_shard,
             (n == 1 && !timed).then_some(read.scheduled),
         )?;
-        self.claim_ordered(lane, group, n, read, timed, &order)
+        let route = single::route(lane, read, &[group]);
+        let found = self.poll(&order, 0, &route, |shard| {
+            self.claim_on(shard, lane, group, n, read, timed)
+        })?;
+        Ok(found.unwrap_or_default())
     }
-    fn claim_ordered(
+    /// Claim from one shard. None when it has nothing ready.
+    fn claim_on(
         &self,
+        shard: usize,
         lane: i64,
         group: &str,
         n: usize,
         read: ReadOptions<'_>,
         timed: bool,
-        order: &[u8],
-    ) -> Result<(Vec<Delivery>, i64)> {
-        for &id in order {
-            let mut node = self.node(id as usize)?;
-            let mut cold = false;
-            if !timed && n == 1 && self.fast() {
-                let (status, event) = self.compact_claim(&mut node, lane, &[group], read, "")?;
-                if let Some((event, _)) = event {
-                    return Ok((vec![event], 0));
-                }
-                if status == 0 {
-                    continue;
-                }
-                // A publisher may open the compact route between this probe
-                // and e:claim. Let the next poll read it without expanding it.
-                cold = status == -1;
-            }
-            let (rows, clock) = if !cold && !timed && read.worker.is_none() {
-                (node.consume_events(lane, group, n, read.scheduled)?, 0)
-            } else {
-                let mut p = json!({"lane":lane.to_string(),"name":group,"limit":n,"scheduled":read.scheduled,"seed":Uuid::new_v4(),"decode":true,"leaseClock":timed});
-                if cold {
-                    p["cold"] = json!(true);
-                }
-                if let Some(worker) = read.worker.or(node.options.worker.as_deref()) {
-                    check_name(worker)?;
-                    p["worker"] = json!(worker);
-                }
-                node.claim_with(p, timed, n)?
-            };
-            if !rows.is_empty() {
-                return Ok((rows, clock));
-            }
-        }
-        Ok((Vec::new(), 0))
+    ) -> Result<Option<(Vec<Delivery>, i64)>> {
+        let mut node = self.node(shard)?;
+        let claim = if !timed && n == 1 && self.fast() {
+            self.claim_single(&mut node, lane, group, read, None)?
+        } else {
+            let mut p = claim_params(&node, lane, group, n, read)?;
+            p["leaseClock"] = json!(timed);
+            node.claim_with(p, timed, n)?
+        };
+        let Claim::Events(rows, clock) = claim else {
+            return Err(INVALID.into());
+        };
+        Ok((!rows.is_empty()).then_some((rows, clock)))
     }
     fn settle(
         &self,
@@ -645,6 +726,16 @@ impl DistributedQueue {
                 }
                 Settlement::Fail(s) => {
                     p["reason"] = json!(s);
+                    "e:fail"
+                }
+                Settlement::Failures(first, others) => {
+                    p["reason"] = json!(first);
+                    p["reasons"] = others
+                        .iter()
+                        .filter(|(id, _)| id.as_bytes()[0] as usize % self.n() == i)
+                        .map(|(id, reason)| (id.to_string(), json!(reason)))
+                        .collect::<serde_json::Map<_, _>>()
+                        .into();
                     "e:fail"
                 }
             };
@@ -696,13 +787,43 @@ impl DistributedQueue {
         )
     }
     fn dead(&self, lane: i64, group: &str, n: usize) -> Result<Vec<DeadLetter>> {
-        limit(n)?;
-        let mut all = Vec::new();
-        for i in 0..self.n() {
-            all.extend(self.node(i)?.dead_letters(lane, group, n)?);
-            all.sort_by_key(|v| std::cmp::Reverse(v.failed_at_ms));
-            all.truncate(n);
+        if self.n() == 1 {
+            return self.node(0)?.dead_letters(lane, group, n);
         }
+        check_name(group)?;
+        limit(n)?;
+        let params = json!({"lane":lane.to_string(),"name":group,"limit":n});
+        // Merge lightweight headers first so the byte budget spans all shards.
+        let mut newest: Vec<(i64, usize, String, usize)> = Vec::new();
+        for i in 0..self.n() {
+            let mut peek = params.clone();
+            peek["peek"] = json!(true);
+            let head = bytes(self.node(i)?.call("e:dead", peek, &[])?)?;
+            let rows: Vec<(String, i64, usize)> = serde_json::from_slice(&head)?;
+            newest.extend(rows.into_iter().map(|(key, at, size)| (at, i, key, size)));
+            newest.sort_by_key(|row| std::cmp::Reverse(row.0));
+            newest.truncate(n);
+        }
+        let mut remaining = MAX_BATCH;
+        let mut pages = vec![(Vec::new(), 0); self.n()];
+        for (k, (_, i, key, size)) in newest.into_iter().enumerate() {
+            if size > remaining && k > 0 {
+                break;
+            }
+            pages[i].0.push(key);
+            pages[i].1 += size;
+            remaining = remaining.saturating_sub(size);
+        }
+        let mut all = Vec::new();
+        for (i, (keys, budget)) in pages.into_iter().enumerate() {
+            if !keys.is_empty() {
+                let mut page = params.clone();
+                page["keys"] = json!(keys);
+                page["budget"] = json!(budget);
+                all.extend(self.node(i)?.dead_page(page)?);
+            }
+        }
+        all.sort_by_key(|v| std::cmp::Reverse(v.failed_at_ms));
         Ok(all)
     }
     fn call(&self, op: &str, args: Value) -> Result<Value> {
@@ -719,6 +840,20 @@ impl DistributedQueue {
 mod commands;
 mod handlers;
 pub use handlers::{AdaptiveWorkers, DeliveryState, WorkerPool};
+fn claim_params(
+    q: &Queue,
+    lane: i64,
+    group: &str,
+    n: usize,
+    read: ReadOptions<'_>,
+) -> Result<Value> {
+    let mut p = json!({"lane":lane.to_string(),"name":group,"limit":n,"scheduled":read.scheduled,"seed":Uuid::new_v4(),"decode":true});
+    if let Some(worker) = read.worker.or(q.options.worker.as_deref()) {
+        check_name(worker)?;
+        p["worker"] = json!(worker);
+    }
+    Ok(p)
+}
 fn text(v: &Value) -> Result<&str> {
     v.as_str().ok_or_else(|| INVALID.into())
 }
@@ -768,5 +903,7 @@ fn now() -> i64 {
 mod persist_tests;
 mod s3;
 mod single;
+#[cfg(test)]
+mod repair_tests;
 #[cfg(test)]
 mod tests;

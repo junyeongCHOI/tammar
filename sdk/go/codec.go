@@ -19,17 +19,10 @@ const (
 var (
 	be       = binary.BigEndian
 	errFrame = errors.New("tammar: invalid frame")
-	encoder  = sync.OnceValue(func() *zstd.Encoder {
-		e, err := zstd.NewWriter(nil,
-			zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
-			zstd.WithSingleSegment(true), zstd.WithEncoderCRC(true), zstd.WithWindowSize(1<<20),
-			zstd.WithLowerEncoderMem(true))
-		if err != nil {
-			panic(err)
-		}
-		return e
-	})
-	decoder = sync.OnceValue(func() *zstd.Decoder {
+	// Each codec serves one call at a time. The pools hold as many as are in
+	// use at once, so payloads compress in parallel without a table per core.
+	encoders = encoderPool(zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithLowerEncoderMem(true))
+	decoders = sync.Pool{New: func() any {
 		d, err := zstd.NewReader(nil,
 			zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true),
 			zstd.WithDecoderMaxMemory(maxBytes), zstd.WithDecodeAllCapLimit(true))
@@ -37,9 +30,21 @@ var (
 			panic(err)
 		}
 		return d
-	})
+	}}
 	scratch = sync.Pool{New: func() any { return new([]byte) }}
 )
+
+func encoderPool(options ...zstd.EOption) *sync.Pool {
+	options = append(options, zstd.WithEncoderConcurrency(1), zstd.WithSingleSegment(true),
+		zstd.WithEncoderCRC(true), zstd.WithWindowSize(1<<20))
+	return &sync.Pool{New: func() any {
+		e, err := zstd.NewWriter(nil, options...)
+		if err != nil {
+			panic(err)
+		}
+		return e
+	}}
+}
 
 // Stop at either frame limit. A large payload need not force all the other
 // events in the publication onto the individual-message path.
@@ -82,11 +87,13 @@ func (q *Client) envelope(raw, b []byte) []byte {
 	}
 	if q.compress && size >= threshold && size >= savings+18 {
 		tmp := scratch.Get().(*[]byte)
-		enc := encoder()
+		pool := encoders
 		if q.distributed != nil && q.distributed.codec.level != 1 {
-			enc = q.distributed.codec.custom()
+			pool = q.distributed.codec.custom
 		}
+		enc := pool.Get().(*zstd.Encoder)
 		compressed := enc.EncodeAll(raw, (*tmp)[:0])
+		pool.Put(enc)
 		if len(compressed)+18+savings <= size {
 			kind = 1
 			n := 18 + len(compressed)
@@ -144,7 +151,9 @@ func decodeBody(w []byte, encoded, shared bool, budget *int) ([]byte, error) {
 	if len(w) > size || h.Decode(raw) != nil || !h.HasFCS || !h.HasCheckSum || h.FrameContentSize != uint64(size) || h.DictionaryID != 0 || !oneFrame(raw, h.HeaderSize) {
 		return nil, errFrame
 	}
-	body, err := decoder().DecodeAll(raw, make([]byte, 0, size))
+	dec := decoders.Get().(*zstd.Decoder)
+	body, err := dec.DecodeAll(raw, make([]byte, 0, size))
+	decoders.Put(dec)
 	if err != nil || len(body) != size {
 		return nil, errFrame
 	}

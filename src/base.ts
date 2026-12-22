@@ -1,5 +1,6 @@
 import { Admission, type PublishLimits } from './admission.js';
 import { AutoBatcher, type AutoBatchOptions, type Batch } from './auto-batch.js';
+import { Backoff } from './backoff.js';
 import type { BulkBatcher } from './bulk.js';
 import type { BufferedLane } from './buffered.js';
 import { PayloadCodec, type CompressionOptions } from './codec.js';
@@ -54,6 +55,7 @@ export abstract class BaseQueue {
   protected readonly readyFanout: boolean;
   protected readonly fanoutGroups?: readonly string[];
   protected retentionEnabled: boolean;
+  protected readonly retentionIdle: Backoff;
   protected readonly channels = new Set<BufferedLane>();
   private readonly publications = new Set<Promise<unknown>>();
   protected readonly processing = new Set<Promise<unknown>>();
@@ -119,16 +121,17 @@ export abstract class BaseQueue {
     const onIdleError = idleReporter(options.onIdleError);
     const connection = { ...options, onIdleError };
     this.engine = options.shards === undefined ? new Engine(connection) : new ShardRouter(connection);
+    this.retentionIdle = new Backoff(maintenanceIntervalMs);
     if (maintenanceIntervalMs) {
       let retaining = false;
       const next = () => {
         if (!this.closing)
           this.timer = setTimeout(() => {
             this.track((async () => {
-              if (this.engine instanceof ShardRouter) await this.engine.maintainAssigned();
+              if (this.engine instanceof ShardRouter) await this.engine.maintainAssigned(maintenanceIntervalMs);
               else await this.maintenance();
               // An object-store upload must not delay lease and expiry maintenance.
-              if (!this.closing && this.retentionEnabled && !retaining) {
+              if (!this.closing && this.retentionEnabled && !retaining && !this.retentionIdle.resting) {
                 retaining = true;
                 this.track(this.maintainRetentionTick()).catch(onIdleError).finally(() => { retaining = false; });
               }

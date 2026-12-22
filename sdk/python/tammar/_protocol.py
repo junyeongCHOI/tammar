@@ -52,14 +52,18 @@ class _SSLConnection(_ScriptCommands, SSLConnection):
     __slots__ = ()
 
 
+def source(text):
+    data = text.encode() if isinstance(text, str) else text
+    return data, hashlib.sha1(data, usedforsecurity=False).hexdigest()
+
+
 @lru_cache(10)
 def script(file="events.lua"):
     base = Path(__file__).parent
     path = base / "protocol" / file
     if not path.is_file():
         path = base.resolve().parents[1] / "internal/protocol" / file
-    data = path.read_bytes()
-    return data, hashlib.sha1(data, usedforsecurity=False).hexdigest()
+    return source(path.read_bytes())
 
 
 def number(value, low, high):

@@ -140,9 +140,11 @@ impl DistributedQueue {
         }
         self.0.t.edit("g:retention", json!({"policy":data}))?;
         self.0.retention_enabled.store(true, Ordering::Release);
+        self.0.retention_idle.lock().unwrap().reset();
         Ok(())
     }
     pub(super) fn policy(&self, target: Value) -> Result<Value> {
+        self.check()?;
         let data = json_reply(self.retire_call(
             0,
             "r:policy",
@@ -158,7 +160,7 @@ impl DistributedQueue {
         Ok(v)
     }
     fn retire_call(&self, i: usize, op: &str, p: Value) -> Result<Reply> {
-        self.node(i)?.execute(op, p, &[], KEY)
+        self.settling(i)?.execute(op, p, &[], KEY)
     }
     pub(super) fn retention(&self, pages: usize, auto: bool) -> Result<Value> {
         self.check()?;
@@ -195,18 +197,18 @@ impl DistributedQueue {
         let mut archived = 0;
         let mut discarded = 0;
         let mut deleted = 0;
-        let mut idle = 0;
-        let shards: Vec<_> = if auto && opts.get("workerGroup").is_some() {
+        // Leave a shard after one full turn of its policies finds nothing.
+        let mut left: Vec<_> = if auto && opts.get("workerGroup").is_some() {
             self.assigned_shards()?
         } else {
             (0..self.n()).map(|i| i as u8).collect()
         };
+        let mut from = HashMap::new();
+        let (mut visits, mut turns) = (0, 0);
         let mut checked = HashSet::new();
-        for _ in 0..pages {
-            if idle >= shards.len() {
-                break;
-            }
-            let i = shards[*cursor % shards.len()] as usize;
+        while visits < pages && !left.is_empty() && !self.0.closed.load(Ordering::Acquire) {
+            let at = *cursor % left.len();
+            let i = left[at] as usize;
             *cursor = cursor.wrapping_add(1);
             if let Some(sink) = sink {
                 if !checked.contains(&i) {
@@ -226,16 +228,22 @@ impl DistributedQueue {
                 }
             }
             let token = Uuid::new_v4();
-            let job=json_reply(self.retire_call(i,"r:next",json!({"shard":i,"token":token,"archive":sink.is_some(),"bundle":sink.is_some()&&bundle>0,"limit":limit,"budget":budget,"leaseMs":120000}))?)?;
+            let place = from.get(&i).map_or("", String::as_str);
+            let job=json_reply(self.retire_call(i,"r:next",json!({"shard":i,"token":token,"archive":sink.is_some(),"bundle":sink.is_some()&&bundle>0,"limit":limit,"budget":budget,"leaseMs":120000,"from":place}))?)?;
             if job["id"].is_null() {
-                if sink.is_some() && !checked.contains(&i) {
-                    idle = 0
-                } else {
-                    idle += 1
-                };
+                if let Some(next) = job["from"].as_str().filter(|_| turns < 1024) {
+                    turns += 1;
+                    from.insert(i, next.to_string());
+                } else if sink.is_none() || checked.contains(&i) {
+                    left.remove(at);
+                }
                 continue;
             }
             scanned += 1;
+            // Discarding uploads nothing, so it does not use up a timer sweep.
+            if !auto || job["action"] == "archive" {
+                visits += 1;
+            }
             let key = json!({"id":job["id"],"token":token,"shard":i});
             let work = Lease {
                 queue: self,
@@ -257,10 +265,12 @@ impl DistributedQueue {
             } else {
                 archived += n;
             }
-            if n == 0 {
-                idle += 1
+            // Past the page limit, finish the current turn of the policies without starting another.
+            if n > 0 && scanned <= pages {
+                from.remove(&i);
             } else {
-                idle = 0
+                from.entry(i)
+                    .or_insert_with(|| format!("\0{}", job["id"].as_str().unwrap_or_default()));
             }
         }
         Ok(
@@ -290,7 +300,9 @@ impl Lease<'_> {
             .as_object_mut()
             .unwrap()
             .extend(self.key.as_object().unwrap().clone());
-        self.queue.node(self.i)?.execute(op, fields, &[], indexes)
+        self.queue
+            .settling(self.i)?
+            .execute(op, fields, &[], indexes)
     }
     fn cancel(&self) -> Result<usize> {
         self.request("r:cancel", json!({}))?;

@@ -17,6 +17,11 @@ var offerScript = valkey.NewLuaScript(protocol.Offer())
 var turnScript = valkey.NewLuaScript(protocol.Turn())
 var fanoutScript = valkey.NewLuaScript(protocol.Fanout())
 
+// Offers pause for this long after a shard declines the compact route.
+const offerPause = 100 * time.Millisecond
+
+var processStart = time.Now()
+
 func (q *DistributedClient) fast() bool {
 	return q.opts.Extra["fastSingle"] == true || q.opts.Extra["fastSingle"] == nil && len(q.opts.FanoutGroups) > 0
 }
@@ -49,6 +54,11 @@ func (q *DistributedClient) offer(ctx context.Context, l int64, e Event, ttl int
 	}
 	scheduled := !e.ScheduledAt.IsZero()
 	c := q.nodes[owner(e.ID, len(q.nodes))]
+	// A shard has one compact route. While others compete for it, each
+	// attempt would cost two extra requests before the ordinary publication.
+	if time.Since(processStart) < time.Duration(c.offerAfter.Load()) {
+		return -1, nil
+	}
 	body := e.Payload
 	flag := byte('0')
 	if c.compress {
@@ -111,6 +121,7 @@ func (q *DistributedClient) offer(ctx context.Context, l int64, e Event, ttl int
 			break
 		}
 	}
+	c.offerAfter.Store(int64(time.Since(processStart) + offerPause))
 	return -1, nil
 }
 
@@ -184,6 +195,19 @@ func (c *Client) compactRead(ctx context.Context, kind, who, token, seed, worker
 			return Delivery{}, -3, err
 		}
 	}
+}
+
+// A claim that follows an ordinary read asks for ordinary records directly.
+// The script declines it untouched once a compact route serves the reader.
+func (c *Client) compactAgain(reply message) bool {
+	if !reply.IsInt64() {
+		return false
+	}
+	if n, _ := reply.AsInt64(); n != -1 {
+		return false
+	}
+	c.ordinary.Store(false)
+	return true
 }
 
 func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token string, p Object, joint bool) (Object, error) {
@@ -288,9 +312,9 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 			start = 0
 		}
 	}
-	for j := range ids {
-		ix := ids[(start+j)%len(ids)]
+	for ix := range q.dueShards(ctx, ids, start, who) {
 		c := q.nodes[ix]
+	retry:
 		var tickets []string
 		var seed string
 		if joint {
@@ -303,8 +327,13 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 			seed = q.seed(ix)
 		}
 		status := int64(-1)
-		cold := false
-		if q.fast() || joint {
+		var cold any
+		if !joint && q.fast() && c.ordinary.Load() {
+			cold = "probe"
+			if token != "" {
+				cold = "turn"
+			}
+		} else if q.fast() || joint {
 			var d Delivery
 			d, status, e = c.compactRead(ctx, kind, who, token, seed, worker, scheduled)
 			if e == errAssignmentLost {
@@ -322,7 +351,14 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 				}
 				return out, nil
 			}
-			cold = status == -1 && token == "" && !joint
+			if status == -1 && !joint {
+				c.ordinary.Store(true)
+				// A publisher can prime a compact route after the miss. Do not
+				// expand that new route to satisfy the earlier empty poll.
+				if token == "" {
+					cold = true
+				}
+			}
 		}
 		if status < 0 && status != -2 {
 			args := params{"lane": decimal(lane), "scheduled": scheduled}
@@ -341,10 +377,8 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 				}
 			} else {
 				args["limit"], args["decode"], args["seed"], args["name"] = 1, true, seed, g
-				// A publisher can prime a compact route after the miss. Do not
-				// expand that new route to satisfy the earlier empty poll.
-				if cold {
-					args["cold"] = true
+				if cold != nil {
+					args["cold"] = cold
 				}
 				if worker != "" {
 					args["worker"] = worker
@@ -363,6 +397,9 @@ func (q *DistributedClient) turnEvent(ctx context.Context, lane int64, g, token 
 				}
 				if e != nil {
 					return nil, e
+				}
+				if c.compactAgain(m) {
+					goto retry
 				}
 				rows, e := c.deliveries(m, 1, false, cache)
 				if e != nil {

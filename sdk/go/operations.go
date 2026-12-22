@@ -3,11 +3,14 @@ package tammar
 import (
 	"context"
 	"encoding/json"
-	"github.com/valkey-io/valkey-go"
+	"errors"
 	"math"
 	"slices"
 	"sort"
 	"strconv"
+	"time"
+
+	"github.com/valkey-io/valkey-go"
 )
 
 func (q *DistributedClient) operation(ctx context.Context, op string, a [8]any) (any, error) {
@@ -254,7 +257,7 @@ func (q *DistributedClient) groupInfo(ctx context.Context, k string) (Object, er
 	}
 	return Object{"groupKey": k, "state": data["state"], "capacity": cap, "windowSeconds": data["seconds"], "used": used, "holdUntil": hold}, nil
 }
-func (q *DistributedClient) maintain(ctx context.Context) error {
+func (q *DistributedClient) maintain(ctx context.Context, interval time.Duration) error {
 	ids := q.assigned()
 	if q.live == "" {
 		ids = make([]int, len(q.nodes))
@@ -264,16 +267,49 @@ func (q *DistributedClient) maintain(ctx context.Context) error {
 	}
 	_, e := scatter(len(ids), func(j int) (int, error) {
 		c := q.nodes[ids[j]]
-		if _, err := c.MaintainConsumerEvents(ctx, 2048); err != nil {
-			return 0, err
+		if q.layout != "" && c.idle.resting() {
+			return 0, nil
 		}
-		if _, err := c.call(ctx, "g:maintain", params{"limit": 256, "background": true}); err != nil && !valkey.IsValkeyNil(err) {
-			return 0, err
+		due, next := c.deadline(ctx)
+		if due == 0 {
+			c.idle.rest(interval, next)
+			return 0, nil
 		}
-		_, err := c.run(ctx, "l:tick", params{"limit": 1000}, legacyIndexes)
-		return 0, err
+		c.idle.reset()
+		var events, groups, legacy error
+		if due&1 != 0 {
+			_, events = c.MaintainConsumerEvents(ctx, 2048)
+		}
+		if due&2 != 0 {
+			if _, groups = c.call(ctx, "g:maintain", params{"limit": 256, "background": true}); valkey.IsValkeyNil(groups) {
+				groups = nil
+			}
+		}
+		if due&4 != 0 {
+			_, legacy = c.run(ctx, "l:tick", params{"limit": 1000}, legacyIndexes)
+		}
+		return 0, errors.Join(events, groups, legacy)
 	})
 	return e
+}
+
+// retain runs the retention policies and finishes waiting restores. It slows down while
+// both find nothing to do.
+func (q *DistributedClient) retain(ctx context.Context, interval time.Duration) error {
+	if !q.archive.enabled.Load() || q.archive.idle.resting() {
+		return nil
+	}
+	result, err := q.archive.run(ctx, q, q.archive.pages, true)
+	if err != nil {
+		return err
+	}
+	waiting, err := q.continueRestores(ctx)
+	if waiting || result.Scanned+result.ExpiredObjects > 0 {
+		q.archive.idle.reset()
+	} else {
+		q.archive.idle.rest(interval, noDeadline)
+	}
+	return err
 }
 
 type controller struct {

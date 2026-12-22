@@ -201,7 +201,7 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         await q.publish_event(1, early)
         claimed = await q.consume_event(1, "a")
         self.assertEqual(claimed.event_id, early.event_id)
-        await wait_until(claimed.ack_due_at_ms + 1)
+        await asyncio.sleep(.02)
         late = job()
         await q.publish_event(1, late)
         await wait_until(now() + AGE_MS)
@@ -812,8 +812,7 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
 
         # Stop when the second object starts. The first restored its packets for both subscriptions.
         async def flaky(index, op, p, *args, **kwargs):
-            if (failing and op == "p:progress" and p.get("field") == keys[1]
-                    and not p.get("start") and not p.get("finish")):
+            if failing and op == "e:pack" and p["restore"]["pages"][0][0] == keys[1]:
                 raise ConnectionError("lost connection")
             return await local(index, op, p, *args, **kwargs)
         peer._local = flaky
@@ -831,6 +830,80 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         b += await self.drain(peer, 1, "b", limit=512)
         self.assertEqual(ids(a), ids([e for e in batch if e.event_id not in read]))
         self.assertEqual(ids(b), ids(batch))
+
+    async def test_recovery_restores_retries_and_packets_of_the_same_jobs(self):
+        # One subscription's retry is a separate job while another still has the packet that holds it.
+        for packed, separate in (("a", "b"), ("b", "a")):
+            with self.subTest(packed=packed):
+                name, store = namespace(), MemoryPersistenceStore()
+                q = await self.open_fresh(name, store)
+                for group in ("a", "b"):
+                    await q.create_consumer_group(1, group, max_retries=3, retry_delay_ms=1)
+                batch = [job() for _ in range(256)]
+                await q.publish_events(1, batch)
+                rows = await q.consume_events(1, separate, 100)
+                failed = rows[::10]
+                await q.ack_events(1, separate, [row.receipt for row in rows if row not in failed])
+                await wait_until(now() + AGE_MS)
+                await q.maintain_persistence()
+                await q.fail_events(1, separate, [row.receipt for row in failed], "retry")
+                await wait_until(now() + AGE_MS)
+                await q.maintain_consumer_events()
+                await wait_until(now() + AGE_MS)
+                await q.maintain_persistence(sweep=True)
+                before = await self.usage(name)
+                await self.wipe(name)
+                peer = self.open(name, store)
+                local, seen = peer._local, dict(a=[], b=[])
+
+                # A worker finishes whatever is back before recovery restores the next part.
+                async def consume(index, op, *args, **kwargs):
+                    reply = await local(index, op, *args, **kwargs)
+                    if op in ("e:pack", "e:restore"):
+                        peer._local = local
+                        self.assertLess(await self.usage(name), before * 1.5, "frames stay packed")
+                        for group in ("a", "b"):
+                            seen[group] += await self.drain(peer, 1, group, limit=256)
+                    return reply
+
+                peer._local = consume
+                await peer.maintain_persistence()
+                for group in ("a", "b"):
+                    seen[group] += await self.drain(peer, 1, group, limit=256)
+                done = {row.event_id for row in rows} - {row.event_id for row in failed}
+                self.assertEqual(sorted(set(ids(seen[packed]))), ids(batch))
+                self.assertEqual(sorted(set(ids(seen[separate]))), sorted({e.event_id for e in batch} - done))
+
+    async def test_recovery_merges_subscriptions_saved_separately_for_one_job(self):
+        name, store = namespace(), MemoryPersistenceStore()
+        q = await self.open_fresh(name, store, auto_batch=False)
+        for group in ("a", "b"):
+            await q.create_consumer_group(1, group, max_retries=3, retry_delay_ms=1)
+        only = job()
+        await q.publish_event(1, only)
+        row = await q.consume_event(1, "b")
+        await wait_until(now() + AGE_MS)
+        await q.maintain_persistence()
+        await q.fail_event(1, "b", row.receipt, "retry")
+        await wait_until(now() + AGE_MS)
+        await q.maintain_consumer_events()
+        await wait_until(now() + AGE_MS)
+        await q.maintain_persistence()
+        self.assertEqual(len(await store.list("")), 2)
+        await self.wipe(name)
+        peer = self.open(name, store)
+        local, seen = peer._local, []
+
+        async def consume(index, op, *args, **kwargs):
+            reply = await local(index, op, *args, **kwargs)
+            if op == "e:restore":
+                for group in ("a", "b"):
+                    seen.extend((group, row.event_id) for row in await self.drain(peer, 1, group))
+            return reply
+
+        peer._local = consume
+        await peer.maintain_persistence()
+        self.assertEqual(seen, [("a", only.event_id), ("b", only.event_id)])
 
     async def test_sharded_recovery_restores_each_shards_packets(self):
         name = namespace()

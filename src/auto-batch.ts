@@ -3,7 +3,7 @@ import type { PayloadCodec } from './codec.js';
 import { Admission, QueueCapacityError } from './admission.js';
 import { laneParam, type LaneId } from './lane.js';
 import { millis } from './types.js';
-import { FRAME_LIMIT, splitLargeFrame, writeArrayHeader } from './arrays.js';
+import { bodyFrames, byteaArray, FRAME_LIMIT, splitLargeFrame, unpackBodies, writeArrayHeader } from './arrays.js';
 import { routeId } from './shard-data.js';
 
 export interface AutoBatchOptions {
@@ -21,6 +21,13 @@ export interface AutoBatchOptions {
 }
 
 type Kind = 's1' | 'event' | 'text' | 'scheduled';
+/** One type of a mixed batch. Its frames are immediate up to one index and scheduled up to the next. */
+export interface Section {
+  type: string;
+  first: number;
+  immediate: number;
+  end: number;
+}
 export interface Batch {
   kind: Kind;
   lane: LaneId;
@@ -38,15 +45,47 @@ export interface Batch {
   /** Reserved only for an explicit batch sent to one shard. */
   envelopes?: Buffer;
   immediateFrames?: number;
+  /** Set when a packed batch holds several types. */
+  sections?: Section[];
   /** Returned by identity only when the packed command declined without writing. */
   splitOnRetry?: boolean[];
+  /** Lifetimes and requirements of single events that only share a command. */
+  each?: Pick<Batch, 'ttl' | 'requiredGroups'>[];
+  /** The new events, found by a read-only check of a partial replay. */
+  fresh?: boolean[];
 }
 const MAX_ITEMS = 1000;
-interface BatchResult { mask: boolean[]; offset: number }
+// A divided batch can hold an error for a caller and results for its neighbors.
+type Outcome = boolean | Error;
+interface BatchResult { mask: Outcome[]; offset: number }
 
 // Each caller receives its own bit. Share selectors across windows and shards.
 const selectResult = Array.from({ length: MAX_ITEMS }, (_, i) =>
-  ({ mask, offset }: BatchResult) => mask[offset + i]);
+  ({ mask, offset }: BatchResult) => {
+    const outcome = mask[offset + i];
+    if (typeof outcome !== 'boolean') throw outcome;
+    return outcome;
+  });
+
+const conflicting = (error: unknown) =>
+  error instanceof Error && /^(ERR )?conflicting (event|message) ID$/.test(error.message);
+// Nothing was written, and another event of the command may be at fault.
+const refused = (error: unknown) => conflicting(error) || (error instanceof Error &&
+  /^ERR (duplicate ID in batch|no subscriber for event type|required consumer group missing or not subscribed)$/.test(error.message));
+
+// Copy selected rows into frames of their own. Immediate rows stay ahead of scheduled ones.
+export function selectRows(b: Batch, indexes: number[], bodies = (b.frames ?? [b.bodies]).flatMap(data => unpackBodies(data))): Batch {
+  const pick = <T>(values: T[]) => indexes.map(i => values[i]);
+  const rows = pick(bodies);
+  const due = b.immediateFrames ? indexes.findIndex(i => b.timestamps![i] !== undefined) : 0;
+  const frames = b.kind !== 'event' ? [byteaArray(rows)] : bodyFrames(due > 0 ? rows.slice(0, due) : rows);
+  const immediateFrames = due > 0 ? frames.length : undefined;
+  if (due > 0) frames.push(...bodyFrames(rows.slice(due)));
+  return { kind: b.kind, lane: b.lane, ttl: b.ttl, commonType: b.commonType, requiredGroups: b.requiredGroups,
+    requiredByType: b.requiredByType, ids: pick(b.ids), types: b.types && pick(b.types), dates: b.dates && pick(b.dates),
+    timestamps: b.timestamps && due >= 0 ? pick(b.timestamps) : undefined,
+    bodies: frames[0], frames: frames.length > 1 ? frames : undefined, immediateFrames };
+}
 
 interface Bucket extends Batch, FrameBudget {
   key?: string;
@@ -464,6 +503,7 @@ export class AutoBatcher {
   private readonly expire = () => {
     this.timer = undefined;
     let now = 0;
+    const ready: Bucket[] = [];
     for (const b of this.buckets.values()) {
       if (b.deadline > now) now = Math.floor(performance.now());
       const remaining = b.deadline - now;
@@ -477,9 +517,53 @@ export class AutoBatcher {
           ? 64 * Math.ceil(b.ids.length / 48)
           : 16 * Math.ceil(b.ids.length / 16);
       }
-      this.dispatch(b);
+      ready.push(b);
     }
+    this.release(ready);
   };
+
+  // A lone event keeps its own record. Lifetimes, types, due times and requirements may
+  // differ within a command, so events that found no company still share round trips.
+  private release(buckets: Iterable<Bucket>) {
+    const lanes = new Map<string, Bucket[]>();
+    for (const b of buckets) {
+      // Its partner may have taken it along already.
+      if (!this.buckets.has(b)) continue;
+      if (b.kind !== 'event' || b.ids.length > 1 || this.joint) {
+        this.dispatch(b);
+        continue;
+      }
+      const key = b.shard + '/' + b.lane;
+      const peers = lanes.get(key);
+      if (peers) peers.push(b);
+      else lanes.set(key, [b]);
+    }
+    for (const peers of lanes.values()) {
+      for (let start = 0; start < peers.length;) {
+        let end = start, size = 0;
+        while (end < peers.length && end - start < this.items && (end === start || size + peers[end].size <= this.bytes))
+          size += peers[end++].size;
+        this.dispatchTogether(peers.slice(start, end));
+        start = end;
+      }
+    }
+  }
+
+  private dispatchTogether(peers: Bucket[]) {
+    if (peers.length === 1) return this.dispatch(peers[0]);
+    const storage = peers.map(b => this.seal(b));
+    const [{ kind, lane, shard, bodies }] = peers;
+    const batch = {
+      kind, lane, shard, ttl: null, each: peers, ids: peers.map(b => b.ids[0]), types: peers.map(b => b.commonType ?? b.types![0]),
+      dates: peers.map(b => b.timestamps ? new Date(b.timestamps[0]) : b.dates?.[0] ?? null),
+      bodies, frames: peers.map(b => b.bodies),
+    };
+    const joined = this.send(batch).then(mask => {
+      validateMask(mask, peers.length);
+      return mask;
+    });
+    for (const [i, b] of peers.entries()) this.track(this.commit(b, storage[i], joined, i));
+  }
 
   private companion(b: Bucket) {
     if (!this.joint || !this.coalesceMs || !this.targets || !b.commonType || (b.timeBucket ?? 0) !== 0) return;
@@ -550,17 +634,36 @@ export class AutoBatcher {
     void send.then(remove, remove);
   }
 
+  private async attempt(b: Batch): Promise<Outcome[]> {
+    try {
+      const mask = await this.send(b);
+      validateMask(mask, b.ids.length);
+      return mask;
+    } catch (error) {
+      if (!conflicting(error) || b.ids.length === 1) throw error;
+    }
+    // The store refuses a conflict before writing. Halve the batch until only that call fails.
+    const indexes = [...b.ids.keys()];
+    const middle = indexes.length >> 1;
+    const outcomes = await Promise.all([indexes.slice(0, middle), indexes.slice(middle)].map(half =>
+      this.attempt(selectRows(b, half)).catch((error): Outcome[] => new Array(half.length).fill(error))));
+    return outcomes.flat();
+  }
+
   private async commit(b: Bucket, storage: Buffer, joined?: Promise<boolean[] | undefined>, offset = 0): Promise<void> {
     try {
-      let mask = joined && await joined;
+      let mask: Outcome[] | undefined = joined && await joined.catch((error): undefined => {
+        if (!refused(error)) throw error;
+      });
       if (!mask) {
-        mask = await this.send(b);
-        validateMask(mask, b.ids.length);
+        mask = await this.attempt(b);
         offset = 0;
       }
       // Reuse only fully sent buffers. Never recycle a failed or pending write.
       this.pool.put(storage);
       b.result.resolve({ mask, offset });
+      const failure = mask.find(outcome => typeof outcome !== 'boolean');
+      if (failure) throw failure;
     } catch (error) {
       b.result.reject(error);
       throw error;
@@ -578,7 +681,7 @@ export class AutoBatcher {
   }
 
   async flush(): Promise<void> {
-    for (const b of this.buckets.values()) this.dispatch(b);
+    this.release(this.buckets);
     this.disarm();
     const results = await Promise.allSettled(this.sends);
     const errors = results.filter((r) => r.status === 'rejected');

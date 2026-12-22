@@ -155,14 +155,11 @@ test('an archive checkpoint survives a lost upload reply and prevents a second w
 })
 
 test('detached lanes leave no binding behind in the group index', async t => {
-  const { Redis } = await import('ioredis')
-  const redis = new Redis('redis://127.0.0.1:6379')
-  t.after(() => redis.disconnect())
   const name = namespace()
   const queue = open(t, name)
   await queue.createGroup('campaign:1')
   await queue.setQuota(key, 1, 1000)
-  const fields = async () => (await redis.hkeys(`{tammar:${name}}:groups`)).filter(field => /^l\d/.test(field)).sort()
+  const fields = async () => (await queue.engine.client.hkeys(`{tammar:${name}}:groups`)).filter(field => /^l\d/.test(field)).sort()
   for (let lane = 1; lane <= 50; lane++) {
     await queue.attachGroup(lane, 'campaign:1')
     await queue.setLaneQuotas(lane, [key])

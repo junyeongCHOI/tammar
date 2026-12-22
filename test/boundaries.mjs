@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { test as nodeTest } from 'node:test'
-import { Redis } from 'ioredis'
 import { Queue as BunQueue } from '../dist/bun.js'
 import { createDeliveryHandler, createValkeyDeliveryFence, DeliveryUncertainError, Queue } from '../dist/index.js'
 import { waitUntil } from './wait-until.mjs'
@@ -280,14 +279,12 @@ for (const readyFanout of [false, true]) {
 }
 
 test('a delivery reservation distinguishes pending, completed and independent destinations', async t => {
-  const client = new Redis(url)
-  t.after(() => client.disconnect())
   const name = namespace()
   const q = open(t, { namespace: name })
   await q.createConsumerGroup(1, 'g')
   await q.publishEvent(1, job())
   const event = await q.consumeEvent(1, 'g')
-  const fence = createValkeyDeliveryFence(client, { namespace: name })
+  const fence = createValkeyDeliveryFence(q.engine.client, { namespace: name })
   const options = { namespace: name, lane: 1, group: 'g', mode: 'fenced', destination: 'mail', fence }
   const started = Promise.withResolvers()
   const pending = Promise.withResolvers()

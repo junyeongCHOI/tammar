@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net"
 	"net/url"
@@ -55,7 +56,7 @@ type DistributedOptions struct {
 	Persistence                   *PersistenceOptions // nil keeps persistence off.
 	Extra                         Object
 	MaxInflight                   int
-	OnIdleError                   func(error)
+	OnIdleError                   func(error) // nil logs a warning.
 }
 
 type DistributedClient struct {
@@ -68,6 +69,7 @@ type DistributedClient struct {
 	member, live                               string
 	lease                                      time.Duration
 	refresh, plan                              sync.Mutex
+	repairs                                    repairing
 	stop                                       context.CancelFunc
 	done                                       chan struct{}
 	tasks                                      sync.WaitGroup
@@ -78,6 +80,7 @@ type DistributedClient struct {
 	archive                                    retention
 	batch                                      publisher
 	single                                     singleReadHint
+	scans                                      scanPositions
 	singleGroups                               string
 	buffers                                    sync.Map
 	admission                                  sync.Mutex
@@ -308,16 +311,8 @@ func OpenDistributed(ctx context.Context, o DistributedOptions) (*DistributedCli
 	}
 	if ms != 0 {
 		d := time.Duration(ms) * time.Millisecond
-		q.periodic(bg, d, q.maintain)
-		q.periodic(bg, d, func(ctx context.Context) error {
-			if !q.archive.enabled.Load() {
-				return nil
-			}
-			if _, e := q.archive.run(ctx, q, q.archive.pages, true); e != nil {
-				return e
-			}
-			return q.continueRestores(ctx)
-		})
+		q.periodic(bg, d, func(ctx context.Context) error { return q.maintain(ctx, d) })
+		q.periodic(bg, d, func(ctx context.Context) error { return q.retain(ctx, d) })
 	}
 	if settings != nil {
 		q.persistence = &persistWorker{q: q, s: settings, shards: map[int]*shardPersist{}}
@@ -339,12 +334,20 @@ func (q *DistributedClient) periodic(ctx context.Context, d time.Duration, work 
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				if err := work(ctx); err != nil && ctx.Err() == nil && q.opts.OnIdleError != nil {
-					q.opts.OnIdleError(err)
+				if err := work(ctx); err != nil && ctx.Err() == nil {
+					q.report(err)
 				}
 			}
 		}
 	}()
+}
+
+func (q *DistributedClient) report(err error) {
+	if q.opts.OnIdleError != nil {
+		q.opts.OnIdleError(err)
+		return
+	}
+	slog.Warn("tammar: background operation failed, set OnIdleError to handle it", "error", err)
 }
 
 func (q *DistributedClient) Close() error {

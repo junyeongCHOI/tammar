@@ -19,11 +19,11 @@ import { SHA256_SIZE, signFrames } from './signatures.js';
 import { idleReporter, type QueueOptions } from './base.js';
 import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type EventBlock } from './event-block.js';
 import { BulkBatcher } from './bulk.js';
-import type { Batch } from './auto-batch.js';
+import { selectRows, type Batch } from './auto-batch.js';
 import { linkSignals, pollWorkers, type WorkerPoolOptions } from './workers.js';
 import { eventSignature, PayloadCodec, pooledRawFrame, reservedRawFrame } from './codec.js';
 import { LegacyQueue } from './legacy.js';
-import { COMBINE_LIMIT } from './packed-writes.js';
+import { COMBINE_LIMIT, MAX_ROUTES, type Replay, type Route } from './packed-writes.js';
 import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, FRAME_LIMIT, copyRange, blockFrame, readFrame, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
 import { finishMaintenance } from './shard-router.js';
 import { batchIds, scatter } from './shard-data.js';
@@ -38,6 +38,7 @@ import {
   eventBatch,
   eventBuffer,
   prepareEvents,
+  packTypes,
   PAGE_FRAMES,
   MAX_READY_PAGES,
   eventLimit,
@@ -234,6 +235,7 @@ export class Queue extends LegacyQueue {
     if (this.closing) throw new Error('Queue closed');
     await this.track(this.retention.configure(target, policy));
     this.retentionEnabled = true;
+    this.retentionIdle.reset();
   }
 
   async getRetention(target: RetentionTarget) {
@@ -247,19 +249,23 @@ export class Queue extends LegacyQueue {
   }
 
   protected override async maintainRetentionTick() {
-    await this.retention.run(this.assignedShards(), undefined, true);
+    const { scanned, expiredObjects } = await this.retention.run(this.assignedShards(), undefined, true);
+    let busy = scanned + expiredObjects > 0;
     // Finish restores whose jobs waited for another subscription.
-    if (!this.archiveSink?.readPage) return;
-    for (const shard of this.assignedShards()) {
+    for (const shard of this.archiveSink?.readPage ? this.assignedShards() : []) {
       const ids: Buffer[] = await this.engine.run('p:restores', { shard }, [], ['restores']);
+      busy ||= ids.length > 0;
       for (const raw of ids) {
         const id = raw.toString();
         const split = id.indexOf(':', 2);
+        if (this.closing) return;
         // A failed restore waits for its retry time. It does not hold up the others.
-        await restorePages(this.restoring, this.archiveSink, shard, id.slice(2, split), id.slice(split + 1), false)
+        await restorePages(this.restoring, this.archiveSink!, shard, id.slice(2, split), id.slice(split + 1), false)
           .catch(this.restoring.report);
       }
     }
+    if (busy) this.retentionIdle.reset();
+    else this.retentionIdle.rest();
   }
 
   /** Run one persistence pass now. A sweep also deletes objects whose jobs are gone. */
@@ -293,7 +299,7 @@ export class Queue extends LegacyQueue {
     this.restoring = {
       run: (op, p, bodies, indexes) => this.engine.run(op, p, bodies, indexes),
       encoder: this.encoder, decoder: this.decoder, shardCount: this.shardCount, grace: this.engine.grace,
-      report: idleReporter(options.onIdleError),
+      report: idleReporter(options.onIdleError), closing: () => !!this.closing,
     };
     if (persistence) {
       this.persistence = new PersistenceWorker(this.restoring,
@@ -506,7 +512,7 @@ export class Queue extends LegacyQueue {
     const timeAt = (i: number) => b.timestamps?.[i] ?? b.dates?.[i]?.getTime() ?? false;
     const at = timeAt(0);
     let uniform = true;
-    let packable = true;
+    let packable = !b.each;
     // Immediate and scheduled streams each start at a frame boundary.
     if (b.commonType && ((!b.timestamps && !b.dates) || this.fanoutGroups)) {
       if (b.immediateFrames) uniform = false;
@@ -515,7 +521,8 @@ export class Queue extends LegacyQueue {
           if ((b.timestamps[i] ?? false) !== at) { uniform = false; break; }
         }
       }
-    } else {
+    } else if (b.sections) uniform = false;
+    else {
       for (let i = 1; i < count; i++) {
         const t = timeAt(i);
         if (typeAt(i) !== kind || (!b.immediateFrames && (t === false) !== (at === false))) {
@@ -526,22 +533,30 @@ export class Queue extends LegacyQueue {
       }
     }
     const times = () => {
-      if (uniform || !packable) return;
-      if (b.timestamps && !b.immediateFrames) return b.timestamps;
+      if (uniform || !packable || (!b.timestamps && !b.dates)) return;
+      if (b.timestamps && !b.immediateFrames && !b.sections) return b.timestamps;
       return b.ids.map((_, i) => timeAt(i) || 0);
     };
     const timestamp = (i: number) => uniform ? at : timeAt(i);
     let requiredGroups = b.requiredGroups;
-    if (packable && b.requiredByType) {
-      const names = b.requiredByType.get(kind);
-      if (names) requiredGroups = requiredGroups ? Array.from(new Set([...requiredGroups, ...names])) : [...names];
-    }
+    const guard = (type: string) => {
+      const names = b.requiredByType?.get(type);
+      return names ? [...new Set([...b.requiredGroups ?? [], ...names])] : b.requiredGroups;
+    };
+    if (packable && !b.sections) requiredGroups = guard(kind);
+    // Each type of a mixed batch is a route of one command, so a shard still accepts all or nothing.
+    const routes = b.sections?.map((s): Route => {
+      const names = guard(s.type);
+      const route: Route = [lane, s.type, timestamp(s.first), s.immediate, s.end];
+      if (names) route.push(names);
+      return route;
+    });
     let hashes: Buffer | undefined;
     const signatures = () => (hashes ??= signFrames(b.frames ?? [b.bodies], count,
       lane, b.commonType ?? typeAt, timestamp, uniform, bodies));
     let verified: string[] | undefined;
-    const send = async (wireBodies: Buffer[], packed: boolean, items: unknown[][]) => {
-      if (!packable && b.requiredByType) {
+    const send = async (wireBodies: Buffer[], packed: boolean, items: unknown[][], checking = validateOnly) => {
+      if ((!packable || b.sections) && b.requiredByType) {
         // Carry each type's requirements once, including on mixed replay retries.
         const sent = new Set<string>();
         for (let i = 0; i < items.length; i++) {
@@ -554,7 +569,7 @@ export class Queue extends LegacyQueue {
         }
       }
       const args = publication({ lane, items, packed, batch: packed ? randomUUID() : undefined,
-        ttl: b.ttl ?? false, validateOnly }, requiredGroups);
+        ttl: b.ttl ?? false, validateOnly: checking }, requiredGroups);
       for (let round = 0; round <= items.length; round++) {
         const result = await this.engine.run('e:publish', args, wireBodies);
         if (!Array.isArray(result) || result[0] !== -2) return result;
@@ -583,19 +598,22 @@ export class Queue extends LegacyQueue {
       pos,
       enc,
       verified?.[i],
+      ...b.each ? [b.each[i].requiredGroups ?? false, b.each[i].ttl ?? false] : [],
     ];
     const mask = (a: unknown): boolean[] => {
       if (!Array.isArray(a) || a.length !== count || !a.every((x) => x === 0 || x === 1))
         throw new Error('Invalid publish result');
       return a.map(Boolean);
     };
-    function verifyReplay(result: [Buffer, [number, number, number | null][]][], codec: PayloadCodec) {
+    function verifyReplay(replies: Replay[], codec: PayloadCodec) {
       // The store matched each live ID, lane and type. Verify exact times and uncompressed bytes.
       const seen = new Uint8Array(count);
       let checked = 0;
-      for (const [wire, slots] of result) {
+      for (const [r, reply] of replies.entries()) for (const [wire, slots] of reply) {
         const original = unpackBodies(codec.decodeFrame(wire), true);
-        for (const [i, position, when] of slots) {
+        for (const [index, position, when] of slots) {
+          // Each route counts from its own first event.
+          const i = index + (b.sections?.[r].first ?? 0);
           if (!Number.isInteger(i) || seen[i] !== 0 || !Number.isInteger(position) || !original[position])
             throw new Error('Invalid publication replay');
           if ((when === null ? false : when) !== timestamp(i) || !original[position].equals(bodies()[i]))
@@ -607,18 +625,37 @@ export class Queue extends LegacyQueue {
       if (checked !== count) throw new Error('Incomplete publication replay');
       return new Array<boolean>(count).fill(false);
     }
-    if (validateOnly && packable) {
+    if (validateOnly && packable && (!routes || routes.length <= MAX_ROUTES)) {
       // The sealed shard keeps the same ID order for validation and commit.
       if (this.shardCount > 1) b.packedIds ??= packIds(b.ids);
       const result = await this.engine.run('e:pack', publication({
-        lane, ids: b.ids, packedIds: b.packedIds, kind, validateOnly
-      }, requiredGroups));
+        lane, ids: b.ids, packedIds: b.packedIds, kind, validateOnly,
+        ...routes && { routes, sizes: b.sections!.map((s, i) => (b.sections![i + 1]?.first ?? count) - s.first) }
+      }, routes ? undefined : requiredGroups));
       if (result === 1) return [];
-      if (Array.isArray(result)) return verifyReplay(result, this.frame ?? new PayloadCodec({ maxBytes: FRAME_LIMIT }));
+      if (Array.isArray(result))
+        return verifyReplay(routes ? result : [result], this.frame ?? new PayloadCodec({ maxBytes: FRAME_LIMIT }));
     }
-    const checkItems = async () => mask(await send([], false, b.ids.map((_, i) => item(i, i + 1, false, false))));
+    const checkItems = async () => {
+      const fresh = mask(await send([], false, b.ids.map((_, i) => item(i, i + 1, false, false)), true));
+      if (fresh.includes(true) && fresh.includes(false)) b.fresh = fresh;
+      return fresh;
+    };
+    // A replay mixed with new events would store each new one separately. Pack only those.
+    const commitFresh = async (fresh: boolean[]) => {
+      const indexes = [...fresh.keys()].filter(i => fresh[i]);
+      const added = await this.commitBatch(b.sections
+        ? packTypes(b.lane, b.ttl, b.ids, b.types!, b.timestamps, bodies(), indexes, b.requiredGroups, b.requiredByType)
+        : selectRows(b, indexes, bodies()));
+      const result = new Array<boolean>(count).fill(false);
+      for (const [i, index] of indexes.entries()) result[index] = added[i];
+      return result;
+    };
+    if (b.fresh && !validateOnly) return commitFresh(b.fresh);
     let plain = 0;
-    if (this.pack && this.frame && (count >= 2 || this.fanoutGroups) && packable) {
+    // A frame of one event costs more than its own record.
+    if (this.pack && this.frame && packable && (this.fanoutGroups || count >= 2 * (routes ? b.frames!.length : 1)) &&
+        (!routes || routes.length <= MAX_ROUTES)) {
       const frames: Buffer[] = [];
       const groups: [string, number][] = [];
       const source = b.frames ?? [b.bodies];
@@ -651,8 +688,8 @@ export class Queue extends LegacyQueue {
             ? pooledRawFrame(source[i], pool, storage ??= [])
             : this.frame.rawFrame(source[i]);
         }
-        const clock = !uniform
-          ? compactSchedule(b.timestamps ?? b.dates!, groups, b.immediateFrames) : undefined;
+        const dates = b.timestamps ?? b.dates;
+        const clock = !uniform && dates ? compactSchedule(dates, groups) : undefined;
         const accepted = await this.engine.run(
           'e:pack',
           publication({
@@ -671,7 +708,8 @@ export class Queue extends LegacyQueue {
             coalesce: this.fanoutCoalesceMs,
             ttl: b.ttl ?? false,
             frames: groups,
-          }, requiredGroups),
+            ...routes && { routes },
+          }, routes ? undefined : requiredGroups),
           frames
         );
         // A fallback may still need the envelopes. Only recycle confirmed writes.
@@ -681,9 +719,11 @@ export class Queue extends LegacyQueue {
         }
         if (accepted === 1 && validateOnly) return [];
         if (accepted === 1 || accepted === 2) return new Array<boolean>(count).fill(accepted === 1);
-        if (Array.isArray(accepted)) return b.splitOnRetry ?? verifyReplay(accepted, this.frame);
+        if (Array.isArray(accepted)) return b.splitOnRetry ?? verifyReplay([accepted], this.frame);
         if (accepted === 0 && b.splitOnRetry) return b.splitOnRetry;
-        if (validateOnly) return checkItems();
+        const fresh = await checkItems();
+        if (validateOnly || !fresh.includes(true)) return fresh;
+        if (b.fresh) return commitFresh(b.fresh);
         // Check duplicate IDs across the full request before writing.
         const packedItems: unknown[][] = [];
         for (const [i, [, n]] of groups.entries()) {
@@ -699,7 +739,7 @@ export class Queue extends LegacyQueue {
     const raw = bodies();
     const encoded = plain === count ? raw : raw.map((v) => this.encoder?.encode(v) ?? v);
     const enc = encoded[0] !== raw[0];
-    if (packable && !b.immediateFrames && raw.length >= 2 && encoded.every((v, i) => (v !== raw[i]) === enc)) {
+    if (packable && !routes && !b.immediateFrames && raw.length >= 2 && encoded.every((v, i) => (v !== raw[i]) === enc)) {
       // Share delivery metadata even if the bodies cannot benefit from compression.
       const frames: [string, number][] = [];
       for (let left = raw.length; left > 0; ) {
@@ -725,6 +765,9 @@ export class Queue extends LegacyQueue {
         encoded
       );
       if (ok === 1) return new Array<boolean>(raw.length).fill(true);
+      const fresh = await checkItems();
+      if (!fresh.includes(true)) return fresh;
+      if (b.fresh) return commitFresh(b.fresh);
     }
     return mask(
       await send(
@@ -1392,6 +1435,7 @@ export class Queue extends LegacyQueue {
   override close() {
     this.#partial?.clear();
     this.persistence?.stop();
+    this.retention.stop();
     return super.close();
   }
 
@@ -1768,7 +1812,10 @@ export class Queue extends LegacyQueue {
       deadlines[i] = leaseClock + event.ackDueAt.getTime();
       earliest = Math.min(earliest, deadlines[i]);
     }
-    const rejected = new Map<string, string[]>();
+    const rejected: string[] = [];
+    // Most failures share the first reason. Name only the receipts that differ.
+    let firstReason = '';
+    const reasons: Record<string, string> = {};
     const errors: unknown[] = [];
     let successes = new Array<string>(events.length);
     let timer: NodeJS.Timeout | undefined;
@@ -1811,9 +1858,9 @@ export class Queue extends LegacyQueue {
         } catch (cause) {
           const message = typeof cause === 'string' ? cause : cause instanceof Error ? cause.message : '';
           const reason = String(message).slice(0, 512).toWellFormed().replaceAll('\0', '').trim() || 'Event handler failed';
-          let failed = rejected.get(reason);
-          if (!failed) rejected.set(reason, (failed = []));
-          failed.push(tickets[i]);
+          firstReason ||= reason;
+          if (reason !== firstReason) reasons[tickets[i]] = reason;
+          rejected.push(tickets[i]);
           errors.push(new Error('Handler failed for ' + events[i].eventId, { cause }));
         }
       }
@@ -1832,12 +1879,12 @@ export class Queue extends LegacyQueue {
     }
     if (earlyAck) await earlyAck;
     if (skipped) errors.push(new Error('ACK deadline passed before starting ' + skipped + ' event handler(s)'));
-    await acknowledge(earlyAck || rejected.size || skipped ? successes.filter(Boolean) : successes);
-    for (const [reason, receipts] of rejected) {
+    await acknowledge(earlyAck || rejected.length || skipped ? successes.filter(Boolean) : successes);
+    if (rejected.length) {
       try {
-        if ((await this.failEvents(lane, group, receipts, reason)) !== receipts.length) {
-          throw new Error('One or more event failure receipts were rejected');
-        }
+        const count = await this.engine.run('e:fail',
+          { ...subscriber(lane, group), ids: rejected, reason: firstReason, reasons });
+        if (count !== rejected.length) throw new Error('One or more event failure receipts were rejected');
       } catch (error) {
         errors.push(error);
       }

@@ -291,12 +291,14 @@ local function deadFrame(f,groups)
     local fields,dead={},{}
     local fixed=f.timeout and ts(f.timeout.due) or (not f.ttl and ts(f.ex))
     for i=1,f.n do
-        local id=packetId(f,pos(f,i))
-        fields[#fields+1]='e:'..id
-        fields[#fields+1]=f.body..string.char(i)
-        local tail='|'..(fixed or ts(expiry(f,i)))..':'..id
-        for _,gid in ipairs(groups) do
-            dead[#dead+1]=0; dead[#dead+1]=gid..tail
+        if not marked(f,i) then
+            local id=packetId(f,pos(f,i))
+            fields[#fields+1]='e:'..id
+            fields[#fields+1]=f.body..string.char(i)
+            local tail='|'..(fixed or ts(expiry(f,i)))..':'..id
+            for _,gid in ipairs(groups) do
+                dead[#dead+1]=0; dead[#dead+1]=gid..tail
+            end
         end
     end
     fields[#fields+1]='P:'..f.body
@@ -304,13 +306,16 @@ local function deadFrame(f,groups)
     call('HSET',S,unpack(fields))
     flushArgs('ZADD',D,dead)
 end
+local function canRetry(f,gid,due)
+    local g=config('g:'..gid)
+    return g.maxRetries>0 and (not f.ex or math.max(now,due+math.min(g.retryMaxMs,g.retryDelayMs))<expiry(f,f.n))
+end
 local function timedOutFrame(f)
     local due=f.clockDue
     if due>now or f.sparse or not f.bin or f.separate then return end
     local groups,roots={},{}
     for gid,a in pairs(f.groups) do
-        local g=config('g:'..gid)
-        if g.maxRetries>0 and (not f.ex or math.max(now,due+math.min(g.retryMaxMs,g.retryDelayMs))<expiry(f,f.n)) then return end
+        if canRetry(f,gid,due) then return end
         groups[#groups+1]=gid
         roots[#roots+1]='r:'..a.root
     end
@@ -324,6 +329,30 @@ local function timedOutFrame(f)
     call('ZREM',T,timer)
     countExtra('timers',1-f.n*#groups)
     return f.n*#groups
+end
+-- The last unfinished subscriber can use the same form if one lease holds all its events.
+local function timedOutRest(f,gid,v)
+    if not f.bin or f.separate or f.clock or v.last<f.n or v.special then return end
+    for other,w in pairs(f.groups) do
+        if other~=gid and overlaps({lo=bit.bnot(w.lo or 0),hi=bit.bnot(w.hi or 0)},1,f.n) then return end
+    end
+    local timeout
+    local roots={}
+    for _,a in ipairs(v.parts) do
+        if a.due then
+            if timeout and (a.due~=timeout.due or a.worker~=timeout.worker) then return end
+            timeout={due=a.due,worker=a.worker}
+        end
+        roots[#roots+1]='r:'..a.root
+    end
+    if not timeout or timeout.due>now or canRetry(f,gid,timeout.due) then return end
+    if v.closed then trimClosed(v,roots); v.closed=nil end
+    f.timeout=timeout
+    v.parts={}
+    sync(f,gid,v,v.last)
+    deadFrame(f,{gid})
+    flushArgs('HDEL',S,roots)
+    return f.left
 end
 -- A wholly expired, untouched packet can enter all required DLQs in one pass.
 local function expireIntact(f)
@@ -443,6 +472,8 @@ local function expirePacket(f,gid,whole)
     if moved then return true,moved end
     promote(f)
     local v=f.groups[gid]
+    moved=whole and timedOutRest(f,gid,v)
+    if moved then return true,moved end
     local g=config('g:'..gid)
     local old=v.last
     while v.last<f.n and f.ex and expiry(f,v.last+1)<=now do
@@ -604,7 +635,9 @@ local function settleSparse(f,gid,root,n,offset,turn,offsets)
                             end
                         end
                     else
-                        if policy then exception(f,gid,v,i,a,policy,p.reason,now)
+                        if policy then
+                            local reason=p.reasons and p.reasons[ticket(root,index+1)] or p.reason
+                            exception(f,gid,v,i,a,policy,reason,now)
                         else
                             mark(v,i)
                             if not f.patch then retire(f,i) end

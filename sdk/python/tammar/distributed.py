@@ -16,6 +16,8 @@ from ._archive import Archive
 from ._pages import Pages, event_dict
 from ._legacy import Legacy, milliseconds
 from ._persistence import Persistence, forget_pages, persistence_options, restore_pages
+from ._probes import rounds
+from ._repair import Repair
 from ._single import Single
 from ._router import Router, _seed, scatter
 from ._workers import _call, poll, process
@@ -44,7 +46,7 @@ class DeliveryUncertainError(RuntimeError):
         super().__init__("Reconcile the pending delivery before retrying")
 
 
-class DistributedQueue(Single, Pages, Legacy, Archive, Router):
+class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
     def __init__(self, shards=None, *, max_pending=16384, timeout=30, options=None, **settings):
         config = dict(options or {})
         config.update(_options(settings))
@@ -98,8 +100,7 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
             done.set_result(None)
 
     async def flush(self):
-        for key in tuple(self._pending):
-            self._flush(key)
+        self._release(tuple(self._pending))
         if self._publications:
             await asyncio.wait(self._publications.copy())
         tasks = [*self._tasks, *(chan.flush() for chan in self._channels)]
@@ -164,37 +165,39 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
         if _probe:
             args["cold"] = "turn" if tokens else "probe"
         suffix = str(uuid4())[2:] if len(active) > 1 else None
-        for i in active:
-            args["seed"] = f"{i:02x}" + suffix if suffix else _seed(i)
-            if timed:
-                start = asyncio.get_running_loop().time()
-            rows = await self._local(i, "e:claim", args)
-            if _probe and rows == -1:
-                # The server found a compact queue before settling any receipt.
-                return 0, None, None
-            if tokens:
-                # Later probes must never submit an ACK again.
-                single = args.pop("previous", None)
-                args.pop("ids", None)
-                args.pop("expected", None)
-                if rows is None and single:
-                    return 0, [], None
-                if not single and rows == -4:
-                    # The combined operation declined a range without settling it.
-                    count = ack_count(await self._run("e:ack", dict(route, ids=tokens, turn=True)), expected)
-                    if count != expected:
-                        return count, [], None
-                    rows = await self._local(i, "e:claim", args)
-                elif not single and not isinstance(rows, list):
-                    return ack_count(rows, expected), [], None
-                tokens = ()
-            if not isinstance(rows, list):
-                raise RuntimeError("Invalid claim reply")
-            if rows:
-                if timed and (len(rows) < 2 or type(rows[-1]) is not int or rows[-1] < 0):
-                    raise RuntimeError("Invalid claim clock")
-                clock = start - rows.pop() / 1000 if timed else None
-                return expected, self._codec.rows(rows, cache=cache, limit=limit), clock
+        target = f"{args['lane']}|{int(scheduled)}|{group}"
+        for part in rounds(active):
+            for i in await self._due_shards(part, target):
+                args["seed"] = f"{i:02x}" + suffix if suffix else _seed(i)
+                if timed:
+                    start = asyncio.get_running_loop().time()
+                rows = await self._local(i, "e:claim", args)
+                if _probe and rows == -1:
+                    # The server found a compact queue before settling any receipt.
+                    return 0, None, None
+                if tokens:
+                    # Later probes must never submit an ACK again.
+                    single = args.pop("previous", None)
+                    args.pop("ids", None)
+                    args.pop("expected", None)
+                    if rows is None and single:
+                        return 0, [], None
+                    if not single and rows == -4:
+                        # The combined operation declined a range without settling it.
+                        count = ack_count(await self._run("e:ack", dict(route, ids=tokens, turn=True)), expected)
+                        if count != expected:
+                            return count, [], None
+                        rows = await self._local(i, "e:claim", args)
+                    elif not single and not isinstance(rows, list):
+                        return ack_count(rows, expected), [], None
+                    tokens = ()
+                if not isinstance(rows, list):
+                    raise RuntimeError("Invalid claim reply")
+                if rows:
+                    if timed and (len(rows) < 2 or type(rows[-1]) is not int or rows[-1] < 0):
+                        raise RuntimeError("Invalid claim clock")
+                    clock = start - rows.pop() / 1000 if timed else None
+                    return expected, self._codec.rows(rows, cache=cache, limit=limit), clock
         return expected, [], None
 
     async def consume_events(self, lane, group, limit=1, *, scheduled=False, worker=None, read_shard=None):
@@ -242,19 +245,25 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Router):
         return await self.discard_events(lane, group, [event_id]) == 1
 
     async def _maintenance_tick(self):
-        await super()._maintenance_tick()
-        if not self._readable():
-            return
+        busy = await super()._maintenance_tick()
         # Finish restores whose jobs waited for another subscription.
-        for shard in self._active():
-            for raw in await self._local(shard, "p:restores", dict(shard=shard), indexes=("restores",)):
+        for shard in self._active() if self._readable() else ():
+            pages = await self._local(shard, "p:restores", dict(shard=shard), indexes=("restores",))
+            busy = busy or len(pages) > 0
+            for raw in pages:
                 pid = raw.decode()
                 split = pid.index(":", 2)
+                if self._stop.is_set():
+                    return
                 # A failed restore waits for its retry time. It does not hold up the others.
                 try:
                     await restore_pages(self, self._read_page, shard, pid[2:split], pid[split + 1:], False)
                 except Exception as error:
                     await self._report(error)
+        if busy:
+            self._retention_idle.reset()
+        else:
+            self._retention_idle.rest()
 
     async def maintain_persistence(self, *, sweep=False):
         """Run one persistence pass now. A sweep also deletes objects whose jobs are gone."""

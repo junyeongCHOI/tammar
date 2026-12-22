@@ -3,13 +3,14 @@ import asyncio
 import os
 import unittest
 from base64 import urlsafe_b64encode
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import orjson
 
-from tammar import DistributedQueue, Event, Queue, _digest, _digests
+from tammar import DistributedQueue, Event, Queue, RuntimeFailure, UnknownOutcomeError, _digest, _digests
 from tammar._codec import Codec
 
 URL = os.environ.get("VALKEY_URL", "redis://127.0.0.1:6379")
@@ -217,6 +218,27 @@ class LocalTurns(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(isinstance(v, RuntimeError) for v in results))
         q._publish.assert_awaited_once()
 
+    async def test_only_a_refused_request_is_split_and_sent_again(self):
+        q = self.queue(auto_batch={"max_items": 80})
+        events, stored = jobs(80), []
+
+        async def publish(lane, part, ttl, **_):
+            if events[77] in part:
+                raise RuntimeFailure("ResponseError", "conflicting event ID")
+            if events[78] in part:
+                raise UnknownOutcomeError("lost reply")
+            stored.extend(part)
+            return [1] * len(part)
+
+        q._publish = publish
+        results = await asyncio.gather(*(q.publish_event(1, e) for e in events), return_exceptions=True)
+        self.assertRegex(str(results[77]), "conflicting")
+        self.assertIsInstance(results[78], UnknownOutcomeError)
+        # The event sent along with the lost reply is unconfirmed too.
+        self.assertIsInstance(results[79], UnknownOutcomeError)
+        self.assertEqual(results[:77], [True] * 77)
+        self.assertCountEqual(stored, events[:77])
+
     async def test_repeated_full_bursts_do_not_wait_for_an_adaptive_timer(self):
         for width in (1, 2):
             q = DistributedQueue([URL] * width, maintenance_interval_ms=0)
@@ -398,6 +420,43 @@ class TurnIntegration(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((actual.event_id, actual.payload, actual.scheduled_at_ms),
                                      (expected.event_id, expected.payload, expected.scheduled_at_ms))
                 self.assertEqual(await q.ack_events(1, "g", [first.receipt, second.receipt]), 2)
+
+    async def test_mixed_routes_pause_compact_offers_on_their_shard(self):
+        async with DistributedQueue([URL, URL], namespace=uuid4().hex, maintenance_interval_ms=0,
+                                    auto_batch=False, fast_single=True, completion_grace_ms=0) as q:
+            await q.create_consumer_group(1, "g")
+            calls, compact, local = [], q._compact, q._local
+
+            async def offer(i, *args):
+                calls.append((i, "offer"))
+                return await compact(i, *args)
+
+            async def run(i, op, *args, **kwargs):
+                calls.append((i, op))
+                return await local(i, op, *args, **kwargs)
+
+            async def publish(shard, *types):
+                calls.clear()
+                for kind in types:
+                    self.assertTrue(await q.publish_event(1, Event(await q.generate_shard_id(shard, 2), kind, b"x")))
+                return calls
+
+            q._compact, q._local = offer, run
+            await publish(0, "job")
+            await publish(1, "job")
+            self.assertEqual(q._offer_after, [0, 0])
+            self.assertEqual(await publish(0, "mail"), [(0, "offer"), (0, "e:prime"), (0, "e:publish")])
+            self.assertLessEqual(q._offer_after[0], monotonic() + 0.1)
+            q._offer_after[0] += 60
+            self.assertEqual(await publish(0, "job", "mail", "job"), [(0, "e:publish")] * 3)
+            self.assertEqual(await publish(1, "job"), [(1, "offer")])
+            rows = await q.consume_events(1, "g", 10, read_shard=0)
+            self.assertEqual(await q.ack_events(1, "g", [row.receipt for row in rows]), 5)
+
+            # One route is worth another attempt once the hold ends.
+            q._offer_after[0] = monotonic()
+            await publish(0, "job")
+            self.assertEqual(await publish(0, "job"), [(0, "offer")])
 
     async def test_first_empty_read_does_not_dismantle_a_concurrent_compact_publish(self):
         for scheduled in (False, True):

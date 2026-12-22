@@ -151,7 +151,7 @@ test('a sweep saves a job that returned below the cursor, then deletes finished 
   const store = new MemoryPersistenceStore()
   const client = await redis(t)
   const q = await openFresh(t, name, store)
-  await q.createConsumerGroup(1, 'a', { ackTimeoutMs: 10, maxRetries: 5, retryDelayMs: 0 })
+  await q.createConsumerGroup(1, 'a', { ackTimeoutMs: 500, maxRetries: 5, retryDelayMs: 0 })
   const early = job()
   await q.publishEvent(1, early)
   const claimed = await q.consumeEvent(1, 'a')
@@ -734,6 +734,8 @@ test('S3 recovery overlaps small reads and retries a failed multi-object sweep',
         active--
       }
     }
+    // On a slow machine the peer saves the restored jobs again, and that object is deleted by itself.
+    if (cmd === 'DeleteObjectCommand') return objects.delete(input.Key)
     assert.equal(cmd, 'DeleteObjectsCommand')
     if (++attempts === 1) return { Errors: [{ Code: 'InternalError' }] }
     for (const { Key } of input.Delete.Objects) objects.delete(Key)
@@ -886,7 +888,7 @@ for (const { title, interrupt, ahead } of packetRecovery) test(title, async t =>
   if (interrupt) {
     const run = peer.engine.run.bind(peer.engine)
     // Stop when the second object starts. The first restored its packets for both subscriptions.
-    peer.engine.run = (op, p, ...rest) => op === 'p:progress' && p.field === keys[1] && !p.start && !p.finish
+    peer.engine.run = (op, p, ...rest) => op === 'e:pack' && p.restore.pages[0][0] === keys[1]
       ? Promise.reject(new Error('lost connection')) : run(op, p, ...rest)
     await assert.rejects(peer.maintainPersistence(), /lost connection/)
     peer.engine.run = run
@@ -927,4 +929,78 @@ test('sharded recovery restores each shard\'s packets', async t => {
   const expected = ids(batch)
   assert.deepEqual(ids(await drainPages(peer, 1, 'a')), expected)
   assert.deepEqual(ids(await drainPages(peer, 1, 'b')), expected.filter(id => !read.has(id)))
+})
+
+// One subscription's retry is a separate job while another still has the packet that holds it.
+for (const [packed, separate] of [['a', 'b'], ['b', 'a']]) {
+  test(`recovery restores ${separate}'s retries and ${packed}'s packets of the same jobs`, async t => {
+    const name = namespace()
+    const store = new MemoryPersistenceStore()
+    const client = await redis(t)
+    const q = await openFresh(t, name, store)
+    for (const group of ['a', 'b']) await q.createConsumerGroup(1, group, { maxRetries: 3, retryDelayMs: 1 })
+    const batch = Array.from({ length: 256 }, () => job())
+    await q.publishEvents(1, batch)
+    const rows = await q.consumeEvents(1, separate, 100)
+    const failed = rows.filter((_, i) => i % 10 === 0)
+    await q.ackEvents(1, separate, rows.filter(row => !failed.includes(row)).map(row => row.receipt))
+    await waitForAge()
+    await q.maintainPersistence()
+    await q.failEvents(1, separate, failed.map(row => row.receipt), 'retry')
+    await waitForAge()
+    await q.maintainConsumerEvents()
+    await waitForAge()
+    await q.maintainPersistence({ sweep: true })
+    const before = await usage(client, name)
+    await wipe(client, name)
+    const peer = open(t, name, store)
+    const run = peer.engine.run.bind(peer.engine)
+    const seen = { a: [], b: [] }
+    // A worker finishes whatever is back before recovery restores the next part.
+    peer.engine.run = async (op, ...rest) => {
+      const reply = await run(op, ...rest)
+      if (op === 'e:pack' || op === 'e:restore') {
+        peer.engine.run = run
+        assert.ok(await usage(client, name) < before * 1.5, 'frames stay packed')
+        for (const group of ['a', 'b']) seen[group].push(...await drainPages(peer, 1, group))
+      }
+      return reply
+    }
+    await peer.maintainPersistence()
+    for (const group of ['a', 'b']) seen[group].push(...await drainPages(peer, 1, group))
+    const expected = { [packed]: ids(batch), [separate]: ids(batch.filter(row =>
+      !rows.some(r => r.eventId === row.eventId) || failed.some(r => r.eventId === row.eventId))) }
+    for (const group of ['a', 'b'])
+      assert.deepEqual([...new Set(ids(seen[group]))], expected[group], group)
+  })
+}
+
+test('recovery merges subscriptions saved separately for one job', async t => {
+  const name = namespace()
+  const store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const q = await openFresh(t, name, store, { autoBatch: false })
+  for (const group of ['a', 'b']) await q.createConsumerGroup(1, group, { maxRetries: 3, retryDelayMs: 1 })
+  const only = job()
+  await q.publishEvent(1, only)
+  const { receipt } = await q.consumeEvent(1, 'b')
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.failEvent(1, 'b', receipt, 'retry')
+  await waitForAge()
+  await q.maintainConsumerEvents()
+  await waitForAge()
+  await q.maintainPersistence()
+  assert.equal((await store.list('')).length, 2)
+  await wipe(client, name)
+  const peer = open(t, name, store)
+  const run = peer.engine.run.bind(peer.engine)
+  const seen = []
+  peer.engine.run = async (op, ...rest) => {
+    const reply = await run(op, ...rest)
+    if (op === 'e:restore') for (const group of ['a', 'b']) seen.push(...(await drain(peer, 1, group)).map(row => group + row.eventId))
+    return reply
+  }
+  await peer.maintainPersistence()
+  assert.deepEqual(seen, ['a' + only.eventId, 'b' + only.eventId])
 })

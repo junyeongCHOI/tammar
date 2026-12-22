@@ -344,3 +344,12 @@ test('persistence skips idle subscription scans and keeps earlier and later due 
   assert.equal(walks, 1)
   assert.equal(owner.nextProbe, later + settings.age)
 })
+
+test('bundlers can follow the optional S3 SDK import', async () => {
+  for (const file of ['archive', 'persistence']) {
+    const source = await readFile(new URL(`../dist/${file}.js`, import.meta.url), 'utf8')
+    // A computed name or an import outside try would leave the SDK out, or fail a build without it.
+    assert.match(source, /try \{\s*(?:\/\/.*\s*)*return await import\('@aws-sdk\/client-s3'\)/)
+    assert.doesNotMatch(source, /import\([^'"]/)
+  }
+})

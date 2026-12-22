@@ -1,7 +1,10 @@
 package tammar
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
+	"slices"
 	"time"
 )
 
@@ -230,4 +233,84 @@ func (q *DistributedClient) DeadLetters(ctx context.Context, lane int64, group s
 		}
 	}
 	return out, nil
+}
+
+// deadHead lists a dead letter without its payload.
+type deadHead struct {
+	key       string
+	at, bytes int64
+	shard     int
+}
+
+func (h *deadHead) UnmarshalJSON(b []byte) error {
+	return json.Unmarshal(b, &[]any{&h.key, &h.at, &h.bytes})
+}
+
+// Each shard lists its newest letters first. Only the merged page is worth its payloads.
+func (q *DistributedClient) deadLetters(ctx context.Context, lane int64, group string, limit int) ([]Delivery, error) {
+	if len(q.nodes) == 1 {
+		return q.nodes[0].DeadLetters(ctx, lane, group, limit)
+	}
+	if !validCount(limit) || !validName(group) {
+		return nil, errInvalid
+	}
+	var newest []deadHead
+	for start := 0; start < len(q.nodes); start += 16 {
+		nodes := q.nodes[start:min(start+16, len(q.nodes))]
+		heads := make([][]deadHead, len(nodes))
+		_, err := scatter(len(nodes), func(i int) (int, error) {
+			m, err := nodes[i].call(ctx, "e:dead", params{"lane": decimal(lane), "name": group, "limit": limit, "peek": true})
+			if err != nil {
+				return 0, err
+			}
+			if m.DecodeJSON(&heads[i]) != nil {
+				return 0, errReply
+			}
+			for j := range heads[i] {
+				heads[i][j].shard = start + i
+			}
+			return 0, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		newest = append(newest, slices.Concat(heads...)...)
+		slices.SortStableFunc(newest, func(x, y deadHead) int { return cmp.Compare(y.at, x.at) })
+		newest = newest[:min(limit, len(newest))]
+	}
+	type page struct {
+		keys   []string
+		budget int64
+	}
+	pages := map[int]*page{}
+	var shards []int
+	remaining := int64(pageBytes)
+	for _, h := range newest {
+		if h.bytes > remaining && len(pages) > 0 {
+			break
+		}
+		if pages[h.shard] == nil {
+			pages[h.shard] = &page{}
+			shards = append(shards, h.shard)
+		}
+		pages[h.shard].keys = append(pages[h.shard].keys, h.key)
+		pages[h.shard].budget += h.bytes
+		remaining -= h.bytes
+	}
+	found := make([][]Delivery, len(shards))
+	_, err := scatter(len(shards), func(i int) (int, error) {
+		node, p := q.nodes[shards[i]], pages[shards[i]]
+		m, err := node.call(ctx, "e:dead", params{"lane": decimal(lane), "name": group, "limit": limit, "keys": p.keys, "budget": p.budget})
+		if err != nil {
+			return 0, err
+		}
+		found[i], err = node.deliveries(m, len(p.keys), true, nil)
+		return 0, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows := slices.Concat(found...)
+	slices.SortStableFunc(rows, func(x, y Delivery) int { return y.FailedAt.Compare(x.FailedAt) })
+	return rows, nil
 }

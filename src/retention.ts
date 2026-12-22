@@ -112,6 +112,7 @@ export class RetentionWorker {
   private cursor = 0;
   private active?: Promise<RetentionResult>;
   private frame?: PayloadCodec;
+  private readonly stopped = new AbortController();
 
   constructor(private readonly engine: Pick<Engine, 'run' | 'json'>,
     private readonly namespace: string, private readonly settings: ReturnType<typeof retentionOptions>,
@@ -145,9 +146,18 @@ export class RetentionWorker {
     return this.active ??= this.sweep(shards, pages, automatic).finally(() => { this.active = undefined; });
   }
 
+  /** Stop after the current step. An interrupted page stays queued for the next worker. */
+  stop() {
+    this.stopped.abort(new Error('Queue closed'));
+  }
+
+  private signal(ms: number) {
+    return AbortSignal.any([this.stopped.signal, AbortSignal.timeout(ms)]);
+  }
+
   private async expire(sink: ArchiveSink, raw: string) {
     const receipt = JSON.parse(raw);
-    const signal = AbortSignal.timeout(30_000);
+    const signal = this.signal(30_000);
     if (!receipt.uncommitted) return sink.deleteExpired!(receipt, signal);
     if (!sink.recoverPage) throw new Error('Archive cleanup requires the original sink');
     const found = await sink.recoverPage(receipt.uncommitted, undefined, signal);
@@ -158,46 +168,59 @@ export class RetentionWorker {
     const { sink, limit, budget, memory } = this.settings;
     const result = { scanned: 0, archived: 0, discarded: 0, expiredObjects: 0 };
     const checked = new Set<number>();
-    let idle = 0;
-    for (let i = 0; i < pages && idle < shards.length; i++) {
-      const shard = shards[this.cursor++ % shards.length];
-      if (!checked.has(shard) && sink?.deleteExpired) {
-        const due: Buffer[] = await this.engine.run('r:due', { shard, limit: 4 }, [], indexes);
-        if (due.length < 4) checked.add(shard);
-        for (const raw of due) {
-          const receipt = raw.toString();
-          try {
-            await this.expire(sink, receipt);
-          } catch (error) {
-            await this.engine.run('r:defer', { shard, receipt }, [], indexes);
-            throw error;
+    // Leave a shard after one full turn of its policies finds nothing.
+    const left = shards.slice(), from = new Map<number, string>();
+    let visits = 0, turns = 0;
+    try {
+      while (visits < pages && left.length && !this.stopped.signal.aborted) {
+        const at = this.cursor++ % left.length;
+        const shard = left[at];
+        if (!checked.has(shard) && sink?.deleteExpired) {
+          const due: Buffer[] = await this.engine.run('r:due', { shard, limit: 4 }, [], indexes);
+          if (due.length < 4) checked.add(shard);
+          for (const raw of due) {
+            const receipt = raw.toString();
+            try {
+              await this.expire(sink, receipt);
+            } catch (error) {
+              await this.engine.run('r:defer', { shard, receipt }, [], indexes);
+              throw error;
+            }
+            result.expiredObjects += await this.engine.run('r:deleted', { shard, receipt }, [], indexes);
           }
-          result.expiredObjects += await this.engine.run('r:deleted', { shard, receipt }, [], indexes);
         }
-      }
-      const release = await reserve(memory, sink?.writeStreamPage ? Math.max(16 * MIB, budget) : budget);
-      try {
-        const token = randomUUID();
-        const job: Job | null = await this.engine.json('r:next', {
-          shard, token, archive: !!sink, bundle: !!sink?.bundleBytes, limit, budget, leaseMs: 120_000,
-        }, indexes);
-        if (!job?.id) {
-          idle = sink?.deleteExpired && !checked.has(shard) ? 0 : idle + 1;
-          continue;
-        }
-        result.scanned++;
-        const key = { shard, id: job.id, token };
+        const release = await reserve(memory, sink?.writeStreamPage ? Math.max(16 * MIB, budget) : budget);
         try {
-          const count = await this.retire(job, key, automatic);
-          if (job.action === 'archive') result.archived += count;
-          else result.discarded += count;
-          idle = count ? 0 : idle + 1;
+          const token = randomUUID();
+          const job: Job & { from?: string } | null = await this.engine.json('r:next', {
+            shard, token, archive: !!sink, bundle: !!sink?.bundleBytes, limit, budget, leaseMs: 120_000,
+            from: from.get(shard) ?? '',
+          }, indexes);
+          if (!job?.id) {
+            if (job?.from && ++turns < 1024) from.set(shard, job.from);
+            else if (!sink?.deleteExpired || checked.has(shard)) left.splice(at, 1);
+            continue;
+          }
+          result.scanned++;
+          // Discarding uploads nothing, so it does not use up a timer sweep.
+          if (!automatic || job.action === 'archive') visits++;
+          const key = { shard, id: job.id, token };
+          try {
+            const count = await this.retire(job, key, automatic);
+            if (job.action === 'archive') result.archived += count;
+            else result.discarded += count;
+            // Past the page limit, finish the current turn of the policies without starting another.
+            if (count && result.scanned <= pages) from.delete(shard);
+            else if (!from.has(shard)) from.set(shard, '\0' + job.id);
+          } finally {
+            await this.engine.run('r:release', key, [], indexes);
+          }
         } finally {
-          await this.engine.run('r:release', key, [], indexes);
+          release();
         }
-      } finally {
-        release();
       }
+    } catch (error) {
+      if (!this.stopped.signal.aborted) throw error;
     }
     return result;
   }
@@ -208,7 +231,7 @@ export class RetentionWorker {
     if (job.action === 'discard') return this.engine.run(op, key, [], indexes);
     if (!sink || (job.duration && !sink.deleteExpired) || (job.sources && !sink.bundleBytes && !job.checkpoint))
       throw new Error('Missing archive sink or expiry support');
-    const signal = AbortSignal.timeout(90_000);
+    const signal = this.signal(90_000);
     const retentionHours = job.duration && job.duration / HOUR;
     const cancel = async () => {
       await this.engine.run('r:cancel', key, [], indexes);

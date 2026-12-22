@@ -166,6 +166,39 @@ export abstract class ShardData {
     indexes?: string[]
   ): Promise<any>;
 
+  protected abstract mayClaim(shard: number, route: string): Promise<boolean>;
+
+  /**
+   * Yield the shards after the first that may hold due work. Each round checks twice as many
+   * together, so an empty poll takes a few round trips instead of one per shard.
+   */
+  protected async *dueShards(active: readonly number[], first: number, route: string,
+    known?: { empty(shard: number): boolean; checked(shard: number, issued: number): void }) {
+    const count = active.length;
+    // Spread concurrent retries instead of walking the same empty slots together.
+    const shift = count > 1 ? this.retryShift(count) : 0;
+    for (let i = 0, width = 1; i < count - 1; width *= 2) {
+      const round: number[] = [];
+      for (; i < count - 1 && round.length < width; i++) {
+        const offset = (first + 1 + (shift + i) % (count - 1)) % count;
+        if (!known?.empty(active[offset])) round.push(offset);
+      }
+      const issued = ++this.probe;
+      let due = round;
+      if (round.length > 1) {
+        const found = await Promise.all(round.map(offset => this.mayClaim(active[offset], route)));
+        due = round.filter((_, j) => found[j]);
+        for (const [j, offset] of round.entries()) if (!found[j]) known?.checked(active[offset], issued);
+      }
+      for (let j = 0; j < due.length; j++) {
+        if (this.assignment && active !== this.active) return;
+        // The next poll starts where this one already saw work.
+        if (j + 1 < due.length) this.cursor = due[j + 1];
+        yield active[due[j]];
+      }
+    }
+  }
+
   protected receiptOwner(receipt: string): number {
     return Number.parseInt(receipt.slice(0, 2), 16) % this.shardCount;
   }
@@ -216,45 +249,51 @@ export abstract class ShardData {
     const settleOnly = offset < 0;
     if (!count && !previous) return events ? [] : [0, []];
     const start = this.probe;
-    const rotating = events && count > 1 && !settleOnly;
-    const probes = settleOnly ? 1 : count;
-    let shift = 0;
     const seed = events ? p.seed.slice(2) : '';
-    for (let i = 0; ; i++) {
-      if (i && this.assignment && active !== this.active) return events ? [] : [previous ? 1 : 0, []];
-      // Spread concurrent retries instead of walking the same empty slots together.
-      if (i === 1 && rotating) shift = this.retryShift(count);
-      const distance = i && shift ? 1 + (shift + i - 1) % (count - 1) : i;
-      const shard = settleOnly ? first : active[(offset + distance) % count];
-      if (rotating && i > 0) {
-        const last = this.empty[shard];
-        if (last && last.issued > start && last.lane === p.lane && last.name === p.name &&
-            last.scheduled === p.scheduled && last.decode === p.decode && last.limit === p.limit) {
-          if (i + 1 === count) return [];
-          continue;
-        }
-      }
+    // The claim parameters belong to this call. Probes run sequentially.
+    const claim = async (shard: number, again: boolean) => {
       const tag = this.tags[shard];
-      // The claim parameters belong to this call. Probes run sequentially.
       const request = events ? p : { ...p, tokens: p.tokens.map((token: string) => tag + token.slice(2)) };
       if (events) request.seed = tag + seed;
-      if (previous && i > 0) {
+      if (previous && again) {
         if (events) request.previous = undefined;
         else request.prev = undefined;
       }
       if (settleOnly) request.limit = 0;
-      const issued = rotating ? ++this.probe : 0;
+      const issued = events && count > 1 && !settleOnly ? ++this.probe : 0;
       const rows = await this.local(shard, op, request, [], indexes);
-      if (rows === -1 && events) return rows;
-      if (rotating && rows && !rows.length && (!request.previous || request.decode)) {
-        this.empty[shard] = {
-          issued, lane: p.lane, name: p.name, scheduled: p.scheduled, decode: p.decode, limit: p.limit,
-        };
+      if (issued && rows && !rows.length && (!request.previous || request.decode)) checked(shard, issued);
+      return rows;
+    };
+    const checked = (shard: number, issued: number) => {
+      this.empty[shard] = {
+        issued, lane: p.lane, name: p.name, scheduled: p.scheduled, decode: p.decode, limit: p.limit,
+      };
+    };
+    const empty = (shard: number) => {
+      const last = this.empty[shard];
+      return last && last.issued > start && last.lane === p.lane && last.name === p.name &&
+        last.scheduled === p.scheduled && last.decode === p.decode && last.limit === p.limit;
+    };
+    const rows = await claim(settleOnly ? first : active[offset], false);
+    if (rows === -1 && events) return rows;
+    if (settleOnly || (previous && (events ? rows === null : rows[0] !== 1))) return rows;
+    if (events) {
+      if (rows.length) return rows;
+      const route = p.lane + (p.scheduled ? '|1|' : '|0|') + p.name;
+      for await (const shard of this.dueShards(active, offset, route, { empty, checked })) {
+        const rows = await claim(shard, true);
+        if (rows === -1 || rows.length) return rows;
       }
-      if (previous && i === 0 && (events ? rows === null : rows[0] !== 1)) return rows;
-      if (previous && i > 0 && !events) rows[0] = 1;
-      if (i + 1 === probes || (events ? rows.length : rows[1].length)) return rows;
+      return [];
     }
+    for (let i = 1; i < count && !rows[1].length; i++) {
+      if (this.assignment && active !== this.active) return [previous ? 1 : 0, []];
+      const next = await claim(active[(offset + i) % count], true);
+      if (previous) next[0] = 1;
+      if (i + 1 === count || next[1].length) return next;
+    }
+    return rows;
   }
 
   private async putLegacy(p: any, bodies: Buffer[], indexes: string[]): Promise<number[]> {
@@ -340,15 +379,10 @@ export abstract class ShardData {
           if (n !== p.expected) return n;
           p.pages = p.expected = undefined;
         }
-        const rotating = dispatch && count > 1;
         const start = this.probe;
         let fallback = false;
-        for (let i = 0; i < count; i++) {
-          if (i && this.assignment && active !== this.active) break;
-          const shard = i ? active[(offset + i) % count] : first;
-          // Only an empty scan issued after this poll began can cover a retry.
-          if (rotating && i && this.idleDispatch[shard] > start) continue;
-          const issued = rotating ? ++this.probe : 0;
+        const poll = async (shard: number) => {
+          const issued = ++this.probe;
           p.seed = this.tags[shard] + p.seed.slice(2);
           const page = await this.local(shard, op, p, [], indexes);
           if (p.pages) {
@@ -357,15 +391,29 @@ export abstract class ShardData {
             p.pages = p.expected = undefined;
           }
           if (page === -11 && p.probe && count === 1) return page;
-          if (rotating && Array.isArray(page) && !page.length) this.idleDispatch[shard] = issued;
-          if (op === 'e:dispatch' && page[0]?.[2] === -7) {
-            if (this.assignment && !this.active.includes(shard)) break;
+          if (dispatch && Array.isArray(page) && !page.length) this.idleDispatch[shard] = issued;
+          if (dispatch && page[0]?.[2] === -7) {
+            if (this.assignment && !this.active.includes(shard)) return [];
             const route = page[0];
             const request = { ...p, pages: undefined, expected: undefined, lane: route[0].toString(), scheduled: !!route[1] };
             route[2] = await this.local(shard, 'e:joint', request, [], indexes);
           }
           if (page === -4) fallback = true;
           else if (page.length) return page;
+        };
+        const page = count ? await poll(first) : undefined;
+        if (page !== undefined) return page;
+        if (count > 1) {
+          const route = dispatch ? '' : p.lane + (p.scheduled ? '|1|' : '|0|') + p.groups.join('\n');
+          // Only an empty scan issued after this poll began can cover a retry.
+          const known = dispatch ? {
+            empty: (shard: number) => this.idleDispatch[shard] > start,
+            checked: (shard: number, issued: number) => { this.idleDispatch[shard] = issued; },
+          } : undefined;
+          for await (const shard of this.dueShards(active, offset, route, known)) {
+            const page = await poll(shard);
+            if (page !== undefined) return page;
+          }
         }
         return fallback ? -4 : [];
       }

@@ -1,6 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::Sha256;
+use std::sync::mpsc;
 
 // Runs with TAMMAR_TEST_CONTAINER=1 against TAMMAR_TEST_URL or a local Valkey.
 // TAMMAR_TEST_S3 names an S3-compatible endpoint for the S3 store and archive tests.
@@ -503,6 +504,95 @@ impl ArchiveSink for MemorySink {
     fn read_page(&self, r: &Value) -> Result<Option<Vec<u8>>> {
         Ok(self.pages.lock().unwrap().get(text(&r["key"])?).cloned())
     }
+}
+/// Holds its first upload until the test lets it finish.
+struct SlowSink {
+    pages: MemorySink,
+    writes: AtomicUsize,
+    started: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+impl ArchiveSink for SlowSink {
+    fn bucket(&self) -> &str {
+        self.pages.bucket()
+    }
+    fn prefix(&self) -> &str {
+        self.pages.prefix()
+    }
+    fn put(&self, c: &Value, gzip: &[u8]) -> Result<()> {
+        if self.writes.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.started.lock().unwrap().send(())?;
+            self.release.lock().unwrap().recv()?;
+        }
+        self.pages.put(c, gzip)
+    }
+    fn head(&self, c: &Value) -> Result<Option<Value>> {
+        self.pages.head(c)
+    }
+    fn delete(&self, r: &Value) -> Result<()> {
+        self.pages.delete(r)
+    }
+}
+#[test]
+fn closing_stops_an_archive_sweep_after_its_page_and_leaves_the_rest_queued() -> Result<()> {
+    if !enabled() {
+        return Ok(());
+    }
+    let (started, writing) = mpsc::channel();
+    let (finish, release) = mpsc::channel();
+    let sink = Arc::new(SlowSink {
+        pages: MemorySink::default(),
+        writes: AtomicUsize::new(0),
+        started: Mutex::new(started),
+        release: Mutex::new(release),
+    });
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let seen = errors.clone();
+    let open = |interval: u64, name: &str| {
+        let seen = seen.clone();
+        let hooks = QueueHooks {
+            archive: Some(sink.clone()),
+            on_idle_error: Some(Arc::new(move |e| seen.lock().unwrap().push(e.to_string()))),
+        };
+        let o = json!({"url":url(),"namespace":name,"maintenanceIntervalMs":interval,
+            "retention":{"pageSize":16}});
+        DistributedQueue::with_hooks(o, Duration::from_secs(10), hooks)
+    };
+    let name = namespace();
+    let q = open(10, &name)?;
+    let options = ConsumerOptions {
+        required: true,
+        ack_timeout_ms: 1,
+        ..Default::default()
+    };
+    q.create_consumer_group(1, "g", &options)?;
+    let events: Vec<_> = (0..64)
+        .map(|_| Event::new(Uuid::new_v4(), "job", b"body"))
+        .collect();
+    q.publish_events(1, &events, None)?;
+    assert_eq!(q.consume_events(1, "g", 64, false)?.len(), 64);
+    q.set_retention(
+        json!({"kind":"dlq","lane":"1","group":"g"}),
+        json!({"action":"archive","afterMs":0}),
+    )?;
+    writing.recv_timeout(Duration::from_secs(10))?;
+    thread::scope(|s| -> Result<()> {
+        let core = q.0.clone();
+        let closing = s.spawn(|| q.close());
+        while !core.closed.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        finish.send(())?;
+        closing.join().unwrap()
+    })?;
+    assert_eq!(sink.writes.load(Ordering::Relaxed), 1);
+    assert_eq!(*errors.lock().unwrap(), Vec::<String>::new());
+    let peer = open(0, &name)?;
+    // The finished page is settled, and its policy is free for the next worker.
+    assert_eq!(peer.stats()?["dead"], 48);
+    assert_eq!(peer.maintain_retention(8)?["archived"], 48);
+    assert_eq!(peer.stats()?["dead"], 0);
+    peer.close()
 }
 fn archived(sink: Arc<MemorySink>) -> (DistributedQueue, String) {
     let name = namespace();
@@ -1563,10 +1653,7 @@ fn a_recovery_interrupted_between_objects_restores_a_split_packet_once_per_subsc
         // Stop when the second object starts. The first restored its packets for both subscriptions.
         let second = keys[1].clone();
         let hook = Hook::on(&name, move |op, p| {
-            if op == "p:progress"
-                && p["field"] == second.as_str()
-                && p.as_object().unwrap().len() == 1
-            {
+            if op == "e:pack" && p["restore"]["pages"][0][0] == second.as_str() {
                 return Err("lost connection".into());
             }
             Ok(())
@@ -1624,6 +1711,125 @@ fn sharded_recovery_restores_each_shards_packets() {
         ids(&drain_packed(&peer, "b")),
         want(batch.iter().filter(|j| !taken.contains(&j.id)))
     );
+    q.close().unwrap();
+    peer.close().unwrap();
+    wipe(&name);
+}
+
+type Seen = Arc<Mutex<Vec<(&'static str, Uuid)>>>;
+// A worker that finishes whatever is back after the first restore call, before recovery continues.
+fn finish_early(name: &str) -> (Hook, Seen) {
+    let reader = DistributedQueue::open(json!({
+        "url":url(), "namespace":name, "maintenanceIntervalMs":0
+    }))
+    .unwrap();
+    let seen = Seen::default();
+    let (mut restores, taken) = (0, seen.clone());
+    let hook = Hook::on(name, move |op, _| {
+        if restores == 1 {
+            for group in ["a", "b"] {
+                let rows = drain_packed(&reader, group);
+                let mut taken = taken.lock().unwrap();
+                taken.extend(rows.iter().map(|row| (group, row.id)));
+            }
+        }
+        restores += usize::from(restores == 1 || op != "p:progress");
+        Ok(())
+    });
+    (hook, seen)
+}
+
+// One subscription's retry is a separate job while another still has the packet that holds it.
+#[test]
+fn recovery_restores_retries_and_packets_of_the_same_jobs() {
+    if !enabled() {
+        return;
+    }
+    for (packed, separate) in [("a", "b"), ("b", "a")] {
+        let name = namespace();
+        let store = Arc::new(MemoryPersistenceStore::default());
+        let q = open(&name, &store);
+        for name in ["a", "b"] {
+            let o = ConsumerOptions {
+                max_retries: 3,
+                retry_delay_ms: 1,
+                ..Default::default()
+            };
+            group(&q, 1, name, o);
+        }
+        let batch: Vec<Job> = (0..256).map(|_| job(None)).collect();
+        publish(&q, 1, &batch);
+        let rows = q.consume_events(1, separate, 100, false).unwrap();
+        let (failed, done): (Vec<_>, Vec<_>) = rows
+            .iter()
+            .cloned()
+            .enumerate()
+            .partition(|(i, _)| i % 10 == 0);
+        let part = |rows: Vec<(usize, Delivery)>| rows.into_iter().map(|r| r.1).collect::<Vec<_>>();
+        let (failed, done) = (part(failed), part(done));
+        assert_eq!(q.ack_events(1, separate, &done).unwrap(), done.len());
+        sleep(40);
+        q.maintain_persistence(false).unwrap();
+        let n = q.fail_events(1, separate, &failed, "retry").unwrap();
+        assert_eq!(n, failed.len());
+        sleep(40);
+        q.maintain(&mut vec![Backoff::new(0); q.n()]).unwrap();
+        sleep(40);
+        q.maintain_persistence(true).unwrap();
+        wipe(&name);
+        let (hook, seen) = finish_early(&name);
+        let peer = open(&name, &store);
+        peer.maintain_persistence(false).unwrap();
+        drop(hook);
+        for name in ["a", "b"] {
+            let mut found: HashSet<Uuid> = ids(&drain_packed(&peer, name)).into_iter().collect();
+            let early = seen.lock().unwrap();
+            found.extend(early.iter().filter(|row| row.0 == name).map(|row| row.1));
+            let left = |job: &&Job| name == packed || !done.iter().any(|row| row.id == job.id);
+            let expected: HashSet<Uuid> = batch.iter().filter(left).map(|job| job.id).collect();
+            assert_eq!(found.len(), expected.len(), "{name}, {packed} packed");
+            assert_eq!(found, expected);
+        }
+        q.close().unwrap();
+        peer.close().unwrap();
+        wipe(&name);
+    }
+}
+
+#[test]
+fn recovery_merges_subscriptions_saved_separately_for_one_job() {
+    if !enabled() {
+        return;
+    }
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let q = open_with(&name, store.clone(), json!({"autoBatch":false}));
+    for name in ["a", "b"] {
+        let o = ConsumerOptions {
+            max_retries: 3,
+            retry_delay_ms: 1,
+            ..Default::default()
+        };
+        group(&q, 1, name, o);
+    }
+    let only = job(None);
+    let event = Event::new(only.id, "job", &only.payload);
+    assert!(q.publish_event(1, event, None).unwrap());
+    let rows = q.consume_events(1, "b", 1, false).unwrap();
+    sleep(40);
+    q.maintain_persistence(false).unwrap();
+    assert_eq!(q.fail_events(1, "b", &rows, "retry").unwrap(), 1);
+    sleep(40);
+    q.maintain(&mut vec![Backoff::new(0); q.n()]).unwrap();
+    sleep(40);
+    q.maintain_persistence(false).unwrap();
+    assert_eq!(count(&store), 2);
+    wipe(&name);
+    let (hook, seen) = finish_early(&name);
+    let peer = open(&name, &store);
+    peer.maintain_persistence(false).unwrap();
+    drop(hook);
+    assert_eq!(*seen.lock().unwrap(), [("a", only.id), ("b", only.id)]);
     q.close().unwrap();
     peer.close().unwrap();
     wipe(&name);

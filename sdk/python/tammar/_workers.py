@@ -4,12 +4,28 @@ from inspect import isawaitable
 
 from math import isfinite
 
-from ._protocol import number
+from ._protocol import number, subscriber
 
 
 async def _call(fn, *args):
     result = fn(*args)
     return await result if isawaitable(result) else result
+
+
+def _reason(error, default="Event handler failed"):
+    # Valkey stores UTF-8. File names and other undecodable bytes can put lone surrogates in a message.
+    text = str(error)[:512].encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    return text.replace("\0", "").strip() or default
+
+
+async def _settled(job):
+    # Cancellation must not redeliver work that already finished.
+    task = asyncio.create_task(job)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait((task,))
+        raise
 
 
 async def process(queue, lane, group, handler, limit, concurrency, options):
@@ -24,18 +40,23 @@ async def process(queue, lane, group, handler, limit, concurrency, options):
     ready, failures, errors = [], {}, []
     events = iter(rows)
 
-    async def settle(ids, reason=None):
+    async def settle(ids, submit):
         if not ids:
             return
         try:
-            if reason is None:
-                count = await queue.ack_events(lane, group, ids)
-            else:
-                count = await queue.fail_events(lane, group, ids, reason)
-            if count != len(ids):
+            if await submit(ids) != len(ids):
                 raise RuntimeError("One or more receipts were rejected")
         except Exception as error:
             errors.append(error)
+
+    def acknowledge(ids):
+        return queue.ack_events(lane, group, ids)
+
+    def fail(ids):
+        # Most failures share the first reason. Name only the receipts that differ.
+        first = failures[ids[0]]
+        reasons = {token: reason for token, reason in failures.items() if reason != first}
+        return queue._run("e:fail", dict(subscriber(lane, group), ids=ids, reason=first, reasons=reasons))
 
     async def run():
         for event in events:
@@ -47,9 +68,13 @@ async def process(queue, lane, group, handler, limit, concurrency, options):
                 if isawaitable(value):
                     await value
                 ready.append(event.receipt)
+            except asyncio.CancelledError:
+                # Start no more handlers. Those already running can still finish.
+                for _ in events:
+                    pass
+                raise
             except Exception as error:
-                reason = str(error)[:512].replace("\0", "").strip() or "Event handler failed"
-                failures.setdefault(reason, []).append(event.receipt)
+                failures[event.receipt] = _reason(error)
                 errors.append(error)
 
     # Reserve time to acknowledge completed handlers while others are waiting.
@@ -58,8 +83,14 @@ async def process(queue, lane, group, handler, limit, concurrency, options):
     def flush():
         nonlocal ready, early
         if ready:
-            early = asyncio.create_task(settle(ready))
+            early = asyncio.create_task(settle(ready, acknowledge))
             ready = []
+
+    async def finish():
+        if early:
+            await early
+        await settle(ready, acknowledge)
+        await settle(list(failures), fail)
 
     remaining = clock + min(e.ack_due_at_ms for e in rows) / 1000 - loop.time()
     timer = loop.call_later(remaining - min(1, remaining / 4), flush)
@@ -67,14 +98,13 @@ async def process(queue, lane, group, handler, limit, concurrency, options):
         if concurrency == 1:
             await run()
         else:
-            await asyncio.gather(*(run() for _ in range(min(len(rows), concurrency))))
+            runs = (run() for _ in range(min(len(rows), concurrency)))
+            for result in await asyncio.gather(*runs, return_exceptions=True):
+                if result is not None:
+                    raise result
     finally:
         timer.cancel()
-        if early:
-            await early
-    await settle(ready)
-    for reason, ids in failures.items():
-        await settle(ids, reason)
+        await _settled(finish())
     if errors:
         raise RuntimeError(f"Batch processing failed with {len(errors)} error(s)") from errors[0]
     return len(rows)

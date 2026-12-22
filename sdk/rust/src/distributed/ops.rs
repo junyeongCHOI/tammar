@@ -40,31 +40,6 @@ fn rate(c: &Value, s: &Value, unlimited: Value) -> Result<Value> {
     Ok(json!({"capacity":capacity,"seconds":seconds}))
 }
 impl DistributedQueue {
-    pub(super) fn maintain(&self) -> Result<()> {
-        let all = self.0.t.opts.get("workerGroup").is_none();
-        let active = if all {
-            (0..self.n()).map(|i| i as u8).collect()
-        } else {
-            self.assigned_shards()?
-        };
-        for i in active {
-            let mut q = self.node(i as usize)?;
-            for _ in 0..8 {
-                if q.sweep(256)? < 256 {
-                    break;
-                }
-            }
-            q.call("g:maintain", json!({"limit":256,"background":true}), &[])?;
-            q.execute(
-                "l:tick",
-                json!({"limit":1000}),
-                &[],
-                &["legacy:ready", "legacy:dead"],
-            )?;
-        }
-
-        Ok(())
-    }
     pub(super) fn handle(&self, v: Value) -> Result<String> {
         let mut all = self.0.handles.lock().unwrap();
         if all.len() >= 16384 {

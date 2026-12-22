@@ -7,6 +7,8 @@ type Frame = [id: string, count: number, ttl?: number | false];
 
 // Larger calls validate their own UUID vector before submission.
 export const COMBINE_LIMIT = 256;
+// The most destinations that one command accepts.
+export const MAX_ROUTES = 32;
 
 export interface Packet {
   lane: string;
@@ -29,9 +31,14 @@ export interface Packet {
   schedule?: Buffer;
   mins?: number[];
   maxes?: number[];
+  routes?: Route[];
+  sizes?: number[];
 }
 
-type Replay = [Buffer, [number, number, number | null][]][];
+/** Lane, type, first due time, end of its immediate frames, end of its frames and required groups. */
+export type Route = [lane: string, kind: string, at?: number | false, immediate?: number, end?: number, requiredGroups?: string[]];
+
+export type Replay = [Buffer, [number, number, number | null][]][];
 interface SlotWrite {
   packet: Packet;
   fold: boolean;
@@ -84,7 +91,7 @@ function joinFrames(writes: SlotWrite[], start: number) {
 }
 
 interface Send {
-  (shard: number, packet: Packet & { routes: unknown[] }, bodies: Buffer[]): Promise<number | Replay[]>;
+  (shard: number, packet: Packet & { routes: Route[] }, bodies: Buffer[]): Promise<number | Replay[]>;
   (shard: number, packet: Packet, bodies: Buffer[]): Promise<number | Replay>;
 }
 
@@ -102,7 +109,7 @@ export class PackedWrites {
   run(shard: number, p: Packet, bodies: Buffer[]) {
     if (p.ids.length < this.maxPackItems &&
         (p.ids.length <= COMBINE_LIMIT || (p.packedIds && 2 * p.ids.length <= this.maxPackItems)) &&
-        !p.separate && !p.times && !p.requiredGroups &&
+        !p.separate && !p.times && !p.routes &&
         (p.validateOnly ? !p.frames && p.packedIds && !bodies.length : p.frames))
       return this.enqueuePack(shard, p, bodies);
     this.beforeDirect(shard, !!p.validateOnly);
@@ -146,12 +153,13 @@ export class PackedWrites {
       const a = group.writes[0].packet;
       const prev = group.writes[group.writes.length - 1].packet;
       // Equal destinations share a filter lookup even when schedules need distinct ranges.
-      same = prev.lane === packet.lane && prev.kind === packet.kind;
+      same = prev.lane === packet.lane && prev.kind === packet.kind &&
+        prev.requiredGroups?.join('\0') === packet.requiredGroups?.join('\0');
       fold = same && !check && !prev.immediateFrames && !packet.immediateFrames &&
         (prev.at === packet.at || (!!prev.schedule && !!packet.schedule));
       if (!!a.signatures !== !!packet.signatures || group.count + packet.ids.length > this.maxPackItems ||
           group.bytes + bytes > this.maxPackBytes ||
-          group.writes.length >= 32 || (!same && group.routes >= 8) || a.coalesce !== packet.coalesce) {
+          group.writes.length >= MAX_ROUTES || (!same && group.routes >= 8) || a.coalesce !== packet.coalesce) {
         this.flushShard(shard);
         group = undefined;
       }
@@ -184,7 +192,11 @@ export class PackedWrites {
         const clock = writes.some(w => w.packet.schedule)
           ? { schedule: Buffer.alloc(writes.reduce((n, w) => n + w.packet.ids.length * 3, 0)), mins: [] as number[], maxes: [] as number[] }
           : undefined;
-        const routes: [string, string, (number | false)?, number?, number?][] = [];
+        const routes: Route[] = [];
+        const guard = (route: Route, names?: string[]) => {
+          if (names) route[5] = names;
+          return route;
+        };
         for (let i = 0; i < writes.length; i++) {
           const w = writes[i];
           const joined = w.packet.pending && joinFrames(writes, i);
@@ -193,7 +205,7 @@ export class PackedWrites {
           if (p.pending) sealBody(p, data);
           if (!p.frames) {
             ids.push(...p.ids);
-            routes.push([p.lane, p.kind]);
+            routes.push(guard([p.lane, p.kind, false, 0, 0], p.requiredGroups));
             continue;
           }
           const immediate = frames.length + (p.immediateFrames ?? 0);
@@ -216,7 +228,7 @@ export class PackedWrites {
           else for (const [id, count] of p.frames) frames.push([id, count, p.ttl ?? false]);
           bodies.push(...data);
           if (w.fold) routes[routes.length - 1][4] = frames.length;
-          else routes.push([p.lane, p.kind, p.at, immediate, frames.length]);
+          else routes.push(guard([p.lane, p.kind, p.at, immediate, frames.length], p.requiredGroups));
         }
         const batch = {
           kind: first.kind,

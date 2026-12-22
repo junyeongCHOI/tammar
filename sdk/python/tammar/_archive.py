@@ -354,6 +354,7 @@ class Archive:
             payload["duration"] = number(round(hours * _HOUR), 1, 49_999_999_999_999)
         await self._run("g:retention", {"policy": payload})
         self._retention = True
+        self._retention_idle.reset()
 
     async def get_retention(self, target):
         await self.start()
@@ -378,60 +379,96 @@ class Archive:
         return await _bounded(self._sink.read_page, receipt)
 
     async def _maintenance_tick(self):
-        if not self._retaining.locked():
-            await self._sweep_pages(self._active(), self._pages, True)
+        """Run one timer sweep. Return whether it found anything to do."""
+        if self._retaining.locked():
+            return True
+        stats = await self._sweep_pages(self._active(), self._pages, True)
+        return stats["scanned"] + stats["expiredObjects"] > 0
 
     async def maintain_retention(self, max_pages=None):
         shards = await self.refresh_assignment()
         pages = self._pages if max_pages is None else number(max_pages, 1, 1024)
         return await self._track(self._sweep_pages(shards, pages, False))
 
+    async def _until_closed(self, job):
+        """Drop a wait or upload once the queue starts to close. An interrupted page stays queued for the next worker."""
+        task, stop = asyncio.ensure_future(job), asyncio.ensure_future(self._stop.wait())
+        try:
+            await asyncio.wait((task, stop), return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                task.cancel()
+                await asyncio.wait((task,))
+                if task.cancelled():
+                    raise RuntimeError("Queue closed")
+            return task.result()
+        finally:
+            task.cancel()
+            stop.cancel()
+
     async def _sweep_pages(self, shards, pages, automatic):
         stats = dict(scanned=0, archived=0, discarded=0, expiredObjects=0)
-        checked, idle = set(), 0
         async with self._retaining:
-            for _ in range(pages):
-                if idle >= len(shards):
-                    break
-                i = shards[self._next % len(shards)]
-                self._next += 1
-                delete = getattr(self._sink, "delete_expired", None)
-                if i not in checked and (self._s3 or delete):
-                    due = await self._local(i, "r:due", dict(shard=i, limit=4))
-                    if len(due) < 4:
-                        checked.add(i)
-                    for raw in due:
-                        key = dict(shard=i, receipt=raw.decode())
-                        try:
-                            if self._s3:
-                                await asyncio.to_thread(self._s3.delete, orjson.loads(raw))
-                            else:
-                                await _call(delete, orjson.loads(raw))
-                        except Exception:
-                            await self._local(i, "r:defer", key)
-                            raise
-                        stats["expiredObjects"] += await self._local(i, "r:deleted", key)
-                lease = dict(shard=i, token=str(uuid4()))
-                raw = await self._local(i, "r:next", dict(lease, archive=bool(self._s3 or self._sink),
-                    bundle=self._bundle, limit=self._limit, budget=self._budget, leaseMs=120000))
-                if not raw:
-                    idle = 0 if (self._s3 or delete) and i not in checked else idle + 1
-                    continue
-                job = orjson.loads(raw)
-                lease["id"] = job["id"]
-                stats["scanned"] += 1
-                try:
-                    op = "e:retire" if job.get("gid") else "l:retire"
-                    if job["action"] == "discard":
-                        count = await self._local(i, op, lease)
-                        stats["discarded"] += count
-                    else:
-                        count = await self._archive(i, lease, job, op, automatic)
-                        stats["archived"] += count
-                    idle = 0 if count else idle + 1
-                finally:
-                    await self._local(i, "r:release", lease)
+            try:
+                await self._visit_pages(shards, pages, automatic, stats)
+            except Exception:
+                if not self._stop.is_set():
+                    raise
         return stats
+
+    async def _visit_pages(self, shards, pages, automatic, stats):
+        delete = getattr(self._sink, "delete_expired", None)
+        # Leave a shard after one full turn of its policies finds nothing.
+        left, checked, starts, visits, turns = list(shards), set(), {}, 0, 0
+        while visits < pages and left and not self._stop.is_set():
+            at = self._next % len(left)
+            i = left[at]
+            self._next += 1
+            if i not in checked and (self._s3 or delete):
+                due = await self._local(i, "r:due", dict(shard=i, limit=4))
+                if len(due) < 4:
+                    checked.add(i)
+                for raw in due:
+                    key = dict(shard=i, receipt=raw.decode())
+                    try:
+                        if self._s3:
+                            await self._until_closed(asyncio.to_thread(self._s3.delete, orjson.loads(raw)))
+                        else:
+                            await self._until_closed(_call(delete, orjson.loads(raw)))
+                    except Exception:
+                        await self._local(i, "r:defer", key)
+                        raise
+                    stats["expiredObjects"] += await self._local(i, "r:deleted", key)
+            lease = dict(shard=i, token=str(uuid4()))
+            raw = await self._local(i, "r:next", {**lease, "archive": bool(self._s3 or self._sink),
+                "bundle": self._bundle, "limit": self._limit, "budget": self._budget, "leaseMs": 120000,
+                "from": starts.get(i, "")})
+            job = orjson.loads(raw) if raw else {}
+            if "id" not in job:
+                if "from" in job and turns < 1024:
+                    turns += 1
+                    starts[i] = job["from"]
+                elif i in checked or not (self._s3 or delete):
+                    del left[at]
+                continue
+            lease["id"] = job["id"]
+            stats["scanned"] += 1
+            # Discarding uploads nothing, so it does not use up a timer sweep.
+            visits += not automatic or job["action"] == "archive"
+            try:
+                op = "e:retire" if job.get("gid") else "l:retire"
+                if job["action"] == "discard":
+                    count = await self._local(i, op, lease)
+                    stats["discarded"] += count
+                else:
+                    count = await self._archive(i, lease, job, op, automatic)
+                    stats["archived"] += count
+                # Past the page limit, finish the current turn of the policies without starting another.
+                if count and stats["scanned"] <= pages:
+                    starts.pop(i, None)
+                else:
+                    starts.setdefault(i, "\0" + job["id"])
+            finally:
+                await self._local(i, "r:release", lease)
 
     async def _archive(self, i, lease, job, op, automatic):
         duration = job.get("duration")
@@ -458,14 +495,14 @@ class Archive:
         if previous:
             if not self._s3:
                 raise RuntimeError("Archive retry requires the original S3 sink")
-            receipt = await asyncio.to_thread(self._s3.recover, previous, duration)
+            receipt = await self._until_closed(asyncio.to_thread(self._s3.recover, previous, duration))
             if receipt:
                 return await commit(receipt, job["digest"], job["limit"])
         wait = automatic and self._bundle and not job.get("digest") and self._s3.wait
         args = dict(lease, stream=True, memory=self._memory)
         data = await self._local(i, op, dict(args, collect=bool(wait)))
         if wait and data == -1:
-            await asyncio.sleep(wait)
+            await self._until_closed(asyncio.sleep(wait))
             data = await self._local(i, op, args)
         if isinstance(data, int):
             return await cancel() if job.get("digest") else 0
@@ -511,7 +548,7 @@ class Archive:
                     raise RuntimeError("Archive retry changed target or contents")
                 if not await self._local(i, "r:stage", dict(stage, checkpoint=cp)):
                     raise RuntimeError("Archive source changed")
-                receipt = await asyncio.to_thread(self._s3.upload, file, cp, duration)
+                receipt = await self._until_closed(asyncio.to_thread(self._s3.upload, file, cp, duration))
         else:
             if not self._sink or (duration and not hasattr(self._sink, "delete_expired")):
                 raise RuntimeError("Archive requires a compatible sink")
@@ -523,8 +560,8 @@ class Archive:
                 async for row, payload in records:
                     delivered += 1
                     yield dict(row, payload=payload)
-            receipt = await _call(self._sink.write_page, dict(id=identity, source=first,
-                                  retentionHours=duration / _HOUR if duration else None, records=stream()))
+            receipt = await self._until_closed(_call(self._sink.write_page, dict(id=identity, source=first,
+                retentionHours=duration / _HOUR if duration else None, records=stream())))
             if delivered != len(entries):
                 raise RuntimeError("Archive sink did not consume the complete page")
         return await commit(receipt, digest, len(entries))

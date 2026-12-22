@@ -1,7 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 pub(super) fn sign(lane: &str, e: &Event) -> [u8; 32] {
     sign_body(&sign_header(lane, e.kind), e)
@@ -32,6 +32,53 @@ fn time(at: Option<i64>) -> Value {
     at.map_or(Value::Bool(false), Value::from)
 }
 
+fn lifetime(ms: Option<u64>) -> Value {
+    ms.map_or(Value::Bool(false), Value::from)
+}
+
+fn ids(events: &[Event]) -> Vec<u8> {
+    let mut ids = Vec::with_capacity(events.len() * 16);
+    for e in events {
+        ids.extend_from_slice(e.id.as_bytes());
+    }
+    ids
+}
+
+/// Whether an ID was refused because it exists with other contents. Nothing was written.
+pub(super) fn conflicting(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    match error.downcast_ref::<redis::RedisError>() {
+        Some(error) => error.detail() == Some("conflicting event ID"),
+        None => error.to_string() == CONFLICT,
+    }
+}
+/// Whether one event made Valkey refuse a command of several. Nothing was written.
+pub(super) fn refused(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    let detail = error
+        .downcast_ref::<redis::RedisError>()
+        .and_then(|error| error.detail());
+    conflicting(error)
+        || matches!(
+            detail,
+            Some(
+                "no subscriber for event type"
+                    | "required consumer group missing or not subscribed"
+            )
+        )
+}
+const CONFLICT: &str = "Conflicting event ID";
+
+/// Event types in one packed command.
+const MAX_ROUTES: usize = 32;
+
+enum Packed {
+    Stored,
+    Replayed,
+    /// No command was sent.
+    Unfit,
+    /// Valkey stored nothing. Some events may exist, or they need individual handling.
+    Refused,
+}
+
 enum Bodies {
     Validate,
     Encode,
@@ -57,6 +104,14 @@ impl<'a> RequiredGroups<'a> {
         })
     }
 
+    /// Checked names, if there are any.
+    pub(super) fn common(names: &'a [&'a str]) -> Option<Self> {
+        (!names.is_empty()).then(|| Self {
+            common: names,
+            by_id: HashMap::new(),
+        })
+    }
+
     pub(super) fn insert(&mut self, id: Uuid, names: Vec<&'a str>) -> Result<()> {
         for name in &names {
             check_name(name)?;
@@ -65,23 +120,19 @@ impl<'a> RequiredGroups<'a> {
         Ok(())
     }
 
-    fn packed(&self, meta: &mut Value, events: &[Event]) {
-        if self.by_id.is_empty() {
-            meta["requiredGroups"] = json!(self.common);
-            return;
-        }
-        // All events in a packed operation have the same lane and type.
+    /// Everything that a frame of these events needs. They have the same lane and type.
+    fn shared(&self, events: &[Event]) -> Vec<&'a str> {
         let mut names = self.common.to_vec();
-        for event in events {
-            if let Some(required) = self.by_id.get(&event.id) {
-                names.extend_from_slice(required);
+        if !self.by_id.is_empty() {
+            for event in events {
+                if let Some(required) = self.by_id.get(&event.id) {
+                    names.extend_from_slice(required);
+                }
             }
+            names.sort_unstable();
+            names.dedup();
         }
-        names.sort_unstable();
-        names.dedup();
-        if !names.is_empty() {
-            meta["requiredGroups"] = json!(names);
-        }
+        names
     }
 
     fn individual(&self, meta: &mut Value, events: &[Event]) {
@@ -97,6 +148,101 @@ impl<'a> RequiredGroups<'a> {
             }
         }
     }
+}
+
+/// Order the events so that each type is contiguous, with its immediate events first. Schedules
+/// that fill several frames follow in due-time order, so that a claim never reads far ahead.
+fn arrange<'s, 'e>(events: &'s [Event<'e>]) -> Cow<'s, [Event<'e>]> {
+    if events.is_sorted_by(|a, b| a.kind == b.kind && a.scheduled_at_ms <= b.scheduled_at_ms) {
+        return events.into();
+    }
+    let mut kinds = HashMap::new();
+    // The number of schedules of each type, the last one, and whether they are in order.
+    let mut schedules = Vec::new();
+    let mut last = ("", 0);
+    let mut keys: Vec<_> = events
+        .iter()
+        .map(|e| {
+            if e.kind != last.0 || schedules.is_empty() {
+                last = (e.kind, *kinds.entry(e.kind).or_insert(schedules.len()));
+                schedules.resize(kinds.len(), (0, i64::MIN, true));
+            }
+            if let Some(at) = e.scheduled_at_ms {
+                let (count, newest, ordered) = &mut schedules[last.1];
+                *count += 1;
+                *ordered &= at >= *newest;
+                *newest = at;
+            }
+            (last.1, e.scheduled_at_ms)
+        })
+        .collect();
+    for (kind, at) in &mut keys {
+        // A single frame ranks its own schedule.
+        let (count, _, ordered) = schedules[*kind];
+        if count <= 64 || ordered {
+            *at = at.map(|_| 0);
+        }
+    }
+    if keys.is_sorted() {
+        return events.into();
+    }
+    let mut order: Vec<_> = (0..events.len()).collect();
+    order.sort_by_key(|&i| keys[i]);
+    order.into_iter().map(|i| events[i]).collect()
+}
+
+pub(super) fn select<'a>(events: &[Event<'a>], mask: &[bool]) -> Vec<Event<'a>> {
+    let rows = events.iter().zip(mask);
+    rows.filter_map(|(e, &keep)| keep.then_some(*e)).collect()
+}
+
+/// Cut events into frames. A payload too large to share a frame declines all of them.
+fn cut<'s, 'e>(mut events: &'s [Event<'e>], frames: &mut Vec<&'s [Event<'e>]>) -> bool {
+    while !events.is_empty() {
+        let mut count = if events.len() == 65 {
+            63
+        } else {
+            events.len().min(64)
+        };
+        let mut size = 20;
+        for (i, e) in events[..count].iter().enumerate() {
+            size += 4 + e.payload.len();
+            if size > MAX_FRAME {
+                count = i;
+                break;
+            }
+        }
+        if count == 0 {
+            return false;
+        }
+        let (frame, rest) = events.split_at(count);
+        frames.push(frame);
+        events = rest;
+    }
+    true
+}
+
+/// One type of a packed batch: its lane, type, first due time and the frames where its immediate
+/// and scheduled events end.
+fn route(
+    lane: &str,
+    events: &[Event],
+    ends: (usize, usize),
+    required: Option<&RequiredGroups>,
+) -> Value {
+    let first = events[0];
+    let mut route = json!([
+        lane,
+        first.kind,
+        time(first.scheduled_at_ms),
+        ends.0,
+        ends.1
+    ]);
+    let names = required.map_or(Vec::new(), |checks| checks.shared(events));
+    if !names.is_empty() {
+        route.as_array_mut().unwrap().push(json!(names));
+    }
+    route
 }
 
 impl Queue {
@@ -115,7 +261,7 @@ impl Queue {
         events: &[Event],
         ttl_ms: Option<u64>,
     ) -> Result<usize> {
-        self.publish_mask(lane, events, ttl_ms, None, false, None)
+        self.publish_checked(lane, events, ttl_ms, None)
     }
     /// Require every named group to be subscribed to this event at publication.
     pub fn publish_event_with_required_groups(
@@ -139,140 +285,153 @@ impl Queue {
             return self.publish_events(lane, events, ttl_ms);
         }
         let required = RequiredGroups::new(required_groups)?;
-        self.publish_mask(lane, events, ttl_ms, None, false, Some(&required))
+        self.publish_checked(lane, events, ttl_ms, Some(&required))
     }
-    pub(super) fn publish_mask(
+    pub(super) fn publish_checked(
         &mut self,
         lane: i64,
         events: &[Event],
         ttl_ms: Option<u64>,
-        mask: Option<&mut Vec<bool>>,
-        validated: bool,
         required: Option<&RequiredGroups>,
     ) -> Result<usize> {
         limit(events.len())?;
         if ttl_ms.is_some_and(|t| t == 0 || t > MAX_MS) {
             return Err("Invalid TTL".into());
         }
-        let first = events[0];
-        let mut seen = HashSet::with_capacity(if !validated && events.len() > 1 {
-            events.len()
-        } else {
-            0
-        });
+        let several = events.len() > 1;
+        let mut seen = HashSet::with_capacity(if several { events.len() } else { 0 });
         let mut total = 0;
-        let mut pack = self.pack && (events.len() > 1 || self.fanout);
-        let mut timed = false;
-        let mut immediate = 0;
         for (i, e) in events.iter().enumerate() {
-            if !validated {
-                if (i == 0 || e.kind != first.kind) && !check_kind(e.kind) {
-                    return Err("Invalid event type".into());
-                }
-                if events.len() > 1 && !seen.insert(e.id) {
-                    return Err("Duplicate event ID in batch".into());
-                }
-                if e.scheduled_at_ms.is_some_and(|t| t.unsigned_abs() > MAX_MS)
-                    || e.payload.len() > self.codec.max
-                {
-                    return Err("Invalid time or payload size".into());
-                }
-                total += e.payload.len();
-                if total > MAX_BATCH {
-                    return Err("Batch exceeds 64 MiB".into());
-                }
+            if (i == 0 || e.kind != events[0].kind) && !check_kind(e.kind) {
+                return Err("Invalid event type".into());
             }
-            pack &= e.kind == first.kind;
-            immediate += usize::from(e.scheduled_at_ms.is_none());
-            timed |= e.scheduled_at_ms != first.scheduled_at_ms;
-        }
-        let lane = lane.to_string();
-        let ttl = ttl_ms.map_or(Value::Bool(false), Value::from);
-        if pack {
-            if let Some(count) = self.packed(&lane, events, &ttl, timed, immediate, required)? {
-                if let Some(mask) = mask {
-                    mask.resize(events.len(), count > 0)
-                }
-                return Ok(count);
+            if several && !seen.insert(e.id) {
+                return Err("Duplicate event ID in batch".into());
+            }
+            if e.scheduled_at_ms.is_some_and(|t| t.unsigned_abs() > MAX_MS)
+                || e.payload.len() > self.codec.max
+            {
+                return Err("Invalid time or payload size".into());
+            }
+            total += e.payload.len();
+            if total > MAX_BATCH {
+                return Err("Batch exceeds 64 MiB".into());
             }
         }
-        self.individual(&lane, events, ttl, Bodies::Encode, mask, required)
+        let fresh = self.publish_valid(lane, events, ttl_ms, required)?;
+        Ok(fresh.into_iter().filter(|&new| new).count())
+    }
+    /// The caller validated the events. Returns which ones are new.
+    pub(super) fn publish_valid(
+        &mut self,
+        lane: i64,
+        events: &[Event],
+        ttl_ms: Option<u64>,
+        required: Option<&RequiredGroups>,
+    ) -> Result<Vec<bool>> {
+        self.store(&lane.to_string(), events, &lifetime(ttl_ms), required)
+    }
+    /// Store the events that do not exist yet and report which ones those were.
+    fn store(
+        &mut self,
+        lane: &str,
+        events: &[Event],
+        ttl: &Value,
+        required: Option<&RequiredGroups>,
+    ) -> Result<Vec<bool>> {
+        if self.pack && (events.len() > 1 || self.fanout) {
+            match self.packed(lane, &arrange(events), ttl, required)? {
+                Packed::Stored => return Ok(vec![true; events.len()]),
+                Packed::Replayed => return Ok(vec![false; events.len()]),
+                Packed::Refused if events.len() > 1 => {
+                    let mut fresh =
+                        self.individual(lane, events, ttl, Bodies::Validate, required)?;
+                    let rows = select(events, &fresh);
+                    if rows.is_empty() {
+                        return Ok(fresh);
+                    }
+                    if rows.len() < events.len() {
+                        // Next to a replay, each new event would get its own record. Pack only those.
+                        let mut added = self.store(lane, &rows, ttl, required)?.into_iter();
+                        for new in fresh.iter_mut().filter(|new| **new) {
+                            *new = added.next().ok_or(INVALID)?;
+                        }
+                        return Ok(fresh);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.individual(lane, events, ttl, Bodies::Encode, required)
     }
     fn packed(
         &mut self,
         lane: &str,
         events: &[Event],
         ttl: &Value,
-        timed: bool,
-        immediate: usize,
         required: Option<&RequiredGroups>,
-    ) -> Result<Option<usize>> {
+    ) -> Result<Packed> {
         let n = events.len();
-        // Valkey accepts a prefix of immediate frames followed by scheduled
-        // frames. Keep order within each queue and the caller's replay order.
-        let mixed = immediate > 0 && immediate < n;
-        let mut ordered;
-        let events = if mixed
-            && events[..immediate]
-                .iter()
-                .any(|e| e.scheduled_at_ms.is_some())
-        {
-            ordered = Vec::with_capacity(n);
-            ordered.extend(events.iter().filter(|e| e.scheduled_at_ms.is_none()));
-            ordered.extend(events.iter().filter(|e| e.scheduled_at_ms.is_some()));
-            &ordered[..]
-        } else {
-            events
-        };
+        let first = events[0];
+        let mut frames = Vec::new();
+        let mut routes = Vec::new();
+        let mut kinds = Vec::new();
+        for events in events.chunk_by(|a, b| a.kind == b.kind) {
+            let start = frames.len();
+            let split = events.partition_point(|e| e.scheduled_at_ms.is_none());
+            let (now, due) = events.split_at(split);
+            if !cut(now, &mut frames) {
+                return Ok(Packed::Unfit);
+            }
+            let immediate = if now.is_empty() || due.is_empty() {
+                start
+            } else {
+                frames.len()
+            };
+            if !cut(due, &mut frames) {
+                return Ok(Packed::Unfit);
+            }
+            kinds.push(events);
+            routes.push((immediate, frames.len()));
+        }
+        // Valkey takes a limited number of types at once. A frame of one event costs more than its
+        // own record, unless joint readers need the frame.
+        if kinds.len() > 1 && (kinds.len() > MAX_ROUTES || !self.fanout && n < 2 * frames.len()) {
+            return Ok(Packed::Unfit);
+        }
         let grace = self.options.completion_grace_ms;
-        let mut meta = json!({"lane":lane,"kind":events[0].kind,"vector":n,"unique":true,"at":time(events[0].scheduled_at_ms),"ttl":ttl,"grace":grace});
-        if let Some(checks) = required {
-            checks.packed(&mut meta, events);
-        }
-        let frame_count = immediate.div_ceil(64) + (n - immediate).div_ceil(64);
-        let mut packets = Vec::with_capacity(frame_count + 3);
-        let mut ids = Vec::with_capacity(16 * n);
-        for e in events {
-            ids.extend_from_slice(e.id.as_bytes());
-        }
-        packets.push(ids);
-        let mut frames = Vec::with_capacity(frame_count);
-        let mut clock = Vec::with_capacity(if timed { 3 * n } else { 0 });
-        let (mut mins, mut maxes) = if timed {
-            (
-                Vec::with_capacity(frame_count),
-                Vec::with_capacity(frame_count),
-            )
+        let mut meta = json!({"lane":lane,"kind":first.kind,"vector":n,"unique":true,"at":time(first.scheduled_at_ms),"ttl":ttl,"grace":grace});
+        if kinds.len() > 1 {
+            // One command stores every type or none.
+            meta["routes"] = kinds
+                .iter()
+                .zip(&routes)
+                .map(|(events, &ends)| route(lane, events, ends, required))
+                .collect();
         } else {
-            (Vec::new(), Vec::new())
-        };
-        let mut start = 0;
-        while start < n {
-            let left = if start < immediate { immediate } else { n } - start;
-            let mut count = if left == 65 { 63 } else { 64.min(left) };
-            let mut size = 20;
-            for (i, e) in events[start..start + count].iter().enumerate() {
-                size += 4 + e.payload.len();
-                if size > MAX_FRAME {
-                    count = i;
-                    break;
-                }
+            if routes[0].0 > 0 {
+                meta["immediateFrames"] = json!(routes[0].0);
             }
-            if count == 0 {
-                return Ok(None);
+            if let Some(checks) = required {
+                meta["requiredGroups"] = json!(checks.shared(events));
             }
-            let chunk = &events[start..start + count];
-            start += count;
-            frames.push((Uuid::new_v4(), count));
-            if mixed && start == immediate {
-                meta["immediateFrames"] = json!(frames.len());
-            }
-            packets.push(self.codec.pack(chunk, self.options.compression)?);
+        }
+        let mut packets = Vec::with_capacity(frames.len() + 3);
+        packets.push(ids(events));
+        let timed = events
+            .iter()
+            .any(|e| e.scheduled_at_ms != first.scheduled_at_ms);
+        let mut clock = Vec::with_capacity(if timed { 3 * n } else { 0 });
+        let mut mins = Vec::new();
+        let mut maxes = Vec::new();
+        for frame in &frames {
+            packets.push(self.codec.pack(frame, self.options.compression)?);
             if timed {
                 // Six low bits retain input order for equal timestamps. The
                 // validated millisecond range fits in the remaining bits.
+                let count = frame.len();
                 let mut order = [0i64; 64];
-                for (i, e) in chunk.iter().enumerate() {
+                for (i, e) in frame.iter().enumerate() {
                     order[i] = (e.scheduled_at_ms.unwrap_or(0) << 6) | i as i64;
                 }
                 order[..count].sort_unstable();
@@ -288,12 +447,17 @@ impl Queue {
                 }
             }
         }
-        meta["frames"] = json!(frames);
+        meta["frames"] = frames
+            .iter()
+            .map(|frame| json!([Uuid::new_v4(), frame.len()]))
+            .collect();
         if grace > 0 {
             let mut digests = Vec::with_capacity(n * 32);
-            let header = sign_header(lane, events[0].kind);
-            for e in events {
-                digests.extend_from_slice(&sign_body(&header, e));
+            for events in &kinds {
+                let header = sign_header(lane, events[0].kind);
+                for e in *events {
+                    digests.extend_from_slice(&sign_body(&header, e));
+                }
             }
             meta["digestVector"] = json!(true);
             packets.push(digests);
@@ -314,42 +478,58 @@ impl Queue {
         }
         let bodies: Vec<_> = packets.iter().map(Vec::as_slice).collect();
         match self.call("e:pack", meta, &bodies)? {
-            Reply::Int(1) => Ok(Some(n)),
-            Reply::Int(2) => Ok(Some(0)),
-            Reply::Int(0) | Reply::Array(_) => Ok(None),
+            Reply::Int(1) => Ok(Packed::Stored),
+            Reply::Int(2) => Ok(Packed::Replayed),
+            Reply::Int(0) | Reply::Array(_) => Ok(Packed::Refused),
             _ => Err(INVALID.into()),
         }
     }
+    /// Check a batch without writing. Returns which events are new.
     pub(super) fn preflight(
         &mut self,
         lane: i64,
         events: &[Event],
         ttl: Option<u64>,
         required: Option<&RequiredGroups>,
-    ) -> Result<()> {
+    ) -> Result<Vec<bool>> {
         let lane = lane.to_string();
-        if events.iter().all(|e| e.kind == events[0].kind) {
-            let mut ids = Vec::with_capacity(events.len() * 16);
-            for e in events {
-                ids.extend_from_slice(e.id.as_bytes());
+        let rows = arrange(events);
+        let kinds: Vec<_> = rows.chunk_by(|a, b| a.kind == b.kind).collect();
+        if kinds.len() <= MAX_ROUTES {
+            let mut meta = json!({"lane":lane,"kind":rows[0].kind,"vector":rows.len(),"unique":true,"validateOnly":true});
+            if kinds.len() > 1 {
+                // A check sends no frames, only the number of events of each type.
+                meta["sizes"] = kinds.iter().map(|events| json!(events.len())).collect();
+                meta["routes"] = kinds
+                    .iter()
+                    .map(|events| route(&lane, events, (0, 0), required))
+                    .collect();
+            } else if let Some(checks) = required {
+                meta["requiredGroups"] = json!(checks.shared(events));
             }
-            let mut meta = json!({"lane":lane,"kind":events[0].kind,"vector":events.len(),"unique":true,"validateOnly":true});
-            if let Some(checks) = required {
-                checks.packed(&mut meta, events);
-            }
-            if matches!(self.call("e:pack", meta, &[&ids])?, Reply::Int(1)) {
-                return Ok(());
+            if matches!(self.call("e:pack", meta, &[&ids(&rows)])?, Reply::Int(1)) {
+                return Ok(vec![true; events.len()]);
             }
         }
-        self.individual(
-            &lane,
-            events,
-            ttl.map_or(Value::Bool(false), Value::from),
-            Bodies::Validate,
-            None,
-            required,
-        )?;
-        Ok(())
+        let ttl = lifetime(ttl);
+        self.individual(&lane, events, &ttl, Bodies::Validate, required)
+    }
+    /// Store valid events in records of their own, each with its lifetime and required groups.
+    pub(super) fn publish_each(
+        &mut self,
+        lane: i64,
+        events: &[Event],
+        terms: &[(Option<u64>, Vec<&str>)],
+    ) -> Result<Vec<bool>> {
+        let ttls = terms.iter().map(|(ttl, _)| lifetime(*ttl)).collect();
+        let mut required = RequiredGroups::default();
+        for (e, (_, names)) in events.iter().zip(terms) {
+            if !names.is_empty() {
+                required.by_id.insert(e.id, names.clone());
+            }
+        }
+        let mode = Bodies::Encode;
+        self.individual(&lane.to_string(), events, &ttls, mode, Some(&required))
     }
     pub(super) fn publish_prepared(
         &mut self,
@@ -358,24 +538,19 @@ impl Queue {
         ttl: Option<u64>,
         wire: Option<Vec<u8>>,
     ) -> Result<bool> {
-        Ok(self.individual(
-            &lane.to_string(),
-            &[event],
-            ttl.map_or(Value::Bool(false), Value::from),
-            Bodies::Prepared(wire),
-            None,
-            None,
-        )? == 1)
+        let ttl = lifetime(ttl);
+        let mode = Bodies::Prepared(wire);
+        Ok(self.individual(&lane.to_string(), &[event], &ttl, mode, None)?[0])
     }
+    /// A list of lifetimes gives each event its own.
     fn individual(
         &mut self,
         lane: &str,
         events: &[Event],
-        ttl: Value,
+        ttl: &Value,
         mode: Bodies,
-        mut mask: Option<&mut Vec<bool>>,
         required: Option<&RequiredGroups>,
-    ) -> Result<usize> {
+    ) -> Result<Vec<bool>> {
         let mut items = Vec::with_capacity(events.len());
         let validate = matches!(mode, Bodies::Validate);
         let mut encoded = match mode {
@@ -418,6 +593,15 @@ impl Queue {
         if let Some(checks) = required {
             checks.individual(&mut meta, events);
         }
+        if let Value::Array(ttls) = ttl {
+            // Slot 10 follows the required groups and overrides the common lifetime.
+            meta["ttl"] = json!(false);
+            for (i, ttl) in ttls.iter().enumerate() {
+                let item = meta["items"][i].as_array_mut().unwrap();
+                item.resize(9, Value::Bool(false));
+                item.push(ttl.clone());
+            }
+        }
         if validate {
             meta["validateOnly"] = json!(true);
         }
@@ -429,10 +613,7 @@ impl Queue {
                 {
                     return Err(INVALID.into());
                 }
-                if let Some(m) = mask.as_deref_mut() {
-                    m.extend(reply.iter().map(|v| matches!(v, Reply::Int(1))))
-                }
-                return Ok(reply.iter().filter(|v| matches!(v, Reply::Int(1))).count());
+                return Ok(reply.iter().map(|v| *v == Reply::Int(1)).collect());
             }
             // Immutable frame IDs let Valkey recheck the exact bytes verified here.
             for probe in rows(take(&mut reply, 1))? {
@@ -446,16 +627,13 @@ impl Queue {
                     if raw.get(pos).ok_or(INVALID)?.as_ref()
                         != events.get(i).ok_or(INVALID)?.payload
                     {
-                        return Err("Conflicting event ID".into());
+                        return Err(CONFLICT.into());
                     }
                     meta["items"][i][7] = json!(key);
                 }
             }
             if matches!(reply.get(2), Some(Reply::Int(0))) {
-                if let Some(m) = mask.as_deref_mut() {
-                    m.resize(events.len(), false)
-                }
-                return Ok(0);
+                return Ok(vec![false; events.len()]);
             }
         }
         Err("Events changed during duplicate verification".into())

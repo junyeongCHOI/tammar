@@ -7,6 +7,7 @@ import secrets
 import warnings
 from collections import defaultdict
 from itertools import islice
+from math import inf
 from base64 import urlsafe_b64encode
 from binascii import crc_hqx
 from functools import lru_cache
@@ -16,17 +17,20 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import orjson
-from redis.exceptions import NoScriptError, ResponseError
+from redis.exceptions import NoScriptError, OutOfMemoryError, ResponseError
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from . import Queue, _uuid
 from ._codec import _uuid as format_id, _uuids
+from ._probes import DEADLINE, DEADLINE_KEYS, DUE, DUE_KEYS, Backoff
 from ._protocol import _CONTROL, _EVENT, _CHANGE, Engine, number, script, flag
 from ._workers import _call
 
 _EDITS = set("""g:retention g:delete g:deleteQuota g:deleteConsumer g:lane g:quota g:quotas
     g:create g:rate g:state g:scale g:delay g:fair g:groups g:attach g:detach
     e:create e:pause e:rate e:filters""".split())
+# The server refused the call before any effect because the shard has no configuration.
+_LOST = "missing shard configuration"
 _CLAIMS = {"e:claim", "e:joint", "e:dispatch", "e:ready", "l:get", "e:pages"}
 _VERSION4 = bytes((n & 15) | 64 for n in range(256))
 _VARIANT = bytes((n & 63) | 128 for n in range(256))
@@ -132,8 +136,8 @@ def ids(index, width, count):
     return _uuids(data)
 
 
-async def _eval(client, file, keys, *args):
-    lua, sha = script(file)
+async def _eval(client, source, keys, *args):
+    lua, sha = script(source) if isinstance(source, str) else source
     try:
         try:
             return await client.evalsha(sha, len(keys), *keys, *args)
@@ -142,13 +146,14 @@ async def _eval(client, file, keys, *args):
     except (RedisConnectionError, RedisTimeoutError, OSError) as exc:
         raise UnknownOutcomeError("Connection lost during execution. Reconcile before retrying.") from exc
     except ResponseError as exc:
-        if "user_script:" in str(exc) or "Error running script" in str(exc):
+        # A script refused over maxmemory has written nothing. Any other script error can follow a write.
+        if not isinstance(exc, OutOfMemoryError) and ("user_script:" in str(exc) or "Error running script" in str(exc)):
             raise UnknownOutcomeError("Script interrupted. Reconcile before retrying.") from exc
         raise RuntimeFailure(type(exc).__name__, str(exc)) from exc
 
 
 class _Node:
-    __slots__ = ("client", "control", "events", "compact", "legacy", "retention", "prefix", "extra", "file", "legacy_file")
+    __slots__ = ("client", "control", "events", "compact", "legacy", "retention", "prefix", "extra", "file", "legacy_file", "due", "deadline")
 
     def __init__(self, client, tag, extra, sharded, dispatch):
         self.client = client
@@ -160,6 +165,7 @@ class _Node:
         self.events, self.control, self.legacy, self.retention = [
             tuple(names[key] for key in (keys + suffix).split())
             for keys in (_EVENT, _CONTROL, legacy, retention)]
+        self.due, self.deadline = [tuple(prefix + key for key in keys) for keys in (DUE_KEYS, DEADLINE_KEYS)]
         self.compact = (*self.events[-2:], self.control[4]) if sharded else self.events[-2:]
         self.extra = extra
         self.file = "sharded.lua" if sharded else "events.lua"
@@ -230,6 +236,7 @@ class Router(Queue):
             raise ValueError("readyFanout requires automatic batching, packing and fanout groups")
         self._fast = flag(c.get("fastSingle", bool(self._fanout)))
         self._regular_reads = bytearray(width)
+        self._offer_after = [0] * width
         a = auto if isinstance(auto, dict) else {}
         self._items = number(a.get("maxItems", 64), 1, 1000)
         self._adaptive = flag(a.get("adaptive", "maxItems" not in a))
@@ -284,7 +291,9 @@ class Router(Queue):
         self._running = False
         self._stop = asyncio.Event()
         self._background = set()
-        self._sweep = None
+        self._sweep = self._repairing = None
+        self._idle = [Backoff(self._interval) for _ in urls]
+        self._retention_idle = Backoff(self._interval)
         self._cursor = 0
         self._claim_hint = None
         self._hint_budget = 8
@@ -313,7 +322,7 @@ class Router(Queue):
                 if self._aof:
                     await scatter(client.ping() for client in self._pools.values())
                 if self._sharded:
-                    await self._initialize()
+                    await self._configure()
                 if self._worker:
                     await self._membership(self._lease)
                     self._spawn(self._periodic(self._lease / 3000, self._heartbeat))
@@ -324,55 +333,22 @@ class Router(Queue):
                 self._running = True
         return self
 
-    async def _initialize(self):
-        key = f"{{tammar:{self._namespace}}}:layout"
-        layout = self._layout.encode()
-        pools = self._pools.values()
-        async def manifests():
-            values = await scatter(client.get(key) for client in pools)
-            if any(x not in (None, layout, b"+" + layout) for x in values):
-                raise RuntimeError("Shard topology mismatch")
-            return values
-        values = await manifests()
-        if layout not in values:
-            await scatter(client.set(key, b"+" + layout, nx=True) for client in pools)
-            values = await manifests()
-        if None in values:
-            raise RuntimeError("Missing shard manifest")
-        if layout not in values:
-            await scatter((node.client.hsetnx(node.control[4], "#gate", layout) for node in self._nodes), self._connections)
-        async def revisions():
-            rows = await scatter((node.client.hmget(node.control[4], "#gate", "#done", "#seq", "#request")
-                                 for node in self._nodes), self._connections)
-            for gate, *_ in rows:
-                if not gate or (gate != layout and not gate.isdigit()):
-                    raise RuntimeError("Missing or inconsistent shard gate")
-            return rows
-        rows = await revisions()
-        if b"+" + layout in values:
-            if not all(await scatter(client.set(key, layout, xx=True) for client in pools)):
-                raise RuntimeError("Missing shard manifest")
-        while any(row[0] != layout or (row[1] or b"0") != (rows[0][2] or b"0") or row[3] for row in rows):
-            if rows[0][3]:
-                await self._change()
-            elif (await revisions())[0][2:] == rows[0][2:]:
-                raise RuntimeError("Divergent shard revisions")
-            rows = await revisions()
-
     async def warmup(self):
         await self.start()
-
-        async def send(command, *args):
-            async with self._inflight:
-                return await command(*args)
-
-        await scatter(send(c.ping) for c in self._pools.values())
+        await scatter(self._command(c.ping) for c in self._pools.values())
         scripts = [script(self._nodes[0].file)[0], script(self._nodes[0].legacy_file)[0]]
         if self._fast:
             scripts.extend(script(name)[0] for name in ("offer.lua", "turn.lua", "fanout.lua"))
         if self._sharded:
-            scripts.extend((script("membership.lua")[0], script("planner.lua")[0]))
-        await scatter((send(c.script_load, lua) for c in self._pools.values() for lua in scripts), self._connections)
+            scripts.extend((script("membership.lua")[0], script("planner.lua")[0], DUE[0], DEADLINE[0]))
+        await scatter((self._command(c.script_load, lua) for c in self._pools.values() for lua in scripts), self._connections)
+
+    async def _command(self, command, *args):
+        async with self._inflight:
+            return await command(*args)
+
+    def _script(self, i, text, keys, *args):
+        return self._command(_eval, self._nodes[i].client, text, keys, *args)
 
     async def _membership(self, lease):
         async with self._renewing, self._inflight:
@@ -430,33 +406,66 @@ class Router(Queue):
             except asyncio.TimeoutError:
                 await self._safe(job)
 
+    async def _deadline(self, i):
+        """Return the kinds of due work on a shard and, with none, the seconds until its next timer."""
+        try:
+            mask, *soon = await self._script(i, DEADLINE, self._nodes[i].deadline, self._layout)
+            return mask, soon[0] / 1000 if soon and soon[0] is not None else inf
+        except Exception:
+            return 7, inf  # The sweeps report their own errors.
+
     async def _maintain(self):
         async def run(i):
-            for _ in range(8):
-                if await self._local(i, "e:sweep", {"limit":256}) < 256:
-                    break
-            await self._local(i, "g:maintain", {"limit":256, "background":True})
-            await self._local(i, "l:tick", {"limit":1000})
+            due = 7
+            if self._sharded:
+                if self._idle[i].resting:
+                    return
+                due, soon = await self._deadline(i)
+                if due:
+                    self._idle[i].reset()
+                else:
+                    self._idle[i].rest(soon)
+            if due & 1:
+                for _ in range(8):
+                    if await self._local(i, "e:sweep", {"limit":256}) < 256:
+                        break
+            if due & 2:
+                await self._local(i, "g:maintain", {"limit":256, "background":True})
+            if due & 4:
+                await self._local(i, "l:tick", {"limit":1000})
         await scatter(run(i) for i in (self._active() if self._worker else self._all))
-        if self._retention and (not self._sweep or self._sweep.done()):
+        if self._retention and (not self._sweep or self._sweep.done()) and not self._retention_idle.resting:
             self._sweep = self._spawn(self._safe(self._maintenance_tick))
 
-
     async def _change(self, op=None, params=None):
+        request = op and dict(id=str(uuid4()), op=op, params=params)
+        while True:
+            try:
+                return await self._plan(request)
+            except RuntimeFailure as error:
+                if str(error) != _LOST:
+                    raise
+            await self._repair()
+
+    async def _plan(self, request=None):
         state = dict(layout=self._layout, size=self._width, rotate=self._rotate)
-        if op:
-            state["request"] = dict(id=str(uuid4()), op=op, params=params)
+        if request:
+            state["request"] = request
         raw = orjson.dumps(state)
         replies = ()
         key = (self._nodes[0].control[4],)
         async def send(index, command, args):
             node = self._nodes[int(index)]
-            async with self._inflight:
-                return await _eval(node.client, node.file, node.control, command, args)
+            return await self._script(int(index), node.file, node.control, command, args)
         async with self._changing:
             while True:
-                async with self._inflight:
-                    response = await _eval(self.client, "planner.lua", key, raw, *replies)
+                try:
+                    response = await self._script(0, "planner.lua", key, raw, *replies)
+                except UnknownOutcomeError as error:
+                    # The planner checks its shard's gate before it writes.
+                    if "Shard topology mismatch" in str(error.__cause__):
+                        raise RuntimeFailure("ResponseError", _LOST) from error
+                    raise
                 if response[0] == b"done":
                     return response[1] if len(response) > 1 else None
                 if response[0] != b"run" or len(response) % 3 != 2:
@@ -477,23 +486,29 @@ class Router(Queue):
         moved = False
         previous = p.get("prev")
         while True:
-            # A planner retry needs its own connection, even with a pool size of one.
-            async with self._inflight:
-                if self._worker and op in _CLAIMS and index not in self._active():
-                    if op == "l:get":
-                        if not p.get("prev"):
-                            return [int(bool(previous)), []]
-                        p = dict(p, limit=0)
-                    elif op == "e:claim" and (p.get("previous") or p.get("ids")):
-                        p = dict(p, limit=0)
-                    elif op == "e:pages" and p.get("ids"):
-                        return -4
-                    elif op == "e:dispatch" and p.get("pages"):
-                        # The lease expired while waiting for a connection. Only settle.
-                        op, p = "e:jointAck", dict(groups=p["groups"], pages=p["pages"])
-                    else:
-                        return []
-                reply = await node.execute(op, p, *bodies, indexes=indexes)
+            # A planner retry or repair needs its own connection, even with a pool size of one.
+            try:
+                async with self._inflight:
+                    if self._worker and op in _CLAIMS and index not in self._active():
+                        if op == "l:get":
+                            if not p.get("prev"):
+                                return [int(bool(previous)), []]
+                            p = dict(p, limit=0)
+                        elif op == "e:claim" and (p.get("previous") or p.get("ids")):
+                            p = dict(p, limit=0)
+                        elif op == "e:pages" and p.get("ids"):
+                            return -4
+                        elif op == "e:dispatch" and p.get("pages"):
+                            # The lease expired while waiting for a connection. Only settle.
+                            op, p = "e:jointAck", dict(groups=p["groups"], pages=p["pages"])
+                        else:
+                            return []
+                    reply = await node.execute(op, p, *bodies, indexes=indexes)
+            except RuntimeFailure as error:
+                if str(error) != _LOST:
+                    raise
+                await self._repair()
+                continue
             if reply == -8:
                 await self._change()
                 continue
@@ -541,6 +556,25 @@ class Router(Queue):
             return (preferred, *(i for i in ordered if i != preferred))
         self._cursor = start + 1
         return ordered
+
+    async def _due_shards(self, shards, route):
+        """Drop the shards that hold no work for this poll. Asked together, they cost one round trip."""
+        if len(shards) == 1:
+            return shards
+
+        async def ask(i):
+            try:
+                return await self._script(i, DUE, self._nodes[i].due, self._layout, route)
+            except Exception:
+                return 1  # The claim reports the error.
+
+        found = await asyncio.gather(*map(ask, shards))
+        due = [i for i, hit in zip(shards, found) if hit]
+        active = self._active()
+        if len(due) > 1 and due[1] in active:
+            # The next poll starts where this one already saw work.
+            self._cursor = active.index(due[1])
+        return due
 
     def _hinted_shard(self, lane, scheduled):
         hint = self._claim_hint
@@ -595,7 +629,7 @@ class Router(Queue):
         groups = list(parts.values())
         checks = await scatter(publish(lane, part, ttl, check=True, required_groups=required_groups) for part in groups)
         # The automatic batcher already groups by shard. Explicit batches only need the sum.
-        masks = await scatter(publish(lane, part, ttl, required_groups=required_groups)
+        masks = await scatter(publish(lane, [e for e, new in zip(part, mask) if new], ttl, required_groups=required_groups)
                               for part, mask in zip(groups, checks) if any(mask))
         return [value for mask in masks for value in mask]
 

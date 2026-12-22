@@ -84,6 +84,104 @@ test('required groups cover scheduled packs, shard preflight and concurrent unch
   ])
 })
 
+test('concurrent single calls with different lifetimes and required groups share round trips', async t => {
+  for (const config of [{}, { completionGraceMs: 0 }, { url: undefined, shards: [url, url] }]) {
+    const q = open(t, config)
+    for (const name of ['a', 'b']) await q.createConsumerGroup(1, name, { filters: ['file.*', name] })
+    // One record takes the compact form and two subscribers share the other one.
+    await q.createConsumerGroup(2, 'a')
+    await q.warmup()
+    const run = q.engine.run.bind(q.engine)
+    let commands = 0
+    q.engine.run = (...args) => { commands++; return run(...args) }
+    const start = Date.now()
+    const calls = Array.from({ length: 128 }, (_, i) => ({
+      lane: 1 + i % 2, event: job({ eventId: generateShardId(i >> 1 & 1, 2), scheduledAt: i % 5 ? null : new Date(start - i) }),
+      ttlMs: i % 4 ? 600000 + i : undefined, requiredGroups: i % 3 ? undefined : i % 2 ? ['a'] : ['b', 'a']
+    }))
+    const publish = call => q.publishEvent(call.lane, call.event, { ttlMs: call.ttlMs, requiredGroups: call.requiredGroups })
+    assert.deepEqual(await Promise.all(calls.map(publish)), calls.map(() => true))
+    assert.ok(commands <= 16, String(commands))
+    assert.deepEqual(await Promise.all(calls.map(publish)), calls.map(() => false))
+
+    // Each refusal belongs to one call.
+    const bad = [
+      [{ ...calls[1], ttlMs: 1 }, /./, false],
+      [{ lane: 1, event: { ...calls[0].event, payload: Buffer.of(1) }, ttlMs: 5000 }, /conflicting event ID/],
+      [{ lane: 1, event: job({ type: 'other' }), ttlMs: 5001 }, /no subscriber/],
+      [{ lane: 1, event: job(), ttlMs: 5002, requiredGroups: ['missing'] }, missingGroup],
+      [{ lane: 1, event: job(), ttlMs: 600000 }, /./, true]
+    ]
+    const results = await Promise.allSettled(bad.map(([call]) => publish(call)))
+    for (const [i, [, reason, value]] of bad.entries()) {
+      if (value === undefined) assert.match(results[i].reason.message, reason)
+      else assert.equal(results[i].value, value)
+    }
+
+    calls.push(bad[4][0])
+    for (const [lane, name] of [[1, 'a'], [1, 'b'], [2, 'a']]) {
+      const pending = new Map(calls.filter(call => call.lane === lane).map(call => [call.event.eventId, call]))
+      for (const scheduled of [false, true]) {
+        for (let rows; (rows = await q.consumeEvents(lane, name, 100, { scheduled })).length;) {
+          for (const row of rows) {
+            const { event, ttlMs } = pending.get(row.eventId)
+            assert.deepEqual(row.payload, event.payload)
+            assert.deepEqual(row.scheduledAt, event.scheduledAt ?? null)
+            if (!ttlMs) assert.equal(row.expiresAt, null)
+            else if (event.scheduledAt) assert.equal(+row.expiresAt, +event.scheduledAt + ttlMs)
+            else assert.ok(Math.abs(+row.expiresAt - start - ttlMs) < 10000)
+            pending.delete(row.eventId)
+          }
+          assert.equal(await q.ackEvents(lane, name, rows.map(row => row.receipt)), rows.length)
+        }
+      }
+      assert.equal(pending.size, 0)
+    }
+    const { ready, timers, bodies } = await q.storageStats()
+    assert.deepEqual([ready, timers, bodies], [0, 0, 0])
+  }
+})
+
+test('naming required groups keeps concurrent bulk calls in shared requests', async t => {
+  const q = open(t, { url: undefined, shards: [url, url] })
+  await q.createConsumerGroup(1, 'g')
+  await q.warmup()
+  const run = q.engine.run.bind(q.engine)
+  let commands = 0
+  q.engine.run = (...args) => { commands++; return run(...args) }
+  const count = async options => {
+    const pages = Array.from({ length: 20 }, () => Array.from({ length: 20 }, (_, i) =>
+      job({ eventId: generateShardId(i % 2, 2), requiredGroups: options && i % 3 ? ['g'] : undefined })))
+    commands = 0
+    assert.deepEqual(await Promise.all(pages.map(page => q.publishEvents(1, page, options))), Array(20).fill(20))
+    return commands
+  }
+  const plain = await count()
+  assert.equal(await count({ requiredGroups: ['g'] }), plain)
+  assert.equal(await count({}), plain)
+})
+
+test('small batches that require different groups share a request and fail on their own', async t => {
+  for (const config of [{ url: undefined, shards: [url, url] }, { completionGraceMs: 0 }]) {
+    const q = open(t, config)
+    for (const name of ['a', 'b']) await q.createConsumerGroup(1, name)
+    await q.warmup()
+    const { writes } = q.engine
+    const send = writes.send
+    let commands = 0
+    writes.send = (...args) => { commands++; return send(...args) }
+    const guards = [undefined, ['a'], ['b'], ['a', 'b'], undefined, ['a']]
+    const publish = names => Promise.allSettled(names.map(requiredGroups =>
+      q.publishEvents(1, Array.from({ length: 4 }, () => job({ eventId: generateShardId(0, 2) })), { requiredGroups })))
+    assert.deepEqual((await publish(guards)).map(result => result.value), guards.map(() => 4))
+    assert.equal(commands, 1)
+    const results = await publish([...guards, ['a', 'missing']])
+    assert.match(results.pop().reason.message, missingGroup)
+    assert.deepEqual(results.map(result => result.value), guards.map(() => 4))
+    assert.equal((await q.consumeEvents(1, 'b', 1000)).length, 48)
+  }
+})
+
 test('a primed fast single route cannot bypass required groups', async t => {
   const q = open(t, { autoBatch: false, fastSingle: true, completionGraceMs: 0 })
   await q.createConsumerGroup(1, 'first')
@@ -164,6 +262,28 @@ test('publish retries and competing workers produce one delivery per matching gr
   assert.equal(await a.consumeEvent(1, 'files'), null)
 })
 
+test('a conflicting single publish leaves the other calls of its automatic batch intact', async t => {
+  for (const config of [{}, { completionGraceMs: 0 }, { url: undefined, shards: [url, url] },
+    { fanoutGroups: ['g', 'h'], fanoutCoalesceMs: 25 }]) {
+    const q = open(t, config)
+    for (const name of ['g', 'h']) await q.createConsumerGroup(1, name)
+    const original = job()
+    assert.equal(await q.publishEvent(1, original), true)
+    const events = Array.from({ length: 50 }, (_, i) => job({ scheduledAt: i % 2 ? new Date() : null }))
+    const calls = [...events.slice(0, 25), { ...original, payload: Buffer.of(1) }, original, ...events.slice(25)]
+    const results = await Promise.allSettled(calls.map(event => q.publishEvent(1, event)))
+    assert.match(results[25].reason.message, /conflicting event ID/)
+    assert.equal(results[26].value, false)
+    assert.equal(results.filter(result => result.value).length, events.length)
+    assert.equal(await q.publishEvents(1, events), 0)
+    const ids = []
+    for (const scheduled of [false, true]) {
+      for (let rows; (rows = await q.consumeEvents(1, 'g', 100, { scheduled })).length;) ids.push(...rows.map(row => row.eventId))
+    }
+    assert.deepEqual(ids.sort(), [original, ...events].map(event => event.eventId).sort())
+  }
+})
+
 test('an ID with zero grace stays reserved until the final group finishes', async t => {
   const q = open(t, { completionGraceMs: 0 })
   for (const name of ['a', 'b']) await q.createConsumerGroup(1, name)
@@ -212,6 +332,119 @@ test('an abandoned claim goes to the dead-letter queue after its ACK deadline', 
   assert.deepEqual(await q.deadLetters(1, 'g'), [])
 })
 
+test('a claim finds its own expired leases behind those of other groups', async t => {
+  const q = open(t)
+  const groups = ['a', 'b', 'c']
+  for (const group of groups) await q.createConsumerGroup(1, group, { ackTimeoutMs: 200, maxRetries: 1, retryDelayMs: 0 })
+  await q.publishEvents(1, Array.from({ length: 640 }, () => job()))
+  for (const group of groups) assert.equal((await q.consumeEvents(1, group, 640)).length, 640)
+  await waitUntil(Date.now() + 200)
+  let left = 640
+  while (left > 0) {
+    const rows = await q.consumeEvents(1, 'c', 64)
+    assert.ok(rows.length > 0)
+    left -= await q.ackEvents(1, 'c', rows.map(row => row.receipt))
+  }
+})
+
+const polls = {
+  lanes: async q => (await q.readyEventLanes([1n], 'late')).length,
+  'many lanes': async q => (await q.readyEventLanes(Array.from({ length: 16 }, (_, i) => BigInt(i + 1)), 'late')).length,
+  routes: async q => (await q.consumeEventPages('late', [{ lane: 1n, scheduled: false }])).length,
+  scan: async q => (await q.consumeEventPages('late', { lanes: Array.from({ length: 16 }, (_, i) => BigInt(i + 1)) })).length,
+  joint: async q => (await q.consumeFanoutBlocks(1, 64)).fallback,
+  dispatch: async q => (await q.consumeReadyFanoutPages(64)).length,
+}
+for (const [name, poll] of Object.entries(polls)) {
+  test(`one poll finds expired leases behind those of other groups (${name})`, async t => {
+    const joint = name === 'joint' || name === 'dispatch'
+    const q = open(t, { completionGraceMs: 0, ...joint && { fanoutGroups: ['late', 'peer'], readyFanout: name === 'dispatch' } })
+    const config = { ackTimeoutMs: 200, maxRetries: 1, retryDelayMs: 0 }
+    await q.createConsumerGroup(2, 'other', { ...config, maxRetries: 0 })
+    for (const group of joint ? ['late', 'peer'] : ['late']) await q.createConsumerGroup(1, group, config)
+    await q.publishEvents(2, Array.from({ length: 640 }, () => job()))
+    await q.publishEvents(1, Array.from({ length: 64 }, () => job()))
+    assert.equal((await q.consumeEvents(2, 'other', 640)).length, 640)
+    if (joint) assert.equal((await q.consumeFanoutBlocks(1, 64)).blocks.length, 1)
+    else assert.equal((await q.consumeEvents(1, 'late', 64)).length, 64)
+    await waitUntil(Date.now() + 200)
+    assert.ok(await poll(q))
+    let left = 64
+    while (left > 0) {
+      const rows = await q.consumeEvents(1, 'late', 64)
+      assert.ok(rows.length > 0)
+      left -= await q.ackEvents(1, 'late', rows.map(row => row.receipt))
+    }
+  })
+}
+
+for (const completionGraceMs of [0, 60_000]) {
+  test(`an abandoned frame stays packed in the dead-letter queue (grace ${completionGraceMs})`, async t => {
+    const q = open(t, { completionGraceMs })
+    for (const group of ['done', 'late']) await q.createConsumerGroup(1, group, { ackTimeoutMs: 100 })
+    const events = Array.from({ length: 64 }, () => job())
+    await q.publishEvents(1, events)
+    assert.equal(await q.ackEventBlocks(1, 'done', await q.consumeEventBlocks(1, 'done', 64)), 64)
+    const rows = await q.consumeEvents(1, 'late', 64, { worker: 'w1' })
+    const acked = rows.filter((_, i) => i % 3 === 0)
+    const lost = rows.filter((_, i) => i % 3 !== 0)
+    assert.equal(await q.ackEvents(1, 'late', acked.map(row => row.receipt)), acked.length)
+    await waitUntil(Date.now() + 100)
+    await q.maintainConsumerEvents()
+    const { client, prefix } = q.engine
+    // One shared frame. No event or delivery has a record of its own.
+    const records = await client.hgetallBuffer(prefix + 'state')
+    assert.deepEqual(Object.keys(records).filter(key => key.startsWith('d:')), [])
+    assert.equal(Object.keys(records).filter(key => key.startsWith('P:')).length, 1)
+    assert.equal((await q.storageStats()).timers, 0)
+
+    const letters = await q.deadLetters(1, 'late')
+    assert.deepEqual(letters.map(e => e.eventId).sort(), lost.map(e => e.eventId).sort())
+    for (const letter of letters) {
+      const row = lost.find(e => e.eventId === letter.eventId)
+      assert.deepEqual([letter.reason, letter.worker, letter.attempt, letter.failedAt], ['ack_timeout', 'w1', 1, row.ackDueAt])
+      assert.deepEqual(letter.payload, row.payload)
+    }
+    assert.equal(await q.ackEvents(1, 'late', lost.map(row => row.receipt)), 0)
+    const ids = lost.map(row => row.eventId)
+    assert.equal(await q.redriveEvents(1, 'late', ids.slice(0, 10)), 10)
+    assert.equal(await q.discardEvents(1, 'late', ids.slice(10)), ids.length - 10)
+    const again = await q.consumeEvents(1, 'late', 64)
+    assert.deepEqual(again.map(e => e.eventId).sort(), ids.slice(0, 10).sort())
+    assert.equal(await q.ackEvents(1, 'late', again.map(e => e.receipt)), 10)
+    const { bodies, dead, ready, timers } = await q.storageStats()
+    assert.deepEqual([bodies, dead, ready, timers], [0, 0, 0, 0])
+    assert.equal(await q.publishEvents(1, events), completionGraceMs ? 0 : 64)
+  })
+}
+
+for (const op of ['redriveEvents', 'discardEvents']) {
+  for (const completionGraceMs of [0, 60_000]) {
+    test(`${op} settles expired leases before maintenance and keeps the other group (grace ${completionGraceMs})`, async t => {
+      const q = open(t, { completionGraceMs })
+      for (const group of ['a', 'b']) await q.createConsumerGroup(1, group, { ackTimeoutMs: 50 })
+      const events = Array.from({ length: 5 }, () => job())
+      const ids = events.map(e => e.eventId)
+      await q.publishEvents(1, events)
+      // Only the failed events have records of their own when the call starts.
+      const failed = ids.slice(0, 3)
+      for (const { eventId, receipt } of await q.consumeEvents(1, 'b', 5)) {
+        assert.ok(await (failed.includes(eventId) ? q.failEvent(1, 'b', receipt, 'bad') : q.ackEvent(1, 'b', receipt)))
+      }
+      await q.consumeEvents(1, 'a', 5)
+      await waitUntil(Date.now() + 50)
+      assert.equal(await q[op](1, 'a', ids), 5)
+      const rows = await q.consumeEvents(1, 'a', 5)
+      assert.equal(rows.length, op === 'redriveEvents' ? 5 : 0)
+      if (rows.length) assert.equal(await q.ackEvents(1, 'a', rows.map(e => e.receipt)), 5)
+      assert.deepEqual(await q.deadLetters(1, 'a'), [])
+      assert.deepEqual((await q.deadLetters(1, 'b')).map(e => e.eventId).sort(), failed.toSorted())
+      assert.equal(await q.discardEvents(1, 'b', ids), 3)
+      assert.equal((await q.storageStats()).bodies, 0)
+    })
+  }
+}
+
 test('scheduled TTL starts at the due time and required groups retain expired jobs', async t => {
   const q = open(t)
   await q.createConsumerGroup(1, 'g', { required: true })
@@ -226,6 +459,32 @@ test('scheduled TTL starts at the due time and required groups retain expired jo
   assert.equal(await q.ackEvent(1, 'g', row.receipt), true)
   assert.equal(await q.consumeEvent(1, 'g', { scheduled: true }), null)
   assert.equal((await q.deadLetters(1, 'g'))[0].eventId, past.eventId)
+})
+
+test('scheduled events published out of order leave no due frame waiting for a later event', async t => {
+  for (const config of [{}, { url: undefined, shards: [url, url] }]) {
+    const q = open(t, config)
+    await q.createConsumerGroup(1, 'g')
+    const now = Date.now()
+    // Every other event is an hour away. Two calls of 512 fill eight due and eight later frames.
+    const pages = [0, 1].map(page => Array.from({ length: 512 }, (_, i) => job({
+      eventId: generateShardId(i >> 1 & 1, 2), scheduledAt: new Date(i % 2 ? now + 3600000 + i : now - 1000 - (i * 37 + page) % 512)
+    })))
+    assert.deepEqual(await Promise.all(pages.map(events => q.publishEvents(1, events))), [512, 512])
+    assert.equal((await q.storageStats()).bodies, 16)
+    const due = new Map(pages.flat().filter(event => event.scheduledAt < now).map(event => [event.eventId, event]))
+    for (let rows; (rows = await q.consumeEvents(1, 'g', 100, { scheduled: true })).length;) {
+      for (const row of rows) {
+        assert.deepEqual(row.payload, due.get(row.eventId).payload)
+        assert.deepEqual(row.scheduledAt, due.get(row.eventId).scheduledAt)
+        due.delete(row.eventId)
+      }
+      assert.equal(await q.ackEvents(1, 'g', rows.map(row => row.receipt)), rows.length)
+    }
+    assert.equal(due.size, 0)
+    assert.equal((await q.storageStats()).bodies, 8)
+    assert.equal(await q.publishEvents(1, pages[0].toReversed()), 0)
+  }
 })
 
 test('partial reads across packed frames preserve every body and receipt', async t => {
@@ -245,6 +504,235 @@ test('partial reads across packed frames preserve every body and receipt', async
     assert.equal(await q.ackEvents(1, 'g', rows.map(r => r.receipt)), rows.length)
   }
   assert.equal(await q.consumeEvent(1, 'g'), null)
+})
+
+test('a replay mixed with new events stores the new ones in shared frames', async t => {
+  for (const config of [{}, { url: undefined, shards: [url, url] }]) {
+    const size = config.shards ? 128 : 64
+    const q = open(t, config)
+    await q.createConsumerGroup(1, 'g')
+    const page = (scheduled, width = 16) => Array.from({ length: size }, (_, i) => job({
+      payload: randomBytes(width), eventId: generateShardId(i % 2, 2), scheduledAt: scheduled ? new Date(1700000000000 + i) : null
+    }))
+    const old = page()
+    assert.equal(await q.publishEvents(1, old), size)
+    const before = (await q.storageStats()).bodies
+    const now = page(), later = page(true)
+    // Replayed rows lead, trail and split the new ones. Both delivery modes keep their own frames.
+    const mixed = [...old.slice(0, 5), ...now.slice(0, 40), ...later, ...old.slice(5, 9), ...now.slice(40), old.at(-1)]
+    const changed = mixed.with(3, { ...mixed[3], payload: Buffer.of(1) })
+    await assert.rejects(q.publishEvents(1, changed), /conflicting event ID/)
+    assert.equal((await q.storageStats()).bodies, before)
+    assert.equal(await q.publishEvents(1, mixed), 2 * size)
+    const { bodies, ready } = await q.storageStats()
+    assert.equal(bodies - before, size / 32)
+    assert.equal(ready, 3 * size)
+    assert.equal(await q.publishEvents(1, mixed), 0)
+
+    // Large incompressible bodies stay separate but still share their delivery metadata.
+    const large = page(false, 2048)
+    const run = q.engine.run.bind(q.engine)
+    const packs = []
+    q.engine.run = async (op, args, ...rest) => {
+      const result = await run(op, args, ...rest)
+      if (op === 'e:pack' && args.separate && result === 1) packs.push(...args.ids)
+      return result
+    }
+    assert.equal(await q.publishEvents(1, [...old.slice(0, 2), ...large]), size)
+    assert.deepEqual(packs.sort(), large.map(event => event.eventId).sort())
+
+    const pending = new Map([...old, ...now, ...later, ...large].map(event => [event.eventId, event]))
+    for (const scheduled of [false, true]) {
+      for (let rows; (rows = await q.consumeEvents(1, 'g', 100, { scheduled })).length;) for (const row of rows) {
+        assert.deepEqual(row.payload, pending.get(row.eventId).payload)
+        assert.deepEqual(row.scheduledAt, pending.get(row.eventId).scheduledAt)
+        pending.delete(row.eventId)
+      }
+    }
+    assert.equal(pending.size, 0)
+  }
+})
+
+test('a batch of several event types is stored in shared frames, all or nothing on each shard', async t => {
+  const start = Date.now() - 86400000
+  for (const config of [{}, { completionGraceMs: 0 }, { url: undefined, shards: [url, url] }]) {
+    for (const spread of [undefined, 1, 600000]) {
+      const q = open(t, config)
+      await q.createConsumerGroup(1, 'all')
+      await q.createConsumerGroup(1, 'files', { filters: ['file.*'] })
+      const types = ['file.created', 'file.removed', 'user.joined']
+      const event = i => job({
+        type: i === 77 ? 'user.left' : types[i % 3], eventId: generateShardId(i >> 1 & 1, 2),
+        requiredGroups: i % 3 === 1 ? ['files'] : undefined, scheduledAt: spread && i % 5 ? new Date(start + (i * 7 % 97) * spread) : null
+      })
+      const page = Array.from({ length: 384 }, (_, i) => event(i))
+      const publish = events => q.publishEvents(1, events, { requiredGroups: ['all'] })
+      const missing = page.with(100, { ...page[100], requiredGroups: ['files', 'later'] })
+      await assert.rejects(publish(missing), missingGroup)
+      assert.equal((await q.storageStats()).ready, 0)
+      assert.equal(await publish(page), page.length)
+      const { bodies, ready } = await q.storageStats()
+      // Every type and delivery mode starts a frame of its own. A record per event would leave 384 bodies.
+      assert.ok(bodies <= (config.shards ? 18 : 12), String(bodies))
+      assert.equal(ready, 384 + 256)
+
+      // Bytes, times and types decide a retry, not the batch that carried it.
+      assert.equal(await publish(page), 0)
+      assert.equal(await publish(page.toReversed().slice(3, 200)), 0)
+      assert.equal(await q.publishEvents(1, page.filter(row => row.type === types[1])), 0)
+      assert.deepEqual(await Promise.all(page.slice(70, 90).map(row => q.publishEvent(1, row))), Array(20).fill(false))
+      const added = Array.from({ length: 60 }, (_, i) => event(i))
+      const mixed = [...page.slice(0, 50), ...added, ...page.slice(300)]
+      for (const change of [{ type: types[2] }, { payload: Buffer.of(1) }, { scheduledAt: new Date(1) }]) {
+        const changed = mixed.with(3, { ...mixed[3], ...change })
+        await assert.rejects(publish(changed), /conflicting event ID/)
+      }
+      assert.equal((await q.storageStats()).ready, ready)
+      assert.equal(await publish(mixed), added.length)
+      assert.ok((await q.storageStats()).bodies <= bodies + (config.shards ? 12 : 6))
+
+      for (const [name, rows] of [['all', [...page, ...added]], ['files', [...page, ...added].filter(row => row.type.startsWith('file.'))]]) {
+        const pending = new Map(rows.map(row => [row.eventId, row]))
+        for (const scheduled of [false, true]) {
+          for (let page; (page = await q.consumeEvents(1, name, 50, { scheduled })).length;) {
+            for (const row of page) {
+              const { type, payload, scheduledAt } = pending.get(row.eventId)
+              assert.deepEqual([row.type, row.payload, row.scheduledAt], [type, payload, scheduledAt])
+              pending.delete(row.eventId)
+            }
+            assert.equal(await q.ackEvents(1, name, page.map(row => row.receipt)), page.length)
+          }
+        }
+        assert.equal(pending.size, 0)
+      }
+      const left = await q.storageStats()
+      assert.deepEqual([left.ready, left.timers, left.bodies], [0, 0, 0])
+      assert.equal(await publish(page), config.completionGraceMs === 0 ? page.length : 0)
+    }
+  }
+})
+
+test('the first frame moves single events in every state to the binary layout', async t => {
+  for (const config of [{}, { completionGraceMs: 0 }, { url: undefined, shards: [url, url], persistentHistory: true }]) {
+    const q = open(t, config)
+    const names = ['a', 'b']
+    for (const name of names) await q.createConsumerGroup(1, name, { maxRetries: 1, retryDelayMs: 0 })
+    const id = () => generateShardId(0, 2)
+    const single = async scheduledAt => {
+      const event = job({ eventId: id(), scheduledAt: scheduledAt ?? null })
+      assert.equal(await q.publishEvent(1, event), true)
+      return event
+    }
+    const claim = async (name, event) => {
+      const [row] = await q.consumeEvents(1, name, 1)
+      assert.equal(row.eventId, event.eventId)
+      return row
+    }
+    const settled = await single()
+    for (const name of names) assert.equal(await q.ackEvent(1, name, (await claim(name, settled)).receipt), true)
+    const dead = await single()
+    for (let i = 0; i < 2; i++) await q.failEvent(1, 'a', (await claim('a', dead)).receipt, 'broken')
+    const held = await single()
+    const receipt = (await claim('a', held)).receipt
+    const retried = await single()
+    await q.failEvent(1, 'a', (await claim('a', retried)).receipt, 'again')
+    const later = await single(new Date(Date.now() - 1000))
+    const waiting = await single()
+
+    const { client, prefix } = q.engine.nodes?.[0] ?? q.engine
+    const state = prefix + 'state'
+    const page = Array.from({ length: 200 }, () => job({ eventId: id() }))
+    assert.equal(await client.hget(state, '#bin'), null)
+    assert.equal(await q.publishEvents(1, page), page.length)
+    assert.equal(await client.hget(state, '#bin'), '2')
+    assert.deepEqual((await client.hkeys(state)).filter(field => field.startsWith('s:')), [])
+
+    // Live and retained IDs still reject a duplicate or a different event.
+    const known = [dead, held, retried, later, waiting, ...(config.completionGraceMs === 0 ? [] : [settled])]
+    for (const event of known) {
+      assert.equal(await q.publishEvent(1, event), false)
+      assert.equal(await q.publishEvents(1, [event, ...page]), 0)
+      await assert.rejects(q.publishEvent(1, { ...event, payload: Buffer.of(1) }), /conflicting event ID/)
+    }
+    assert.equal(await q.ackEvent(1, 'a', receipt), true)
+    assert.deepEqual((await q.deadLetters(1, 'a')).map(row => row.eventId), [dead.eventId])
+    assert.equal(await q.redriveEvent(1, 'a', dead.eventId), true)
+    const expected = { a: [dead, retried, waiting, ...page], b: [dead, held, retried, waiting, ...page] }
+    for (const name of names) {
+      const [due] = await q.consumeEvents(1, name, 64, { scheduled: true })
+      assert.deepEqual([due.eventId, due.scheduledAt], [later.eventId, later.scheduledAt])
+      assert.equal(await q.ackEvent(1, name, due.receipt), true)
+      const pending = new Map(expected[name].map(event => [event.eventId, event.payload]))
+      for (let rows; (rows = await q.consumeEvents(1, name, 64)).length;) {
+        for (const row of rows) {
+          assert.deepEqual(row.payload, pending.get(row.eventId))
+          pending.delete(row.eventId)
+        }
+        assert.equal(await q.ackEvents(1, name, rows.map(row => row.receipt)), rows.length)
+      }
+      assert.equal(pending.size, 0)
+    }
+    const left = await q.storageStats()
+    assert.deepEqual([left.ready, left.timers, left.bodies, left.dead], [0, 0, 0, 0])
+  }
+})
+
+test('text frames and a large state keep the text layout', async t => {
+  for (const fields of [['P:frame'], Array.from({ length: 4096 }, (_, i) => 'x:' + i)]) {
+    const q = open(t)
+    await q.createConsumerGroup(1, 'all')
+    const events = Array.from({ length: 100 }, () => job())
+    await q.publishEvent(1, events[0])
+    const { client, prefix } = q.engine
+    await client.hset(prefix + 'state', ...fields.flatMap(field => [field, '1']))
+    assert.equal(await q.publishEvents(1, events), 99)
+    assert.equal(await client.hget(prefix + 'state', '#bin'), null)
+    await client.hdel(prefix + 'state', ...fields)
+    assert.equal(await q.publishEvents(1, events), 0)
+    assert.equal((await q.consumeEvents(1, 'all', 1000)).length, 100)
+  }
+})
+
+test('many types and joint subscribers keep every event of a mixed batch', async t => {
+  const groups = ['a', 'b']
+  for (const count of [4, 40]) {
+    const q = open(t, { fanoutGroups: groups })
+    for (const name of groups) await q.createConsumerGroup(1, name)
+    const events = Array.from({ length: 200 }, (_, i) => job({ type: 'job.' + i % count }))
+    assert.equal(await q.publishEvents(1, events), events.length)
+    assert.equal(await q.publishEvents(1, events), 0)
+    const pending = new Map(events.map(event => [event.eventId, event]))
+    if (count === 4) {
+      for (let page; (page = (await q.consumeFanoutBlocks(1, 100)).blocks).length;) {
+        for (const block of page) {
+          for (let i = 0; i < block.count; i++) {
+            assert.equal(block.type, pending.get(block.eventId(i)).type)
+            assert.deepEqual(block.payload(i), pending.get(block.eventId(i)).payload)
+            pending.delete(block.eventId(i))
+          }
+        }
+        assert.equal(await q.ackFanoutBlocks(1, page), page.reduce((n, block) => n + block.count, 0))
+      }
+    } else {
+      const rows = await q.consumeEvents(1, 'a', 1000)
+      for (const row of rows) {
+        assert.equal(row.type, pending.get(row.eventId).type)
+        pending.delete(row.eventId)
+      }
+    }
+    assert.equal(pending.size, 0)
+  }
+})
+
+test('single calls that share a batch with a replay keep their own results and one frame', async t => {
+  const q = open(t)
+  await q.createConsumerGroup(1, 'g')
+  const old = Array.from({ length: 10 }, () => job())
+  await q.publishEvents(1, old)
+  const before = (await q.storageStats()).bodies
+  const calls = Array.from({ length: 40 }, (_, i) => i % 4 ? job() : old[i / 4])
+  assert.deepEqual(await Promise.all(calls.map(event => q.publishEvent(1, event))), calls.map((_, i) => i % 4 > 0))
+  assert.equal((await q.storageStats()).bodies, before + 1)
 })
 
 test('whole-frame ACKs keep duplicate and receipt history for immediate and scheduled work', async t => {
@@ -443,6 +931,28 @@ test('empty polls still check subscriptions and processEvents preserves the orig
   assert.equal(peak, 4)
   assert.equal(seen.size, 130)
   assert.equal((await q.storageStats()).history, 130)
+})
+
+test('processEvents reports a different reason for each failure in one request', async t => {
+  const q = open(t)
+  await q.createConsumerGroup(1, 'g')
+  await q.publishEvents(1, Array.from({ length: 20 }, () => job()))
+  for (let i = 0; i < 4; i++) await q.publishEvent(1, job())
+  const send = q.engine.run.bind(q.engine)
+  const sent = []
+  q.engine.run = (op, ...rest) => { sent.push(op); return send(op, ...rest) }
+  const seen = new Map()
+  // A packed frame and single events. Two failures share a reason.
+  await assert.rejects(q.processEvents(1, 'g', event => {
+    if (seen.size % 4 === 3) return void seen.set(event.eventId, null)
+    seen.set(event.eventId, 'reason ' + Math.floor(seen.size / 2))
+    throw new Error(seen.get(event.eventId))
+  }), AggregateError)
+  assert.equal(seen.size, 24)
+  assert.equal(sent.filter(op => op === 'e:fail').length, 1)
+  const letters = await q.deadLetters(1, 'g')
+  assert.equal(letters.length, 18)
+  for (const letter of letters) assert.equal(letter.reason, seen.get(letter.eventId))
 })
 
 test('small block turns settle once on the owner, including when the next read changes shards', async t => {

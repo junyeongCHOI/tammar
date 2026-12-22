@@ -53,6 +53,9 @@ type Client struct {
 	index             int
 	prefix            string
 	dispatch          bool
+	offerAfter        atomic.Int64 // Single publishes skip the compact route until this time on the process clock.
+	ordinary          atomic.Bool  // The last compact read found ordinary records.
+	idle              backoff
 }
 
 func Open(o Options) (*Client, error) {
@@ -108,10 +111,26 @@ func Open(o Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := &Client{db: db, grace: grace, persist: o.Cluster || o.PersistentHistory, compress: !o.DisableCompression}
+	q := &Client{db: pipeline{db}, grace: grace, persist: o.Cluster || o.PersistentHistory, compress: !o.DisableCompression}
 	q.setKeys("{tammar:"+o.Namespace+"}:", false)
 	return q, nil
 }
+
+// pipeline hides deadlines from the driver, which closes the connection when one passes and so
+// fails the calls queued behind it. An expired call leaves its reply behind instead.
+type pipeline struct{ valkey.Client }
+
+type endless struct{ context.Context }
+
+func (endless) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c pipeline) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+	if _, ok := ctx.Deadline(); ok {
+		ctx = endless{ctx}
+	}
+	return c.Client.Do(ctx, cmd)
+}
+
 func (q *Client) setKeys(prefix string, dispatch bool) {
 	q.prefix, q.dispatch = prefix, dispatch
 	q.control = nil
@@ -245,6 +264,12 @@ func (q *Client) run(ctx context.Context, op string, p params, indexes []string,
 		m, err := q.exec(ctx, program, keys, args, poll)
 		if err == errAssignmentLost && (p["previous"] != nil || p["prev"] != nil) {
 			p["limit"], poll = 0, false
+			continue
+		}
+		if sharded && lostShard(err) {
+			if e := q.distributed.repair(ctx); e != nil {
+				return message{}, errors.Join(err, e)
+			}
 			continue
 		}
 		if !sharded || err != nil || !m.IsInt64() {

@@ -2,9 +2,12 @@ package tammar
 
 import (
 	"context"
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -141,8 +144,11 @@ func (q *DistributedClient) fanout(ctx context.Context, lane int64, n int, p Obj
 		return nil, e
 	}
 	var fallback bool
-	for j := range ids {
-		ix := ids[(offset+j)%len(ids)]
+	route := ""
+	if !dispatch {
+		route = singleReader(decimal(lane), strings.Join(groups, "\n"), p["scheduled"] == true)
+	}
+	for ix := range q.dueShards(ctx, ids, offset, route) {
 		args := params{"groups": groups, "seed": q.seed(ix), "limit": n}
 		var cache *partialFrames
 		if n < 64 {
@@ -308,18 +314,23 @@ func (q *DistributedClient) ready(ctx context.Context, lanes any, g string, p Ob
 	return out, nil
 }
 
-func (q *DistributedClient) pages(ctx context.Context, g string, routes any, limit int, p Object) ([]Object, error) {
-	if !validName(g) {
-		return nil, errInvalid
-	}
-	if !validCount(limit) {
+// pageRead is a checked page request for one shard.
+type pageRead struct {
+	group string
+	shard int
+	limit int
+	lanes []string // Scanned lanes. Nil for explicit routes.
+	hints []string
+	args  params
+}
+
+func (q *DistributedClient) pageRead(g string, routes any, limit int, p Object) (*pageRead, error) {
+	if !validName(g) || !validCount(limit) {
 		return nil, errInvalid
 	}
 	scan := obj(routes)
-	hints := []string{}
-	var ids []string
-	ix := 0
 	args := params{"groups": []string{g}, "perRoute": limit}
+	r := &pageRead{group: g, limit: limit, hints: []string{}, args: args}
 	if w := str(p["worker"]); w != "" {
 		if !validName(w) {
 			return nil, errInvalid
@@ -328,16 +339,18 @@ func (q *DistributedClient) pages(ctx context.Context, g string, routes any, lim
 	}
 	if scan != nil {
 		var e error
-		ids, e = lanesFor(scan["lanes"])
+		r.lanes, e = lanesFor(scan["lanes"])
 		if e != nil {
 			return nil, e
 		}
-		ix = int(num(scan["readShard"], 0))
+		if r.shard, e = q.pageShard(scan); e != nil {
+			return nil, e
+		}
 		cap := int(num(scan["maxPages"], 8))
 		if cap < 1 || cap > 16 {
 			return nil, errInvalid
 		}
-		args["scan"], args["cursor"], args["maxPages"], args["limit"] = ids, 0, cap, min(1000, limit*cap)
+		args["scan"], args["maxPages"], args["limit"] = r.lanes, cap, min(1000, limit*cap)
 		if v, ok := scan["scheduled"].(bool); ok {
 			args["scheduled"] = v
 		}
@@ -346,31 +359,85 @@ func (q *DistributedClient) pages(ctx context.Context, g string, routes any, lim
 		if len(list) < 1 || len(list) > 16 || len(list)*limit > 1000 {
 			return nil, errInvalid
 		}
-		ix = int(num(list[0]["readShard"], 0))
-		for _, r := range list {
-			if ix != int(num(r["readShard"], 0)) {
+		for i, route := range list {
+			ix, e := q.pageShard(route)
+			if e != nil {
+				return nil, e
+			}
+			if i > 0 && ix != r.shard {
 				return nil, errInvalid
 			}
+			r.shard = ix
 			mode := "0"
-			if r["scheduled"] == true {
+			if route["scheduled"] == true {
 				mode = "1"
 			}
-			hint := mode + decimal(num(r["lane"], 0))
-			if slices.Contains(hints, hint) {
+			hint := mode + decimal(num(route["lane"], 0))
+			if slices.Contains(r.hints, hint) {
 				return nil, errInvalid
 			}
-			hints = append(hints, hint)
+			r.hints = append(r.hints, hint)
 		}
-		args["limit"] = limit * len(hints)
+		args["limit"] = limit * len(r.hints)
 	}
-	args["routes"] = hints
+	args["routes"] = r.hints
+	return r, nil
+}
+
+// A page read covers one shard. Defaulting to the first would hide the others.
+func (q *DistributedClient) pageShard(o Object) (int, error) {
+	if o["readShard"] == nil && len(q.nodes) > 1 {
+		return 0, fmt.Errorf("%w: set readShard to read pages from a sharded queue", errInvalid)
+	}
+	ix := int(num(o["readShard"], 0))
 	if ix < 0 || ix >= len(q.nodes) {
-		return nil, errInvalid
+		return 0, errInvalid
 	}
+	return ix, nil
+}
+
+// scanPositions rotates later scans past the last returned route.
+type scanPositions struct {
+	mu   sync.Mutex
+	next map[string]int
+}
+
+func (s *scanPositions) start(key string, routes int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n, ok := s.next[key]; ok || len(s.next) < 256 {
+		return n
+	}
+	// Vary the first route when more scans compete than the cache holds.
+	return 2 * rand.IntN(routes)
+}
+
+func (s *scanPositions) save(key string, cursor int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.next == nil {
+		s.next = make(map[string]int)
+	}
+	if _, ok := s.next[key]; !ok && len(s.next) >= 256 {
+		for old := range s.next {
+			delete(s.next, old)
+			break
+		}
+	}
+	s.next[key] = cursor
+}
+
+func (q *DistributedClient) pages(ctx context.Context, r *pageRead) ([]Object, error) {
+	ix, args := r.shard, r.args
 	if !slices.Contains(q.assigned(), ix) {
 		return []Object{}, nil
 	}
 	args["seed"] = q.seed(ix)
+	var key string
+	if r.lanes != nil {
+		key = fmt.Sprint(ix, args["scheduled"], r.lanes, r.group)
+		args["cursor"] = q.scans.start(key, len(r.lanes))
+	}
 	m, e := q.nodes[ix].call(ctx, "e:pages", args)
 	if e == errAssignmentLost {
 		return []Object{}, nil
@@ -383,6 +450,7 @@ func (q *DistributedClient) pages(ctx context.Context, g string, routes any, lim
 		return nil, e
 	}
 	out := make([]Object, len(pages))
+	var last int
 	for i, row := range pages {
 		fields, e := row.ToArray()
 		if e != nil || len(fields) != 2 {
@@ -400,29 +468,37 @@ func (q *DistributedClient) pages(ctx context.Context, g string, routes any, lim
 			return nil, errReply
 		}
 		var lane int64
-		if scan != nil {
-			if n > int64(len(ids)) {
+		if r.lanes != nil {
+			if n > int64(len(r.lanes)) {
 				return nil, errReply
 			}
-			lane = num(ids[n-1], 0)
+			lane = num(r.lanes[n-1], 0)
+			// The scheduled half of a lane is still due after its immediate one.
+			last = 2 * int(n)
+			if !mode && args["scheduled"] == nil {
+				last--
+			}
 		} else {
-			if n > int64(len(hints)) {
+			if n > int64(len(r.hints)) {
 				return nil, errReply
 			}
-			h := hints[n-1]
+			h := r.hints[n-1]
 			mode = h[0] == '1'
 			lane = num(h[1:], 0)
 		}
 		fallback := fields[1].IsInt64()
 		blocks := []Object{}
 		if !fallback {
-			d, e := q.nodes[ix].deliveries(fields[1], limit, false, nil)
+			d, e := q.nodes[ix].deliveries(fields[1], r.limit, false, nil)
 			if e != nil {
 				return nil, e
 			}
-			blocks = eventBlocks(lane, g, d)
+			blocks = eventBlocks(lane, r.group, d)
 		}
 		out[i] = Object{"lane": lane, "scheduled": mode, "fallback": fallback, "blocks": blocks, "readShard": ix}
+	}
+	if last > 0 {
+		q.scans.save(key, last)
 	}
 	return out, nil
 }
@@ -487,14 +563,10 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 				groups.byID[events[i].ID] = names
 			}
 		}
-		if one && groups == nil {
-			return q.PublishEvent(ctx, lane, events[0], ttl)
-		}
-		n, err := q.publishEvents(ctx, lane, events, ttl, groups)
 		if one {
-			return n == 1, err
+			return q.PublishEventWithRequiredGroups(ctx, lane, events[0], ttl, groups.packed(events))
 		}
-		return n, err
+		return q.publishEvents(ctx, lane, events, ttl, groups)
 	case "ackEvent":
 		return q.AckEvent(ctx, lane, g, str(a[2]))
 	case "failEvent":
@@ -561,13 +633,25 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 	case "readyEventLanes":
 		return q.ready(ctx, a[0], g, obj(a[2]))
 	case "consumeEventPages":
-		return q.pages(ctx, str(a[0]), a[1], int(num(a[2], 64)), obj(a[3]))
+		read, e := q.pageRead(str(a[0]), a[1], int(num(a[2], 64)), obj(a[3]))
+		if e != nil {
+			return nil, e
+		}
+		return q.pages(ctx, read)
 	case "ackEventPages", "turnEventPages", "ackReadyFanoutPages", "turnReadyFanoutPages":
 		joint := strings.Contains(op, "Fanout")
 		prev, group := a[1], str(a[0])
 		if joint {
 			prev = a[0]
 			group = ""
+		}
+		// Reject the next read before settling the previous pages.
+		var read *pageRead
+		if op == "turnEventPages" {
+			var e error
+			if read, e = q.pageRead(group, a[2], int(num(a[3], 64)), obj(a[4])); e != nil {
+				return nil, e
+			}
 		}
 		total := 0
 		complete := true
@@ -588,7 +672,7 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 			if joint {
 				out["pages"], e = q.fanout(ctx, 0, int(num(a[1], 0)), obj(a[2]), true)
 			} else {
-				out["pages"], e = q.pages(ctx, group, a[2], int(num(a[3], 64)), obj(a[4]))
+				out["pages"], e = q.pages(ctx, read)
 			}
 		}
 		return out, e

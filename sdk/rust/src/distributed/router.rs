@@ -6,6 +6,7 @@ use std::sync::{Mutex, Weak};
 const PLANNER: &str = include_str!("../../../internal/protocol/planner.lua");
 const MEMBERS: &str = include_str!("../../../internal/protocol/membership.lua");
 const PARTITIONED: &str = include_str!("../../../internal/protocol/sharded.lua");
+const UNSETTLED: &str = "Shard revision did not converge";
 
 pub(super) fn namespace(name: &str) -> Result<()> {
     if !(1..=96).contains(&name.len())
@@ -116,37 +117,8 @@ pub(super) fn connect(url: &str, name: &str, opts: &Value, timeout: Duration) ->
         if q.options.cluster {
             return Err("requireAof needs standalone Valkey".into());
         }
-        let opts = [
-            ("appendonly", "yes"),
-            ("appendfsync", "always"),
-            ("no-appendfsync-on-rewrite", "no"),
-            ("maxmemory-policy", "noeviction"),
-        ];
-        let mut values = rows(command(
-            &mut q,
-            redis::cmd("CONFIG")
-                .arg("GET")
-                .arg(&opts.map(|(name, _)| name)),
-        )?)?;
-        let mut cfg = HashMap::new();
-        for pair in values.as_chunks_mut::<2>().0 {
-            cfg.insert(
-                String::from_utf8(bytes(take(pair, 0))?)?,
-                String::from_utf8(bytes(take(pair, 1))?)?,
-            );
-        }
-        let info = String::from_utf8(bytes(command(
-            &mut q,
-            redis::cmd("INFO").arg("persistence"),
-        )?)?)?;
-        if opts
-            .iter()
-            .any(|(key, expected)| cfg.get(*key).map(String::as_str) != Some(*expected))
-            || !info.lines().any(|s| s == "aof_enabled:1")
-            || !info.lines().any(|s| s == "aof_last_write_status:ok")
-        {
-            return Err("Expected healthy AOF with appendfsync always and noeviction".into());
-        }
+        q.dial.check = Some(durable);
+        durable(&mut **q.link()?)?;
     }
     let c = &opts["compression"];
     q.codec.configure(c)?;
@@ -155,18 +127,34 @@ pub(super) fn connect(url: &str, name: &str, opts: &Value, timeout: Duration) ->
     q.fanout = opts.get("fanoutGroups").is_some();
     Ok(q)
 }
-pub(super) fn command(q: &mut Queue, cmd: &mut redis::Cmd) -> Result<Reply> {
-    let conn = q.conn.as_mut().ok_or("Closed connection")?;
-    match conn.req_command(cmd) {
-        Ok(Reply::ServerError(e)) => Err(redis::RedisError::from(e).into()),
-        Ok(v) => Ok(v),
-        Err(e) => {
-            if e.is_io_error() || e.is_cluster_error() || e.kind() == redis::ErrorKind::ParseError {
-                q.conn = None;
-            }
-            Err(e.into())
-        }
+fn durable(conn: &mut dyn ConnectionLike) -> Result<()> {
+    let expected = [
+        ("appendonly", "yes"),
+        ("appendfsync", "always"),
+        ("no-appendfsync-on-rewrite", "no"),
+        ("maxmemory-policy", "noeviction"),
+    ];
+    let cfg: HashMap<String, String> = redis::cmd("CONFIG")
+        .arg("GET")
+        .arg(&expected.map(|(name, _)| name))
+        .query(conn)?;
+    let info: String = redis::cmd("INFO").arg("persistence").query(conn)?;
+    if expected
+        .iter()
+        .any(|(key, value)| cfg.get(*key).map(String::as_str) != Some(*value))
+        || !info.lines().any(|s| s == "aof_enabled:1")
+        || !info.lines().any(|s| s == "aof_last_write_status:ok")
+    {
+        return Err("Expected healthy AOF with appendfsync always and noeviction".into());
     }
+    Ok(())
+}
+pub(super) fn command(q: &mut Queue, cmd: &mut redis::Cmd) -> Result<Reply> {
+    q.link()?;
+    Ok(q.exchange(|conn| match conn.req_command(cmd)? {
+        Reply::ServerError(e) => Err(e.into()),
+        v => Ok(v),
+    })?)
 }
 pub(super) fn eval(
     q: &mut Queue,
@@ -216,6 +204,11 @@ impl Placement {
         self.topology.upgrade().ok_or("Closed")?.plan(None)?;
         Ok(())
     }
+    pub(crate) fn repair(&self) -> Result<()> {
+        let t = self.topology.upgrade().ok_or("Closed")?;
+        let mut control = t.control.lock().unwrap();
+        t.repair(&mut control)
+    }
     pub(crate) fn borrow(&self, op: &str, p: &Value) -> Result<bool> {
         let t = self.topology.upgrade().ok_or("Closed")?;
         let mut params = json!({"lane":p["lane"],"target":self.index,"chunk":t.chunk});
@@ -246,6 +239,8 @@ impl Placement {
         Ok(true)
     }
 }
+/// Control connections by the first shard of their endpoint, opened on first use.
+pub(super) type Control = Vec<Option<Queue>>;
 pub(super) struct Topology {
     pub nodes: Vec<Arc<Mutex<Queue>>>,
     pool: Vec<usize>,
@@ -254,7 +249,7 @@ pub(super) struct Topology {
     pub opts: Value,
     urls: Vec<String>,
     labels: Vec<String>,
-    control: Mutex<Vec<Option<Queue>>>,
+    control: Mutex<Control>,
     pub timeout: Duration,
     chunk: u64,
 }
@@ -343,7 +338,7 @@ impl Topology {
             );
         }
         if multi {
-            t.initialize()?
+            t.configure(&mut t.control.lock().unwrap(), true)?;
         }
         Ok(t)
     }
@@ -358,92 +353,20 @@ impl Topology {
             }
         }
     }
-    fn initialize(&self) -> Result<()> {
-        let key = format!("{{tammar:{}}}:layout", self.name);
-        let pending = format!("+{}", self.layout);
-        let mut seen = HashSet::new();
-        let distinct: Vec<_> = self
-            .urls
-            .iter()
-            .enumerate()
-            .filter_map(|(i, u)| seen.insert(u).then_some(i))
-            .collect();
-        let mut active = false;
-        let mut finish = false;
-        for start in [false, true] {
-            let mut missing = false;
-            for &i in &distinct {
-                let mut q = self.nodes[i].lock().unwrap();
-                if start {
-                    command(&mut q, redis::cmd("SET").arg(&key).arg(&pending).arg("NX"))?;
-                }
-                match command(&mut q, redis::cmd("GET").arg(&key))? {
-                    Reply::Nil => missing = true,
-                    Reply::BulkString(v) if v == self.layout.as_bytes() => active = true,
-                    Reply::BulkString(v) if v == pending.as_bytes() => finish = true,
-                    _ => return Err("Shard topology mismatch".into()),
-                }
-            }
-            if active || start {
-                if missing {
-                    return Err("Missing shard configuration".into());
-                }
-                break;
-            }
-        }
-        for pass in 0..10 {
-            let mut ok = true;
-            let mut seq = Vec::new();
-            for (i, node) in self.nodes.iter().enumerate() {
-                let mut q = node.lock().unwrap();
-                let key = format!("{{tammar:{}}}:groups", self.labels[i]);
-                if !active && pass == 0 {
-                    command(
-                        &mut q,
-                        redis::cmd("HSETNX")
-                            .arg(&key)
-                            .arg("#gate")
-                            .arg(&self.layout),
-                    )?;
-                }
-                let mut data = rows(command(
-                    &mut q,
-                    redis::cmd("HMGET")
-                        .arg(&key)
-                        .arg(&["#gate", "#done", "#seq", "#request"]),
-                )?)?;
-                let gate = bytes(take(&mut data, 0)).map_err(|_| "Missing shard gate")?;
-                if gate != self.layout.as_bytes() && !gate.iter().all(u8::is_ascii_digit) {
-                    return Err("Shard gate mismatch".into());
-                }
-                if i == 0 {
-                    seq = bytes(take(&mut data, 2)).unwrap_or_else(|_| b"0".to_vec());
-                }
-                ok &= gate == self.layout.as_bytes()
-                    && bytes(take(&mut data, 1)).unwrap_or_else(|_| b"0".to_vec()) == seq
-                    && matches!(take(&mut data, 3), Reply::Nil);
-            }
-            if finish && pass == 0 {
-                for &i in &distinct {
-                    if matches!(
-                        command(
-                            &mut self.nodes[i].lock().unwrap(),
-                            redis::cmd("SET").arg(&key).arg(&self.layout).arg("XX")
-                        )?,
-                        Reply::Nil
-                    ) {
-                        return Err("Missing manifest".into());
-                    }
-                }
-            }
-            if ok {
-                return Ok(());
-            }
-            self.plan(None)?;
-        }
-        Err("Shard revisions diverged".into())
+    /// The first logical shard of each distinct endpoint.
+    pub fn endpoints(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.pool.len()).filter(|&i| self.pool[i] == i)
     }
-    fn controller<'a>(&self, pool: &'a mut [Option<Queue>], i: usize) -> Result<&'a mut Queue> {
+    pub fn endpoint(&self, i: usize) -> usize {
+        self.pool[i]
+    }
+    pub fn key(&self, i: usize, name: &str) -> String {
+        format!("{{tammar:{}}}:{name}", self.labels[i])
+    }
+    pub fn rotated(&self) -> bool {
+        self.opts["namespaceSlots"] == true
+    }
+    pub fn controller<'a>(&self, pool: &'a mut Control, i: usize) -> Result<&'a mut Queue> {
         let slot = pool
             .get_mut(*self.pool.get(i).ok_or(INVALID)?)
             .ok_or(INVALID)?;
@@ -455,18 +378,30 @@ impl Topology {
         Ok(slot.as_mut().unwrap())
     }
     pub fn plan(&self, request: Option<(&str, &Value)>) -> Result<String> {
-        static HASH: OnceLock<String> = OnceLock::new();
-        static STEP: OnceLock<String> = OnceLock::new();
-        let mut state = json!({"size":self.nodes.len(),"layout":self.layout,"rotate":self.opts["namespaceSlots"]==true});
-        if let Some((op, params)) = request {
-            state["request"] = json!({"op":op,"params":params,"id":Uuid::new_v4()});
+        let request =
+            request.map(|(op, params)| json!({"op":op,"params":params,"id":Uuid::new_v4()}));
+        let mut control = self.control.lock().unwrap();
+        for _ in 0..32 {
+            match self.advance(&mut control, request.as_ref()) {
+                Err(error) if repair::lost(&*error) => self.repair(&mut control)?,
+                result => return result,
+            }
         }
-        let mut pool = self.control.lock().unwrap();
+        Err(UNSETTLED.into())
+    }
+    /// Finish the pending revision, then the given request.
+    pub fn advance(&self, pool: &mut Control, request: Option<&Value>) -> Result<String> {
+        static HASH: OnceLock<String> = OnceLock::new();
+        let mut state =
+            json!({"size":self.nodes.len(),"layout":self.layout,"rotate":self.rotated()});
+        if let Some(request) = request {
+            state["request"] = request.clone();
+        }
         let mut argv = vec![serde_json::to_vec(&state)?];
-        let key = format!("{{tammar:{}}}:groups", self.labels[0]);
+        let key = self.key(0, "groups");
         for _ in 0..8192 {
             let mut out = rows(eval(
-                self.controller(&mut pool, 0)?,
+                self.controller(pool, 0)?,
                 PLANNER,
                 &HASH,
                 &[&key],
@@ -485,44 +420,45 @@ impl Topology {
             argv.push(state);
             for part in out[2..].as_chunks_mut::<3>().0 {
                 let i = std::str::from_utf8(&bytes(take(part, 0))?)?.parse()?;
-                let q = self.controller(&mut pool, i)?;
                 let op = bytes(take(part, 1))?;
                 let args = bytes(take(part, 2))?;
-                let names = [
-                    "state",
-                    "bodies",
-                    "history",
-                    "timers",
-                    "groups",
-                    "subscriptions",
-                    "ready",
-                    "dead",
-                    "groupTimers",
-                    "legacy",
-                    "legacyTimers",
-                    "legacyBodies",
-                    "legacyHistory",
-                    "members",
-                    "dueLanes",
-                    "single",
-                    "fifo",
-                ];
-                let keys: Vec<_> = names
-                    .iter()
-                    .filter(|s| **s != "dueLanes" || q.dispatch)
-                    .map(|s| format!("{{tammar:{}}}:{s}", self.labels[i]))
-                    .collect();
-                let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-                argv.push(
-                    match eval(q, PARTITIONED, &STEP, &keys, &[op, args], false)? {
-                        Reply::Int(n) => n.to_string().into_bytes(),
-                        Reply::BulkString(s) => s,
-                        _ => return Err(INVALID.into()),
-                    },
-                );
+                argv.push(match self.step(self.controller(pool, i)?, i, op, args)? {
+                    Reply::Int(n) => n.to_string().into_bytes(),
+                    Reply::BulkString(s) => s,
+                    _ => return Err(INVALID.into()),
+                });
             }
         }
-        Err("Shard revision did not converge".into())
+        Err(UNSETTLED.into())
+    }
+    pub fn step(&self, q: &mut Queue, i: usize, op: Vec<u8>, args: Vec<u8>) -> Result<Reply> {
+        static HASH: OnceLock<String> = OnceLock::new();
+        let names = [
+            "state",
+            "bodies",
+            "history",
+            "timers",
+            "groups",
+            "subscriptions",
+            "ready",
+            "dead",
+            "groupTimers",
+            "legacy",
+            "legacyTimers",
+            "legacyBodies",
+            "legacyHistory",
+            "members",
+            "dueLanes",
+            "single",
+            "fifo",
+        ];
+        let keys: Vec<_> = names
+            .iter()
+            .filter(|s| **s != "dueLanes" || q.dispatch)
+            .map(|s| self.key(i, s))
+            .collect();
+        let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        eval(q, PARTITIONED, &HASH, &keys, &[op, args], false)
     }
     pub fn edit(&self, op: &str, mut p: Value) -> Result<String> {
         if !self.layout.is_empty() {
@@ -552,8 +488,8 @@ impl Topology {
 }
 
 pub(super) struct Member {
-    q: Queue,
-    key: String,
+    pub q: Queue,
+    pub key: String,
     id: String,
     pub lease: u64,
 }
@@ -576,10 +512,11 @@ impl Member {
             lease,
         })
     }
-    pub fn refresh(&mut self, width: usize, leave: bool) -> Result<Vec<u8>> {
+    pub fn refresh(&mut self, t: &Topology, leave: bool) -> Result<Vec<u8>> {
         static HASH: OnceLock<String> = OnceLock::new();
+        let width = t.nodes.len();
         let lease = if leave { 0 } else { self.lease };
-        let data = bytes(eval(
+        let reply = eval(
             &mut self.q,
             MEMBERS,
             &HASH,
@@ -590,7 +527,12 @@ impl Member {
                 width.to_string().into_bytes(),
             ],
             false,
-        )?)?;
+        );
+        if reply.is_err() {
+            // Renewals are safe to repeat, so start the next one on a new connection.
+            self.q.conn = None;
+        }
+        let data = bytes(reply?)?;
         std::str::from_utf8(&data)?
             .split(',')
             .filter(|s| !s.is_empty())
@@ -602,6 +544,14 @@ impl Member {
                 Ok(i)
             })
             .collect()
+    }
+}
+#[cfg(test)]
+impl Topology {
+    pub fn with_control(&self, f: impl FnOnce(&mut Queue)) {
+        f(self
+            .controller(&mut self.control.lock().unwrap(), 0)
+            .unwrap());
     }
 }
 impl Topology {

@@ -7,7 +7,7 @@ use std::{
     collections::HashSet,
     io::Write,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub use uuid::Uuid;
 mod codec;
@@ -102,7 +102,8 @@ pub struct Queue {
     dispatch: bool,
     pack: bool,
     fanout: bool,
-    conn: Option<Box<dyn ConnectionLike + Send>>,
+    conn: Option<Connection>,
+    dial: Dial,
     options: Options,
     codec: codec::Codec,
     partial: Vec<read::Partial>,
@@ -178,6 +179,85 @@ fn keys(namespace: &str, control: bool, dispatch: bool, indexes: &[&str]) -> Vec
     }
     out
 }
+type Connection = Box<dyn Link>;
+/// A blocking connection. Read-only questions to several servers wait together: send to each,
+/// then receive from each.
+trait Link: ConnectionLike + Send {
+    fn send(&mut self, _: &[redis::Cmd]) -> redis::RedisResult<()> {
+        Ok(())
+    }
+    fn receive(&mut self, cmds: &[redis::Cmd]) -> redis::RedisResult<Vec<Reply>>;
+}
+impl Link for redis::Connection {
+    fn send(&mut self, cmds: &[redis::Cmd]) -> redis::RedisResult<()> {
+        let mut data = Vec::new();
+        for cmd in cmds {
+            cmd.write_packed_command(&mut data);
+        }
+        self.send_packed_command(&data)
+    }
+    fn receive(&mut self, cmds: &[redis::Cmd]) -> redis::RedisResult<Vec<Reply>> {
+        cmds.iter().map(|_| self.recv_response()).collect()
+    }
+}
+impl Link for redis::cluster::ClusterConnection {
+    // The driver sends and receives a cluster pipeline in one call.
+    fn receive(&mut self, cmds: &[redis::Cmd]) -> redis::RedisResult<Vec<Reply>> {
+        let mut pipe = redis::cluster::cluster_pipe();
+        for cmd in cmds {
+            pipe.add_command(cmd.clone());
+        }
+        pipe.query(self)
+    }
+}
+/// Opens the connection, and opens it again after a transport failure.
+struct Dial {
+    client: redis::Client,
+    cluster: bool,
+    timeout: Duration,
+    connect_timeout: Duration,
+    check: Option<fn(&mut dyn ConnectionLike) -> Result<()>>,
+    failed: Option<(Instant, String)>,
+}
+impl Dial {
+    fn open(&self) -> Result<Connection> {
+        let mut conn: Connection = if self.cluster {
+            // Never replay a claim or settlement after an ambiguous transport failure.
+            let info = self.client.get_connection_info().clone();
+            let conn = redis::cluster::ClusterClient::builder(vec![info])
+                .retries(0)
+                .connection_timeout(self.connect_timeout)
+                .response_timeout(self.timeout)
+                .build()?
+                .get_connection()?;
+            conn.set_auto_reconnect(false);
+            conn.set_read_timeout(Some(self.timeout))?;
+            conn.set_write_timeout(Some(self.timeout))?;
+            Box::new(conn)
+        } else {
+            let conn = self
+                .client
+                .get_connection_with_timeout(self.connect_timeout)?;
+            conn.set_read_timeout(Some(self.timeout))?;
+            conn.set_write_timeout(Some(self.timeout))?;
+            Box::new(conn)
+        };
+        if let Some(check) = self.check {
+            check(&mut *conn)?;
+        }
+        Ok(conn)
+    }
+}
+/// Whether later commands need a new connection. A demoted primary keeps its connections but
+/// refuses every write.
+fn broken(error: &redis::RedisError) -> bool {
+    error.is_io_error()
+        || error.is_cluster_error()
+        || matches!(
+            error.kind(),
+            redis::ErrorKind::ParseError | redis::ErrorKind::ReadOnly
+        )
+}
 impl Queue {
     pub fn connect(url: &str, namespace: &str) -> Result<Self> {
         Self::with_options(url, namespace, Options::default())
@@ -236,25 +316,15 @@ impl Queue {
         {
             return Err("ElastiCache Serverless requires cluster mode and TLS on port 6379".into());
         }
-        let conn: Box<dyn ConnectionLike + Send> = if options.cluster {
-            // Never replay a claim or settlement after an ambiguous transport failure.
-            let conn =
-                redis::cluster::ClusterClient::builder(vec![client.get_connection_info().clone()])
-                    .retries(0)
-                    .connection_timeout(connect_timeout)
-                    .response_timeout(options.timeout)
-                    .build()?
-                    .get_connection()?;
-            conn.set_auto_reconnect(false);
-            conn.set_read_timeout(Some(options.timeout))?;
-            conn.set_write_timeout(Some(options.timeout))?;
-            Box::new(conn)
-        } else {
-            let conn = client.get_connection_with_timeout(connect_timeout)?;
-            conn.set_read_timeout(Some(options.timeout))?;
-            conn.set_write_timeout(Some(options.timeout))?;
-            Box::new(conn)
+        let dial = Dial {
+            client,
+            cluster: options.cluster,
+            timeout: options.timeout,
+            connect_timeout,
+            check: None,
+            failed: None,
         };
+        let conn = dial.open()?;
         Ok(Self {
             prefix: format!("{{tammar:{namespace}}}:"),
             placement: None,
@@ -262,6 +332,7 @@ impl Queue {
             pack: true,
             fanout: false,
             conn: Some(conn),
+            dial,
             partial: Vec::new(),
             codec: codec::Codec::new()?,
             options,
@@ -275,6 +346,39 @@ impl Queue {
     // Pre-encode namespace keys and append binary arguments directly to the socket buffer.
     fn call(&mut self, op: &str, args: Value, bodies: &[&[u8]]) -> Result<Reply> {
         self.execute(op, args, bodies, &[])
+    }
+
+    /// Replace a lost connection before sending anything. The command that lost it has an unknown
+    /// outcome and is never sent again. Callers behind a failed attempt share its error.
+    fn link(&mut self) -> Result<&mut Connection> {
+        if self.conn.is_none() {
+            let recent = |at: &Instant| at.elapsed() < Duration::from_millis(100);
+            if let Some((_, error)) = self.dial.failed.as_ref().filter(|(at, _)| recent(at)) {
+                return Err(error.clone().into());
+            }
+            match self.dial.open() {
+                Ok(conn) => self.conn = Some(conn),
+                Err(error) => {
+                    let error = format!("Valkey connection failed before dispatch: {error}");
+                    self.dial.failed = Some((Instant::now(), error.clone()));
+                    return Err(error.into());
+                }
+            }
+        }
+        Ok(self.conn.as_mut().unwrap())
+    }
+
+    /// Use the open connection, and drop it when the call leaves it unusable.
+    fn exchange<T>(
+        &mut self,
+        call: impl FnOnce(&mut dyn Link) -> redis::RedisResult<T>,
+    ) -> redis::RedisResult<T> {
+        let closed = (redis::ErrorKind::IoError, "Closed connection");
+        let result = call(&mut **self.conn.as_mut().ok_or(closed)?);
+        if result.as_ref().is_err_and(broken) {
+            self.conn = None;
+        }
+        result
     }
 
     fn configure(&mut self, name: &str, dispatch: bool, placement: Option<distributed::Placement>) {
@@ -329,7 +433,14 @@ impl Queue {
         let mut transferred = false;
         let previous = args.get("previous").is_some() || args.get("prev").is_some();
         for _ in 0..32 {
-            let Some(mut result) = self.execute_once(op, args, bodies, indexes)? else {
+            let result = match self.execute_once(op, args, bodies, indexes) {
+                Err(error) if distributed::lost(&*error) => {
+                    self.placement.as_ref().ok_or(error)?.repair()?;
+                    continue;
+                }
+                result => result?,
+            };
+            let Some(mut result) = result else {
                 // The assignment expired before dispatch. Keep any previous
                 // ACK on this shard, and never resend one accepted on refill.
                 if args.get("prev").is_some() || args.get("previous").is_some() {
@@ -395,6 +506,7 @@ impl Queue {
         indexes: &[&str],
     ) -> Result<Option<Reply>> {
         static HASH: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+        self.link()?;
         let mode = (self.placement.is_some() as usize) * 2 + op.starts_with("l:") as usize;
         let script = [
             SCRIPT,
@@ -464,11 +576,8 @@ impl Queue {
             {
                 return Ok(None);
             }
-            let reply = self
-                .conn
-                .as_mut()
-                .ok_or("Connection closed after an ambiguous result")?
-                .req_packed_command(buf);
+            let conn = self.conn.as_mut().ok_or("Closed connection")?;
+            let reply = conn.req_packed_command(buf);
             if buf.capacity() > 1 << 20 {
                 *buf = Vec::new();
             }
@@ -476,16 +585,16 @@ impl Queue {
                 Ok(Reply::ServerError(error)) => {
                     let error: redis::RedisError = error.into();
                     if error.kind() != redis::ErrorKind::NoScriptError {
+                        if broken(&error) {
+                            self.conn = None;
+                        }
                         return Err(error.into());
                     }
                 }
                 Ok(v) => return Ok(Some(v)),
                 Err(e) if e.kind() == redis::ErrorKind::NoScriptError => {}
                 Err(e) => {
-                    if e.is_io_error()
-                        || e.is_cluster_error()
-                        || e.kind() == redis::ErrorKind::ParseError
-                    {
+                    if broken(&e) {
                         self.conn = None;
                     }
                     return Err(e.into());

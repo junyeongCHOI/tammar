@@ -64,6 +64,7 @@ decision-*.md
 !/sdk/python/tests/
 /sdk/python/tests/*
 !/sdk/python/tests/test_*.py
+!/sdk/python/tests/memory.py
 /sdk/target/
 /sdk/Cargo.lock
 /sdk/dist/

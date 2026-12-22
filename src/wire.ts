@@ -184,7 +184,8 @@ export class Pipeline {
     try {
       return await execute();
     } catch (error) {
-      this.depth = Math.max(2, this.depth >> 1);
+      // A conflict or a missing subscriber proves that the server answered in time.
+      if (!(error instanceof Error && error.name === 'ReplyError')) this.depth = Math.max(2, this.depth >> 1);
       throw error;
     } finally {
       this.total += performance.now() - start;

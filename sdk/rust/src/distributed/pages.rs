@@ -355,18 +355,19 @@ impl DistributedQueue {
             p["maxPages"] = json!(max);
         }
         let mut fallback = false;
-        for i in self.polling(options(o)?.read_shard)? {
-            let mut q = self.node(i as usize)?;
+        let read = options(o)?;
+        // Without a lane, any ready lane will do.
+        let route = l.map_or_else(String::new, |l| single::route(l, read, &groups));
+        let found = self.poll(&self.polling(read.read_shard)?, 0, &route, |i| {
+            let mut q = self.node(i)?;
             let mut p = p.clone();
             let mut offered = q.offer_joint(&mut p, n);
             if let Some(k) = l {
                 let rows = q.call("e:joint", p, &[])?;
                 let frame = self.joint(&mut q, k, rows, data, &mut offered)?;
                 q.restore_partial(offered);
-                if !list(&frame["blocks"])?.is_empty() {
-                    return Ok(frame);
-                }
                 fallback |= frame["fallback"] == true;
+                Ok((!list(&frame["blocks"])?.is_empty()).then_some(frame))
             } else {
                 let mut out = vec![];
                 for r in rows(q.call("e:dispatch", p.clone(), &[])?)? {
@@ -385,17 +386,17 @@ impl DistributedQueue {
                     page["scheduled"] = json!(scheduled);
                     if one {
                         q.restore_partial(offered);
-                        return Ok(page);
+                        return Ok(Some(page));
                     }
                     out.push(page);
                 }
                 q.restore_partial(offered);
-                if !out.is_empty() {
-                    return Ok(Value::Array(out));
-                }
+                Ok((!out.is_empty()).then_some(Value::Array(out)))
             }
-        }
-        Ok(if l.is_some() {
+        })?;
+        Ok(if let Some(found) = found {
+            found
+        } else if l.is_some() {
             json!({"blocks":[],"fallback":fallback})
         } else if one {
             json!({"lane":null,"scheduled":false,"blocks":[],"fallback":false})
@@ -431,13 +432,13 @@ impl DistributedQueue {
         }
         let read = options(o)?;
         if !acknowledged && (!token.is_empty() || self.fast()) {
-            let mut order = self.polling(read.read_shard)?;
+            let mut order = self.poll_order(read.read_shard, None)?;
             if !token.is_empty() {
                 let i = token_owner(token, self.n())? as u8;
                 if let Some(k) = order.iter().position(|&x| x == i) {
                     order.rotate_left(k);
                 } else {
-                    let who = format!("!{l}|{}|{}", read.scheduled as u8, groups.join("\n"));
+                    let who = single::route(l, read, &groups);
                     let res = self.node(i as usize)?.call(
                         "e:fanout",
                         json!({"groups":groups,"lane":l.to_string(),"scheduled":read.scheduled,
@@ -449,22 +450,33 @@ impl DistributedQueue {
                     );
                 }
             }
-            for (i, id) in order.into_iter().enumerate() {
-                let mut q = self.node(id as usize)?;
-                let (status, row) =
-                    self.compact_claim(&mut q, l, &groups, read, if i == 0 { token } else { "" })?;
-                if i == 0 && !token.is_empty() {
+            // Only the first shard settles the receipt.
+            let mut prior = token;
+            let route = single::route(l, read, &groups);
+            let found = self.poll(&order, 0, &route, |i| {
+                let prior = std::mem::take(&mut prior);
+                let mut q = self.node(i)?;
+                let (status, row) = self.compact_claim(&mut q, l, &groups, read, prior)?;
+                if !prior.is_empty() {
                     if status < 0 {
-                        return Ok(json!({"acknowledged":false,"event":null,"fallback":true}));
+                        return Ok(Some(
+                            json!({"acknowledged":false,"event":null,"fallback":true}),
+                        ));
                     }
                     acknowledged = true;
                 }
-                if let Some((event, receipts)) = row {
-                    let mut v = delivery(&event, data)?;
-                    v["receipt"] = json!(receipts.iter().map(Uuid::to_string).collect::<String>());
-                    v["receipts"] = json!(receipts);
-                    return Ok(json!({"event":v,"acknowledged":acknowledged,"fallback":false}));
-                }
+                let Some((event, receipts)) = row else {
+                    return Ok(None);
+                };
+                let mut v = delivery(&event, data)?;
+                v["receipt"] = json!(receipts.iter().map(Uuid::to_string).collect::<String>());
+                v["receipts"] = json!(receipts);
+                Ok(Some(
+                    json!({"event":v,"acknowledged":acknowledged,"fallback":false}),
+                ))
+            })?;
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
         let page = self.fanout(Some(l), 1, o, false, data)?;
@@ -541,15 +553,12 @@ impl DistributedQueue {
                             .transpose()?,
                     })
                 }
-                if op == "publishEvent" && checks.is_none() {
-                    json!(self.publish_event(l, batch[0], ttl)?)
+                if op == "publishEvent" {
+                    let mut names = common.clone();
+                    names.extend(required_groups(&a[1])?);
+                    json!(self.publish_event_with_required_groups(l, batch[0], ttl, &names)?)
                 } else {
-                    let n = self.publish_batch(l, &batch, ttl, checks.as_ref())?;
-                    if op == "publishEvent" {
-                        json!(n == 1)
-                    } else {
-                        json!(n)
-                    }
+                    json!(self.publish_batch(l, &batch, ttl, checks.as_ref())?)
                 }
             }
             "ackEvent" | "failEvent" | "ackEvents" | "failEvents" => {

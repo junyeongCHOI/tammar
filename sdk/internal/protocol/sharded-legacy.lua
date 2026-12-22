@@ -42,6 +42,11 @@ if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.b
         if #dueTimers==0 and #dueHistory==0 then return 0 end
     end
 end
+-- Over maxmemory, Valkey refuses a script's first growing write but none after another write.
+-- A no-op delete lets everything except publication run, so consumers can drain a full server.
+if op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
+    redis.pcall('HDEL',S,'')
+end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
 local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
@@ -54,7 +59,6 @@ return (function()
 
 local function wake(bodies,state,history,dead,knownSize)
     if (knownSize or call('HLEN',bodies))>0 then return end
-    if op=='e:pack' and not p.separate and call('HLEN',S)==0 then call('HSET',S,'#bin',2) end
     call('PERSIST',state)
     call('PERSIST',history)
     if dead then call('PERSIST',dead) end
@@ -1628,15 +1632,17 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
             call('HSET',G,lock(id),value,field(id),encode(t))
             return value
         end
-        -- Rotate through at most eight policies per turn, even if most are idle.
+        -- Rotate through at most 64 policies per turn, even if most are idle. A sweep passes where it
+        -- began, and gets that place back while policies are left.
         local start=cursor and '('..cursor or '[\000'
         local last,first
-        for i=1,8 do
+        local more=p.from
+        for i=1,64 do
             local member=call('ZRANGEBYLEX',GL,start,'(\001','LIMIT',0,1)[1]
             if not member and cursor then
                 member=call('ZRANGEBYLEX',GL,'[\000','['..cursor,'LIMIT',0,1)[1]
             end
-            if not member or first==member then break end
+            if not member or first==member or member==p.from then more=false; break end
             first=first or member
             last=member
             local selected=pick(member)
@@ -1644,11 +1650,12 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
                 if cursor~=member then call('HSET',G,'#retentionCursor',member) end
                 return selected
             end
-            if member==cursor or checked>=64 then break end
+            if member==cursor then more=false; break end
+            if checked>=64 then break end
             start='('..member
         end
         if last and last~=cursor then call('HSET',G,'#retentionCursor',last) end
-        return nil
+        return more and encode({from=more~='' and more or first}) or nil
     end
     local job=load(G,lock(p.id))
     if not job or job.token~=p.token then return 0 end
@@ -2498,8 +2505,8 @@ end
       end
     end
     if p.validateOnly or not added then return mask end
-    wake(LB,L,LR,dead)
     local seq=string.format('%016.0f',call('HINCRBY',L,'order',1))
+    wake(LB,L,LR,dead)
     if fixed then call('HSET',L,fixed.d,fixed.sig,'n:'..fixed.d,n) end
     local positions={}
     for first=1,n,256 do

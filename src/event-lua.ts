@@ -6,6 +6,7 @@ import { EVENT_PAGE_BYTES, PAGE_FRAMES } from './events.js';
 import { MAX_FANOUT } from './fanout.js';
 import { dispatchLua } from './dispatch-lua.js';
 import { jointLua } from './joint-lua.js';
+import { consumerConflict } from './group-script.js';
 import { frameLua, leaseLua, packetLua } from './packet-lua.js';
 import { publicationChecks, publicationDigests } from './publication-lua.js';
 
@@ -257,14 +258,12 @@ if op=='e:create' or op=='e:pause' or op=='e:filters' or op=='e:rate' or op=='e:
         local g=raw and decode(raw)
         if op=='e:create' then
             if g then
-                for _,f in ipairs({'ackTimeoutMs','maxRetries','retryDelayMs','retryMaxMs','required','capacity','seconds'}) do
-                    if g[f]~=p.config[f] then return err('consumer group already has another policy') end
-                end
-                local filters=encode(p.config.filters)
-                if encode(filtersFor(gid,nil,g))~=filters then return err('consumer group already has other filters') end
+                ${consumerConflict}
+                local conflict=consumerConflict(g,filtersFor(gid,nil,g),p.config)
+                if conflict then return redis.error_reply(conflict) end
                 if not g.name or g.filters then
                     g.name=p.name; g.filters=nil
-                    call('HSET',C,'g:'..gid,encode(g),'f:'..gid,filters)
+                    call('HSET',C,'g:'..gid,encode(g),'f:'..gid,encode(p.config.filters))
                 end
                 return gid
             end
@@ -1562,6 +1561,7 @@ if op=='e:pack' then
             seen[dest[i]]=true
         end
         if r.pages then
+            if leaseHolder()~=r.token then return 0 end
             -- Each saved copy is marked, the first in the calling object. A finished object takes no marks.
             local marked,total=0,0
             for i,m in ipairs(r.pages) do

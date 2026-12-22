@@ -193,6 +193,7 @@ func (s *S3PersistenceStore) deleteBatch(ctx context.Context, keys []string) (bo
 
 const (
 	persistObjectBytes = 8 << 20
+	persistCache       = 16 << 20
 	persistNone        = ^uint32(0)
 	persistMagic       = "TAMMAR-PERSIST/1\n"
 )
@@ -203,6 +204,7 @@ var (
 	persistSeed      = maphash.MakeSeed()
 	errNoReader      = errors.New("tammar: restoring requires an archive sink that can read pages")
 	errNoPersistence = errors.New("tammar: persistence is not configured")
+	errPlanGone      = errors.New("tammar: a planned persistence object is gone")
 )
 
 func nowMS() int64 { return time.Now().UnixMilli() }
@@ -531,16 +533,45 @@ type restoreItem struct {
 type restorePage struct {
 	index, key string
 	size       int
-	recover    bool
+	// The lease token of a recovery.
+	recover string
+	// During a recovery, a bit for each restored slot of every object.
+	marks map[string][]byte
 }
+
+func (page *restorePage) marked(slot, count int) bool {
+	saved := page.marks[page.key]
+	for i := slot; i < slot+count; i++ {
+		if i>>3 >= len(saved) || saved[i>>3]&(1<<(i&7)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (page *restorePage) mark(key string, slot, count int) {
+	saved := page.marks[key]
+	// An object that an earlier version finished takes no marks.
+	if saved == nil || string(saved) == "+" {
+		return
+	}
+	for i := slot; i < slot+count; i++ {
+		saved[i>>3] |= 1 << (i & 7)
+	}
+}
+
 type restoreFront struct{ due any }
 
 // restoreItems restores jobs under their original IDs. Statuses: 0 present, 1 restored,
-// 2 waiting, 3 no subscription, 4 expired, 5 conflicting ID, 6 lane closed. Done reports an already finished page.
+// 2 waiting, 3 no subscription, 4 expired, 5 conflicting ID, 6 lane closed. Done reports an already finished page,
+// or a recovery that lost its shard.
 func (q *DistributedClient) restoreItems(ctx context.Context, shard int, lane string, names []string, items []restoreItem, page *restorePage, front *restoreFront) (statuses []int, done bool, err error) {
 	statuses = make([]int, len(items))
 	order, groups := []int{}, map[int][]int{}
 	for i := range items {
+		if page != nil && page.marked(items[i].slot, 1) {
+			continue
+		}
 		to := shard
 		if len(q.nodes) > 1 {
 			to = owner(items[i].id, len(q.nodes))
@@ -586,8 +617,8 @@ func (q *DistributedClient) restoreItems(ctx context.Context, shard int, lane st
 			}
 			p := params{"lane": lane, "names": names, "items": args, "front": front != nil}
 			// During recovery, completion history means another object restored the job and it finished.
-			if page != nil && page.recover {
-				p["recover"] = true
+			if page != nil && page.recover != "" {
+				p["recover"] = page.recover
 			}
 			var indexes []string
 			if local {
@@ -619,7 +650,11 @@ func (q *DistributedClient) restoreItems(ctx context.Context, shard int, lane st
 				if e != nil {
 					return nil, false, errReply
 				}
-				statuses[list[batch+j]] = int(n)
+				i := list[batch+j]
+				statuses[i] = int(n)
+				if local && n != 2 {
+					page.mark(page.key, items[i].slot, 1)
+				}
 			}
 		}
 	}
@@ -736,7 +771,7 @@ func (q *DistributedClient) restoreJobs(ctx context.Context, shard int, page *re
 		var left []restoreItem
 		for _, item := range l.items {
 			waiting := plan.take(l.lane, item.id)
-			if waiting == nil {
+			if len(waiting) == 0 {
 				continue
 			}
 			item.targets = nil
@@ -757,16 +792,66 @@ func (q *DistributedClient) restoreJobs(ctx context.Context, shard int, page *re
 type recoveryPlan struct {
 	packets map[string]*plannedPacket
 	sizes   map[string]int
-	// Subscriptions waiting for each separately saved job. Its first restore takes them all.
-	jobs map[jobKey][]string
+	// The audience of each separately saved job. Its first restore takes every waiting subscription.
+	jobs      map[jobKey]uint32
+	lanes     map[string]uint32
+	audiences []audience
 }
 
-type jobKey struct{ lane, id string }
+type jobKey struct {
+	id   uuid.UUID
+	lane uint32
+}
+
+// audience lists the subscriptions that saved a job. Jobs with the same subscriptions share one.
+type audience struct {
+	names, waiting []string
+	next           map[string]uint32
+}
+
+func newRecoveryPlan() *recoveryPlan {
+	return &recoveryPlan{packets: map[string]*plannedPacket{}, sizes: map[string]int{}, jobs: map[jobKey]uint32{},
+		lanes: map[string]uint32{}, audiences: []audience{{next: map[string]uint32{}}}}
+}
+
+func (plan *recoveryPlan) key(lane, id string) jobKey {
+	n, ok := plan.lanes[lane]
+	if !ok {
+		n = uint32(len(plan.lanes))
+		plan.lanes[lane] = n
+	}
+	return jobKey{uuid.MustParse(id), n}
+}
+
+func (plan *recoveryPlan) join(key jobKey, name string, finished bool) {
+	saved := plan.audiences[plan.jobs[key]]
+	if slices.Contains(saved.names, name) {
+		return
+	}
+	step := "-" + name
+	if finished {
+		step = "+" + name
+	}
+	next, ok := saved.next[step]
+	if !ok {
+		next = uint32(len(plan.audiences))
+		saved.next[step] = next
+		grown := audience{append(slices.Clone(saved.names), name), saved.waiting, map[string]uint32{}}
+		if !finished {
+			grown.waiting = append(slices.Clone(saved.waiting), name)
+		}
+		plan.audiences = append(plan.audiences, grown)
+	}
+	plan.jobs[key] = next
+}
+
+func (plan *recoveryPlan) waiting(lane, id string) []string {
+	return plan.audiences[plan.jobs[plan.key(lane, id)]].waiting
+}
 
 func (plan *recoveryPlan) take(lane, id string) []string {
-	key := jobKey{lane, id}
-	waiting := plan.jobs[key]
-	delete(plan.jobs, key)
+	waiting := plan.waiting(lane, id)
+	delete(plan.jobs, plan.key(lane, id))
 	return waiting
 }
 
@@ -782,26 +867,30 @@ type plannedPacket struct {
 	targets, copies []packetCopy
 }
 
-func (plan *recoveryPlan) add(key string, o *persistObject, lanes []savedLane) {
+// add plans an object. With finished, an earlier version already restored everything in it.
+func (plan *recoveryPlan) add(key string, o *persistObject, lanes []savedLane, finished bool) {
 	plan.sizes[key] = o.size
 	for _, l := range lanes {
 		for _, item := range l.items {
-			i, job := item.targets[0], jobKey{l.lane, item.id}
-			if waiting := plan.jobs[job]; waiting == nil {
-				plan.jobs[job] = l.names[i-1 : i : i]
-			} else if !slices.Contains(waiting, l.names[i-1]) {
-				plan.jobs[job] = append(waiting, l.names[i-1])
-			}
+			plan.join(plan.key(l.lane, item.id), l.names[item.targets[0]-1], finished)
 		}
 	}
 	for _, p := range o.packs {
+		first := p.first
+		if finished {
+			// No other suffix is longer, so no object restores this packet again.
+			first = -1
+			for _, id := range p.ids {
+				plan.join(plan.key(p.lane, id), p.name, true)
+			}
+		}
 		last := p.ids[len(p.ids)-1]
 		pk := plan.packets[last]
 		if pk == nil {
-			pk = &plannedPacket{object: key, first: p.first}
+			pk = &plannedPacket{object: key, first: first}
 			plan.packets[last] = pk
-		} else if p.first < pk.first {
-			pk.object, pk.first = key, p.first
+		} else if first < pk.first {
+			pk.object, pk.first = key, first
 		}
 		if i := slices.IndexFunc(pk.targets, func(t packetCopy) bool { return t.name == p.name }); i < 0 {
 			pk.targets = append(pk.targets, packetCopy{name: p.name, first: p.first})
@@ -816,8 +905,10 @@ func (plan *recoveryPlan) add(key string, o *persistObject, lanes []savedLane) {
 type packSegment struct {
 	pack     *persistPack
 	from, to int
-	names    []string
-	marks    []slotRange
+	// The first slot of this object's copy.
+	slot  int
+	names []string
+	marks []slotRange
 }
 
 type slotRange struct {
@@ -879,7 +970,12 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 			key, _ := json.Marshal([]any{head.lane, head.kind, head.at, names})
 			call := string(key)
 			add := func(from, to int, packed bool) {
-				s := packSegment{pack: head, from: from, to: to, names: names}
+				saved := planned.copies[slices.IndexFunc(planned.copies, func(c packetCopy) bool { return c.object == page.key && c.first <= from })]
+				slot := saved.slot + from - saved.first
+				if packed && page.marked(slot, to-from) {
+					return
+				}
+				s := packSegment{pack: head, from: from, to: to, slot: slot, names: names}
 				for _, c := range planned.copies {
 					if start := max(from, c.first); start < to {
 						s.marks = append(s.marks, slotRange{c.object, c.slot + start - c.first, to - start})
@@ -896,7 +992,7 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 			}
 			start := from
 			for pos := from; pos < to; pos++ {
-				if plan.jobs[jobKey{head.lane, head.ids[pos-head.first]}] == nil {
+				if len(plan.waiting(head.lane, head.ids[pos-head.first])) == 0 {
 					continue
 				}
 				if start < pos {
@@ -947,11 +1043,8 @@ func (q *DistributedClient) restorePacks(ctx context.Context, shard int, page *r
 		var items []restoreItem
 		for _, s := range byLane[lane] {
 			p := s.pack
-			copies := plan.packets[p.ids[len(p.ids)-1]].copies
-			// Only this object's copy can be marked here.
-			saved := copies[slices.IndexFunc(copies, func(c packetCopy) bool { return c.object == page.key && c.first <= s.from })]
 			for pos := s.from; pos < s.to; pos++ {
-				item := restoreItem{id: p.ids[pos-p.first], kind: p.kind, at: p.at, ex: p.ex, payload: p.parts[pos], slot: saved.slot + pos - saved.first}
+				item := restoreItem{id: p.ids[pos-p.first], kind: p.kind, at: p.at, ex: p.ex, payload: p.parts[pos], slot: s.slot + pos - s.from}
 				waiting := slices.Clone(s.names)
 				for _, name := range plan.take(lane, item.id) {
 					if !slices.Contains(waiting, name) {
@@ -1011,7 +1104,7 @@ func (q *DistributedClient) restorePacked(ctx context.Context, shard int, page *
 	}
 	c := q.nodes[shard]
 	p := params{"lane": head.lane, "kind": head.kind, "at": head.at, "vector": len(events), "frames": frames,
-		"restore": Object{"names": batch[0].names, "expires": expires, "pages": pages}}
+		"restore": Object{"token": page.recover, "names": batch[0].names, "expires": expires, "pages": pages}}
 	// Packets restored under a positive grace carry digests, as published ones do.
 	if c.grace > 0 {
 		p["digestVector"] = true
@@ -1022,7 +1115,15 @@ func (q *DistributedClient) restorePacked(ctx context.Context, shard int, page *
 		return false, e
 	}
 	n, e := m.AsInt64()
-	return e == nil && (n == 1 || n == 3), nil
+	done := e == nil && (n == 1 || n == 3)
+	if done {
+		for _, s := range batch {
+			for _, saved := range s.marks {
+				page.mark(saved.object, saved.start, saved.count)
+			}
+		}
+	}
+	return done, nil
 }
 
 // rawFrame seals payloads in an uncompressed shared frame.
@@ -1124,7 +1225,7 @@ func (q *DistributedClient) restorePages(ctx context.Context, shard int, lane, n
 							ex: millis(meta["expiresAt"]), payload: payload, targets: []int{1}, slot: slot})
 					}
 				}
-				statuses, _, e := q.restoreItems(ctx, shard, lane, []string{name}, items, &restorePage{indexes[1], raw, len(records), false}, front)
+				statuses, _, e := q.restoreItems(ctx, shard, lane, []string{name}, items, &restorePage{index: indexes[1], key: raw, size: len(records)}, front)
 				if e != nil {
 					return result, e
 				}
@@ -1270,7 +1371,7 @@ func (w *persistWorker) pass(ctx context.Context, sweep, stopping bool) error {
 	}
 	// A long step on one shard must not let the others lapse.
 	for _, s := range w.shards {
-		if _, e := s.renew(ctx); e != nil {
+		if _, e := s.renew(ctx, false); e != nil {
 			errs = append(errs, e)
 		}
 	}
@@ -1314,7 +1415,7 @@ type shardPersist struct {
 	c                            *Client
 	shard, seq, cleanups         int
 	token, prefix, epoch         string
-	held, orphaned, recovered    bool
+	held, orphaned               bool
 	started, nextSweep, discover int64
 	renewAt                      int64
 	table                        *fingerprints
@@ -1341,7 +1442,7 @@ func (s *shardPersist) step(ctx context.Context, sweep bool) (err error) {
 			return e
 		}
 	}
-	if held, e := s.renew(ctx); !held || e != nil {
+	if held, e := s.renew(ctx, false); !held || e != nil {
 		return e
 	}
 	now := nowMS()
@@ -1357,11 +1458,11 @@ func (s *shardPersist) step(ctx context.Context, sweep bool) (err error) {
 }
 
 // renew keeps the lease through ticks that send no command. It reports whether the shard is still held.
-func (s *shardPersist) renew(ctx context.Context) (bool, error) {
-	if !s.held || s.recovery != nil || nowMS() < s.renewAt {
+func (s *shardPersist) renew(ctx context.Context, now bool) (bool, error) {
+	if !s.held || s.recovery != nil || !now && nowMS() < s.renewAt {
 		return true, nil
 	}
-	granted, marker, e := s.lease(ctx, nil)
+	granted, marker, e := s.lease(ctx, params{"held": true})
 	if e != nil {
 		return false, e
 	}
@@ -1388,12 +1489,9 @@ func (s *shardPersist) reset() {
 	s.sources, s.names = map[string]any{}, nil
 }
 
-func (s *shardPersist) lease(ctx context.Context, extra params) (bool, string, error) {
-	p := params{"token": s.token, "ttl": s.w.s.ttl}
-	for k, v := range extra {
-		p[k] = v
-	}
-	m, e := s.c.run(ctx, "p:lease", p, nil)
+func (s *shardPersist) lease(ctx context.Context, p params, maps ...string) (bool, string, error) {
+	p["token"], p["ttl"] = s.token, s.w.s.ttl
+	m, e := s.c.run(ctx, "p:lease", p, persistProgress, maps...)
 	if e != nil {
 		return false, "", e
 	}
@@ -1407,7 +1505,7 @@ func (s *shardPersist) lease(ctx context.Context, extra params) (bool, string, e
 }
 
 func (s *shardPersist) acquire(ctx context.Context) (bool, error) {
-	granted, marker, e := s.lease(ctx, nil)
+	granted, marker, e := s.lease(ctx, params{})
 	if !granted || e != nil {
 		return false, e
 	}
@@ -1422,10 +1520,11 @@ func (s *shardPersist) acquire(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 	}
-	return s.begin(ctx, marker)
+	return s.begin(ctx, marker, nil)
 }
 
-func (s *shardPersist) begin(ctx context.Context, expect string) (bool, error) {
+// begin starts an epoch. With marks, it ends a recovery, and the shard must still hold everything that was restored.
+func (s *shardPersist) begin(ctx context.Context, expect string, marks map[string][]byte) (bool, error) {
 	var random [3]byte
 	if _, e := rand.Read(random[:]); e != nil {
 		return false, e
@@ -1437,14 +1536,18 @@ func (s *shardPersist) begin(ctx context.Context, expect string) (bool, error) {
 	if expect != "" {
 		want = expect
 	}
-	granted, marker, e := s.lease(ctx, params{"epoch": epoch, "expect": want})
+	fields, maps := make([]string, 0, len(marks)), make([]string, 0, len(marks))
+	for key, saved := range marks {
+		fields, maps = append(fields, key), append(maps, valkey.BinaryString(saved))
+	}
+	granted, marker, e := s.lease(ctx, params{"held": true, "epoch": epoch, "expect": want, "fields": fields}, maps...)
 	if e != nil || !granted || marker != epoch {
 		return false, e
 	}
 	s.held, s.epoch, s.started, s.seq, s.renewAt = true, epoch, now, 0, now+s.w.s.ttl/3
 	// Older epochs stay until this one has saved everything old enough.
 	s.cleanups = 0
-	if expect != "" || s.recovered {
+	if expect != "" || marks != nil {
 		s.cleanups = 2
 	}
 	s.nextSweep = now + s.w.s.sweep
@@ -1454,8 +1557,9 @@ func (s *shardPersist) begin(ctx context.Context, expect string) (bool, error) {
 func (s *shardPersist) recover(ctx context.Context) error {
 	q, ensured := s.w.q, map[string]bool{}
 	// A job's subscriptions can be saved in different objects. Find every copy before restoring any.
-	plan := &recoveryPlan{packets: map[string]*plannedPacket{}, sizes: map[string]int{}, jobs: map[jobKey][]string{}}
-	cached, budget := map[string][]byte{}, 64<<20
+	plan := newRecoveryPlan()
+	// Restoring reads an object again, unless all of them fit in memory.
+	cached, size := map[string][]byte{}, 0
 	load := func(key string) ([]byte, error) {
 		if raw, hit := cached[key]; hit {
 			return raw, nil
@@ -1464,17 +1568,15 @@ func (s *shardPersist) recover(ctx context.Context) error {
 		defer cancel()
 		return s.w.s.store.Get(read, key)
 	}
-	progress := func(key, step string) (string, error) {
-		m, e := s.c.run(ctx, "p:progress", params{"field": key, step: true}, persistProgress)
-		state, _ := m.ToString()
-		return state, e
-	}
 	// each visits the objects while the lease holds.
 	each := func(keys []string, visit func(key string) error) (bool, error) {
 		for _, key := range keys {
-			granted, _, e := s.lease(ctx, nil)
+			granted, _, e := s.lease(ctx, params{"held": true})
 			if e == nil && granted {
 				e = visit(key)
+			}
+			if e == errPlanGone {
+				granted, e = false, nil
 			}
 			if e != nil {
 				return false, e
@@ -1486,19 +1588,33 @@ func (s *shardPersist) recover(ctx context.Context) error {
 		}
 		return true, nil
 	}
-	var started, frames []string
-	separate := map[string]bool{}
-	if ok, e := each(s.recovery, func(key string) error {
-		if state, e := progress(key, "start"); e != nil || state == "+" {
-			return e
+	m, e := s.c.run(ctx, "p:progress", params{"fields": s.recovery}, persistProgress)
+	if e != nil {
+		return e
+	}
+	states, e := m.AsStrSlice()
+	if e != nil || len(states) != len(s.recovery) {
+		return errReply
+	}
+	// Only an earlier version finishes one object before the others. Plan what it restored first.
+	var order, left []string
+	finished, marks := map[string]bool{}, map[string][]byte{}
+	for i, key := range s.recovery {
+		marks[key] = []byte(states[i])
+		if finished[key] = states[i] == "+"; finished[key] {
+			order = append(order, key)
+		} else {
+			left = append(left, key)
 		}
+	}
+	if len(left) == 0 {
+		order = nil
+	}
+	var packed, separate []string
+	if ok, e := each(append(order, left...), func(key string) error {
 		raw, e := load(key)
-		if e != nil {
+		if e != nil || raw == nil {
 			return e
-		}
-		started = append(started, key)
-		if raw == nil {
-			return nil
 		}
 		o, e := decodePersist(raw)
 		if e != nil {
@@ -1506,68 +1622,65 @@ func (s *shardPersist) recover(ctx context.Context) error {
 			q.report(fmt.Errorf("tammar: skipped damaged persistence object %s: %w", key, e))
 			return nil
 		}
-		// A planned job can reach subscriptions listed only in a later object.
-		if e := q.ensureSubscriptions(ctx, o.sources, ensured); e != nil {
-			return e
-		}
-		if len(raw) <= budget {
-			budget -= len(raw)
-			cached[key] = raw
-		}
 		lanes, e := o.jobs()
 		if e != nil {
 			q.report(fmt.Errorf("tammar: skipped damaged jobs in persistence object %s: %w", key, e))
 		}
-		plan.add(key, o, lanes)
-		if len(o.packs) > 0 {
-			frames = append(frames, key)
+		plan.add(key, o, lanes, finished[key])
+		if finished[key] {
+			return nil
 		}
-		separate[key] = len(lanes) > 0
+		marks[key] = append(marks[key], make([]byte, max(0, max(2, (o.size+7)/8)-len(marks[key])))...)
+		// A planned job can reach subscriptions listed only in a later object.
+		if e := q.ensureSubscriptions(ctx, o.sources, ensured); e != nil {
+			return e
+		}
+		if size += len(raw); size <= persistCache {
+			cached[key] = raw
+		} else {
+			clear(cached)
+		}
+		if len(o.packs) > 0 {
+			packed = append(packed, key)
+		}
+		if len(lanes) > 0 {
+			separate = append(separate, key)
+		}
 		return nil
 	}); !ok {
 		return e
 	}
-	restore := func(key string, run func(page *restorePage, o *persistObject) error) error {
-		raw, e := load(key)
-		if e != nil || raw == nil {
-			return e
-		}
-		o, e := decodePersist(raw)
-		if e != nil {
-			return e
-		}
-		return run(&restorePage{persistProgress[0], key, o.size, true}, o)
-	}
-	if ok, e := each(frames, func(key string) error {
-		e := restore(key, func(page *restorePage, o *persistObject) error {
-			return q.restorePacks(ctx, s.shard, page, o.packs, plan)
-		})
-		if !separate[key] {
-			delete(cached, key)
-		}
-		return e
-	}); !ok {
-		return e
-	}
-	// A packet can span objects. Finish them only after every packet is back.
-	if ok, e := each(started, func(key string) error {
-		if separate[key] {
-			e := restore(key, func(page *restorePage, o *persistObject) error {
-				lanes, _ := o.jobs()
-				return q.restoreJobs(ctx, s.shard, page, lanes, plan)
-			})
+	restore := func(keys []string, run func(page *restorePage, o *persistObject) error) (bool, error) {
+		return each(keys, func(key string) error {
+			raw, e := load(key)
 			if e != nil {
 				return e
 			}
-			delete(cached, key)
-		}
-		_, e := progress(key, "finish")
-		return e
+			// Its jobs were planned from this object. Without it, their other copies need a new plan.
+			if raw == nil {
+				return errPlanGone
+			}
+			o, e := decodePersist(raw)
+			if e != nil {
+				return e
+			}
+			return run(&restorePage{persistProgress[0], key, o.size, s.token, marks}, o)
+		})
+	}
+	if ok, e := restore(packed, func(page *restorePage, o *persistObject) error {
+		return q.restorePacks(ctx, s.shard, page, o.packs, plan)
 	}); !ok {
 		return e
 	}
-	s.recovery, s.recovered = nil, true
-	if ok, e := s.begin(ctx, ""); !ok {
+	if ok, e := restore(separate, func(page *restorePage, o *persistObject) error {
+		lanes, _ := o.jobs()
+		return q.restoreJobs(ctx, s.shard, page, lanes, plan)
+	}); !ok {
+		return e
+	}
+	// Finish every object at once. A job can have copies in several, and each still needs the mark of the one restored.
+	s.recovery = nil
+	if ok, e := s.begin(ctx, "", marks); !ok {
 		s.reset()
 		return e
 	}
@@ -1960,6 +2073,12 @@ func (s *shardPersist) sweep(ctx context.Context) error {
 			dead = append(dead, key)
 		}
 	}
+	// This sweep may have moved their jobs to newer objects. A recovery that began meanwhile does not know those.
+	if len(dead) > 0 {
+		if held, e := s.renew(ctx, true); !held || e != nil {
+			return e
+		}
+	}
 	// A failed delete keeps the objects listed, so the next sweep retries them.
 	if e := s.remove(ctx, dead); e != nil {
 		return e
@@ -1974,13 +2093,8 @@ func (s *shardPersist) sweep(ctx context.Context) error {
 		if e != nil {
 			return e
 		}
-		granted, marker, e := s.lease(ctx, nil)
-		if e != nil {
+		if held, e := s.renew(ctx, true); !held || e != nil {
 			return e
-		}
-		if !granted || marker != s.epoch {
-			s.reset()
-			return nil
 		}
 		mine := map[string]bool{}
 		for _, key := range s.objects {
@@ -1995,10 +2109,9 @@ func (s *shardPersist) sweep(ctx context.Context) error {
 		s.orphaned = false
 		if aged {
 			if s.cleanups--; s.cleanups == 0 {
-				if _, e := s.c.run(ctx, "p:progress", params{"clear": true}, persistProgress); e != nil {
+				if _, e := s.c.run(ctx, "p:progress", params{"clear": true, "epoch": s.epoch}, persistProgress); e != nil {
 					return e
 				}
-				s.recovered = false
 			}
 		}
 	}

@@ -81,6 +81,18 @@ export function normalizedUuid(value: string): string {
   return checkUuid(value) & 16 ? value.toLowerCase() : value;
 }
 
+const DIGITS = [0, 4, 9, 14, 19, 24, 28, 32];
+
+/** Write a canonical UUID as four words. */
+export function uuidWords(id: string, words: Uint32Array) {
+  for (let i = 0; i < 8; i++) {
+    const at = DIGITS[i];
+    let half = 0;
+    for (let j = at; j < at + 4; j++) half = half << 4 | hex[id.charCodeAt(j)] & 15;
+    words[i >> 1] = words[i >> 1] << 16 | half;
+  }
+}
+
 // Bun has a higher per-call cost at the Node-API boundary.
 const NATIVE_PACK_MIN = process.versions.bun ? 128 : 8;
 
@@ -315,6 +327,15 @@ export function readFrame(data: Buffer, count: number, limits: PayloadCodec, vis
     pos = end;
   }
   if (pos !== data.length) throw new Error('Trailing bytes in array');
+}
+
+/** Count the bodies of a frame after checking its layout. */
+export function countBodies(data: Buffer): number {
+  const count = bodyCount(data, true);
+  let pos = HEADER;
+  for (let i = 0; i < count; i++) pos = bodyEnd(data, pos);
+  if (pos !== data.length) throw new Error('Trailing bytes in array');
+  return count;
 }
 
 /** Return views into a single validated frame. */

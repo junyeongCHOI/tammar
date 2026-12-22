@@ -2,6 +2,7 @@ package tammar
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"log/slog"
 	"regexp"
@@ -138,4 +139,91 @@ func TestDeadLettersReadOnlyReturnedPayloads(t *testing.T) {
 		t.Fatalf("%d expired letters came first", n)
 	}
 	verify(50, 50)
+}
+
+// before runs once, just before the given call.
+type before struct {
+	valkey.Client
+	at, calls int
+	run       func()
+}
+
+func (b *before) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+	if b.calls++; b.calls == b.at {
+		b.run()
+	}
+	return b.Client.Do(ctx, cmd)
+}
+
+// Another client makes the same edit, then a different one, before each call of the first client in turn.
+func TestEditFinishedByAnotherClientSucceeds(t *testing.T) {
+	container(t)
+	subscribed := func(q *DistributedClient) error {
+		_, err := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{})
+		return err
+	}
+	grouped := func(q *DistributedClient) error { return q.CreateGroup(bg, "customer:g", 10, 60) }
+	for name, edit := range map[string][2]func(*DistributedClient) error{
+		"CreateConsumerGroup": {nil, subscribed},
+		"SetConsumerFilters": {subscribed, func(q *DistributedClient) error {
+			return q.SetConsumerFilters(bg, 1, "a", []string{"job", "other"})
+		}},
+		"PauseConsumerGroup": {subscribed, func(q *DistributedClient) error { return q.PauseConsumerGroup(bg, 1, "a") }},
+		"CreateGroup":        {nil, grouped},
+		"SetGroupRate":       {grouped, func(q *DistributedClient) error { return q.SetGroupRate(bg, "customer:g", 20, 30) }},
+		"CreateLane":         {grouped, func(q *DistributedClient) error { return q.CreateLane(bg, 1, []string{"customer:g"}) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for at, done := 1, false; !done; at++ {
+				name := namespace()
+				q, other := open(t, name, nil, sharded(3, nil)), open(t, name, nil, sharded(3, nil))
+				if edit[0] != nil {
+					check(t, edit[0](q))
+				}
+				check(t, other.Warmup(bg))
+				link := &before{Client: q.nodes[0].db, at: at, run: func() {
+					check(t, edit[1](other))
+					check(t, other.CreateGroup(bg, "customer:later", 1, 1))
+				}}
+				q.nodes[0].db = link
+				if err := edit[1](q); err != nil {
+					t.Fatal("call", at, err)
+				}
+				done = link.calls < at
+			}
+		})
+	}
+}
+
+// Whoever comes second learns of the first policy, and the first policy stays.
+func TestConcurrentPoliciesKeepTheFirst(t *testing.T) {
+	container(t)
+	for at, done := 1, false; !done; at++ {
+		name := namespace()
+		q, other := open(t, name, nil, sharded(3, nil)), open(t, name, nil, sharded(3, nil))
+		create := func(q *DistributedClient, timeout int) error {
+			_, err := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{AckTimeoutMS: timeout})
+			return err
+		}
+		check(t, other.Warmup(bg))
+		var second error
+		link := &before{Client: q.nodes[0].db, at: at, run: func() {
+			second = create(other, 40000)
+			check(t, other.CreateGroup(bg, "customer:later", 1, 1))
+		}}
+		q.nodes[0].db = link
+		first := create(q, 30000)
+		if done = link.calls < at; done {
+			check(t, first)
+			break
+		}
+		kept, won, lost := 30000, first, second
+		if second == nil {
+			kept, won, lost = 40000, second, first
+		}
+		if won != nil || lost == nil || !strings.Contains(lost.Error(), "already has another policy") {
+			t.Fatal("call", at, first, second)
+		}
+		check(t, create(q, kept))
+	}
 }

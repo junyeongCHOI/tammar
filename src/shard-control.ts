@@ -1,5 +1,5 @@
 import { MAX_FANOUT } from './fanout.js';
-import { counterLua, removalLua } from './group-script.js';
+import { consumerConflict, counterLua, removalLua } from './group-script.js';
 
 // Configuration changes fence all shards. Transfers only serialize other edits.
 export const controlLua = String.raw`
@@ -77,6 +77,69 @@ if op=='m:finish' then
         else call('HDEL',G,'#request') end
     end
     return 1
+end
+-- Another client finished this edit, and a later edit replaced its reply. Answer from the settings in force:
+-- done if they still match, the usual conflict for a declaration, otherwise lost to the later edit.
+if op=='m:check' then
+    local function same(a,b) return (a or cjson.null)==(b or cjson.null) end
+    ${consumerConflict}
+    local function consumer(op,a)
+        local gid=call('HGET',C,'n:'..a.lane..':'..a.name)
+        if op=='g:deleteConsumer' then return not gid and 'true' end
+        local q=gid and decode(call('HGET',C,'g:'..gid))
+        if not q then return end
+        local filters=q.filters or decode(call('HGET',C,'f:'..gid))
+        if op=='e:create' then
+            local conflict=consumerConflict(q,filters,a.config)
+            return conflict and '!'..conflict or gid
+        end
+        return (op=='e:pause' and same(q.paused,a.paused) or op=='e:filters' and encode(filters)==encode(a.filters)
+            or op=='e:rate' and same(q.capacity,a.capacity) and q.seconds==a.seconds) and '1'
+    end
+    local function lane(op,a)
+        local declared=op=='g:lane' and call('HEXISTS',G,'l'..a.lane)==1
+        local have,want={},{}
+        for _,k in ipairs(bindings(a.lane)) do
+            local group=decode(call('HGET',G,'q'..k)).state
+            if op=='g:lane' or (op=='g:groups' and group) or (op=='g:quotas' and not group) or k==a.key then have[k]=true end
+        end
+        if op=='g:attach' then want[a.key]=true end
+        for _,k in ipairs(a.keys or {}) do want[k]=true end
+        local match=op~='g:lane' or declared
+        for k in pairs(have) do match=match and want[k] end
+        for k in pairs(want) do match=match and have[k] end
+        return match and 'true' or declared and '!ERR Conflicting lane configuration'
+    end
+    local function policy(op,a)
+        local raw=call('HGET',G,'q'..a.key)
+        if op=='g:delete' or op=='g:deleteQuota' then return not raw and 'true' end
+        local q=raw and decode(raw)
+        if not q then return end
+        local rate=same(q.capacity,a.capacity) and q.seconds==a.seconds
+        if op=='g:create' or op=='g:quota' then
+            return not rate and '!ERR Conflicting quota policy' or (op=='g:quota' or q.state) and 'true'
+        end
+        if op=='g:fair' then
+            local digest=a.children~=cjson.null and redis.sha1hex(encode(a.children))
+            return same(type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair,digest) and 'true'
+        end
+        return (op=='g:rate' and rate and (not a.resume or q.state=='ACTIVE') or op=='g:state' and q.state==a.state
+            or op=='g:delay' and same(q.delay,a.afterSeconds) or op=='g:scale' and same(q.quantum,a.quantum)) and 'true'
+    end
+    local function retention(op,a)
+        local raw=call('HGET',G,'#retention:'..a.policy.id)
+        local t,next=raw and decode(raw),a.policy
+        if next.action=='keep' then return not t and 'true' end
+        return t and t.action==next.action and same(t.afterMs,next.afterMs) and same(t.duration,next.duration) and 'true'
+    end
+    local function check(op,a)
+        local held=a.policy and retention or a.name and consumer or a.lane and lane or policy
+        return held(op,a) or '!Concurrent policy change completed. Read current settings.'
+    end
+    if not p.params.items then return check(p.op,p.params) end
+    local out={}
+    for i,item in ipairs(p.params.items) do out[i]=check(item.op,item.params) end
+    return encode(out)
 end
 if p.ticket then
     local previous=call('HGET',G,'#ticket')

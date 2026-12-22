@@ -271,9 +271,9 @@ export class ShardBudget {
         : await this.complete(rev, saved);
       if (mine) {
         if (reply === undefined && saved.op === 'm:credit') return;
-        if (reply === undefined) throw new Error('Concurrent policy change completed. Read current settings.');
-        if (reply.startsWith('!')) throw new Error(reply.slice(1));
-        return reply;
+        const answer = reply ?? String(await primary.run('m:check', { op: saved.op, params: saved.params }));
+        if (answer.startsWith('!')) throw new Error(answer.slice(1));
+        return answer;
       }
       if (!request) return;
     }

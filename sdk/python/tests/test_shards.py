@@ -398,5 +398,57 @@ class ShardLoss(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await q.group_info("customer:a"))["capacity"], 12)
 
 
+class ConcurrentEdits(unittest.IsolatedAsyncioTestCase):
+    async def interleave(self, edit, other, prepare=None):
+        """Make another client's edit, then a later one, before each call of the first client in turn."""
+        at, done = 1, False
+        while not done:
+            namespace, calls = uuid4().hex, 0
+            async with (DistributedQueue([URL] * 3, namespace=namespace, maintenance_interval_ms=0) as q,
+                        DistributedQueue([URL] * 3, namespace=namespace, maintenance_interval_ms=0) as peer):
+                if prepare:
+                    await prepare(q)
+                await peer.warmup()
+                script, second = q._script, None
+
+                async def pause(*args):
+                    nonlocal calls, second
+                    calls += 1
+                    if calls == at:
+                        second, = await asyncio.gather(other(peer), return_exceptions=True)
+                        await peer.create_group("customer:later", 1)
+                    return await script(*args)
+
+                q._script = pause
+                first, = await asyncio.gather(edit(q), return_exceptions=True)
+                done = calls < at
+                yield q, first, second
+            at += 1
+
+    async def test_the_same_edit_finished_by_another_client_succeeds(self):
+        def subscribe(q):
+            return q.create_consumer_group(1, "a")
+
+        for edit, prepare in ((subscribe, None),
+                              (lambda q: q.set_consumer_filters(1, "a", ["job", "other"]), subscribe),
+                              (lambda q: q.create_group("customer:a", 10, 60), None)):
+            async for _, first, second in self.interleave(edit, edit, prepare):
+                self.assertNotIsInstance(first, Exception)
+                self.assertNotIsInstance(second, Exception)
+
+    async def test_the_first_of_two_policies_stays(self):
+        def create(timeout):
+            return lambda q: q.create_consumer_group(1, "a", ack_timeout_ms=timeout)
+
+        async for q, first, second in self.interleave(create(30_000), create(40_000)):
+            if second is None:
+                self.assertNotIsInstance(first, Exception)
+                continue
+            lost, won = (first, second) if isinstance(first, Exception) else (second, first)
+            self.assertRegex(str(lost), "already has another policy")
+            self.assertNotIsInstance(won, Exception)
+            await create(40_000 if lost is first else 30_000)(q)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ from ._protocol import UUID, number
 
 _MIB = 1 << 20
 _OBJECT_BYTES = 8 * _MIB
+_CACHE_BYTES = 16 * _MIB
 _MAGIC = b"TAMMAR-PERSIST/1\n"
 _SIZE = Struct(">I")
 _PROGRESS = ("persist:restoring",)
@@ -255,15 +256,32 @@ def _time(value):
         return False
 
 
+def _marked(page, slot, count=1):
+    """Whether the recovery already restored these slots."""
+    marks = page["marks"][page["key"]] if "marks" in page else b""
+    return all(i >> 3 < len(marks) and marks[i >> 3] & 1 << (i & 7) for i in range(slot, slot + count))
+
+
+def _mark(page, key, slot, count=1):
+    marks = page.get("marks", {}).get(key)
+    # An object that an earlier version finished takes no marks.
+    if marks is not None and marks != b"+":
+        for i in range(slot, slot + count):
+            marks[i >> 3] |= 1 << (i & 7)
+
+
 async def restore_items(q, shard, lane, names, items, page=None, front=None):
     """Restore jobs under their original IDs. With a page, each item applies once.
 
     Items are (id, type, at, expires, payload, targets, slot). Statuses: 0 present, 1 restored,
-    2 busy, 3 no subscription, 4 expired, 5 conflicting ID, 6 closed lane. None means the page is already finished.
+    2 busy, 3 no subscription, 4 expired, 5 conflicting ID, 6 closed lane. None means the page is already finished,
+    or that a recovery lost its shard.
     """
     statuses = [None] * len(items)
     batches = {}
     for i, item in enumerate(items):
+        if page and _marked(page, item[6]):
+            continue
         batches.setdefault(q._owner(item[0]) if q._width > 1 else shard, []).append(i)
     for to, indexes in batches.items():
         # A reshard moves ID ownership. Those items cannot share the page's progress map.
@@ -291,7 +309,10 @@ async def restore_items(q, shard, lane, names, items, page=None, front=None):
             if front is not None and isinstance(due, int):
                 front["due"] = due
             for j, status in enumerate(reply):
-                statuses[indexes[batch + j]] = status
+                i = indexes[batch + j]
+                statuses[i] = status
+                if local and status != 2:
+                    _mark(page, page["key"], items[i][6])
     return statuses
 
 
@@ -391,29 +412,55 @@ class _Planned:
         self.object, self.first, self.targets, self.copies = key, first, {}, []
 
 
+_NOBODY = (), ()
+
+
 class _Plan:
     """Every saved copy of a packet, by its last ID. The object holding the longest suffix restores it
     for every subscription and marks each copy, so no other object restores it again.
 
-    jobs holds the subscriptions waiting for each separately saved job, by lane and ID. Its first restore takes them all."""
+    jobs holds an audience for each separately saved job, by lane and ID: the subscriptions still waiting for it, then
+    all that saved it. Its first restore takes everyone waiting. Jobs with the same audience share one."""
 
     def __init__(self):
-        self.packets, self.sizes, self.jobs = {}, {}, {}
+        self.packets, self.sizes, self.jobs, self.audiences = {}, {}, {}, {}
 
-    def add(self, key, items):
+    def _join(self, jobs, uid, name, finished):
+        audience = jobs.get(uid, _NOBODY)
+        step = audience, name, finished
+        grown = self.audiences.get(step)
+        if grown is None:
+            waiting, saved = audience
+            if name not in saved:
+                audience = waiting if finished else (*waiting, name), (*saved, name)
+            grown = self.audiences[step] = audience
+        jobs[uid] = grown
+
+    def waiting(self, lane, uid):
+        return self.jobs.get(lane, {}).get(uid, _NOBODY)[0]
+
+    def take(self, lane, uid):
+        return self.jobs.get(lane, {}).pop(uid, _NOBODY)[0]
+
+    def add(self, key, items, finished=False):
+        """Plan an object. With finished, an earlier version already restored everything in it."""
         _, lanes, packs, self.sizes[key] = items
         for lane, (names, rows) in lanes.items():
-            jobs, single = self.jobs.setdefault(lane, {}), [(name,) for name in names]
+            jobs = self.jobs.setdefault(lane, {})
             for uid, *_, (target,), _ in rows:
-                waiting = jobs.get(uid, ())
-                if names[target - 1] not in waiting:
-                    jobs[uid] = waiting + single[target - 1] if waiting else single[target - 1]
+                self._join(jobs, uid, names[target - 1], finished)
         for pack in packs:
+            first = pack.first
+            if finished:
+                # No other suffix is longer, so no object restores this packet again.
+                first, jobs = -1, self.jobs.setdefault(pack.lane, {})
+                for uid in pack.ids:
+                    self._join(jobs, uid, pack.name, True)
             planned = self.packets.get(pack.ids[-1])
             if planned is None:
-                planned = self.packets[pack.ids[-1]] = _Planned(key, pack.first)
-            elif pack.first < planned.first:
-                planned.object, planned.first = key, pack.first
+                planned = self.packets[pack.ids[-1]] = _Planned(key, first)
+            elif first < planned.first:
+                planned.object, planned.first = key, first
             planned.targets[pack.name] = min(planned.targets.get(pack.name, pack.first), pack.first)
             planned.copies.append((pack.name, key, pack.slot, pack.first))
 
@@ -423,7 +470,7 @@ async def _restore_jobs(q, shard, page, lanes, plan):
     for lane, (_, rows) in lanes.items():
         names, left = {}, []
         for uid, kind, at, ex, raw, _, slot in rows:
-            if waiting := plan.jobs[lane].pop(uid, None):
+            if waiting := plan.take(lane, uid):
                 targets = [names.setdefault(name, len(names) + 1) for name in waiting]
                 left.append((uid, kind, at, ex, raw, targets, slot))
         await restore_items(q, shard, lane, list(names), left, page)
@@ -438,7 +485,7 @@ def _seal(parts):
 
 async def _restore_packs(q, shard, page, packs, plan):
     """Restore saved frames as packets. Subscriptions at different offsets split a packet into segments
-    (pack, from, to, names, marks), so no ID lands in two packets. A packet cannot take another delivery of its
+    (pack, from, to, names, marks, slot), so no ID lands in two packets. A packet cannot take another delivery of its
     jobs, so a job that another subscription saved separately stays out of it. A declined call restores its jobs
     one by one."""
     groups, calls, fallback = {}, {}, []
@@ -450,7 +497,6 @@ async def _restore_packs(q, shard, page, packs, plan):
         planned = plan.packets[head.ids[-1]]
         if planned.object != page["key"] or planned.first != head.first:
             continue
-        jobs = plan.jobs.get(head.lane, ())
         # Every saved suffix must be the tail of the longest one.
         same = all(p.lane == head.lane and p.kind == head.kind and p.at == head.at and p.ex == head.ex
                    and p.ids == head.ids[p.first - head.first:] for p in group)
@@ -458,13 +504,17 @@ async def _restore_packs(q, shard, page, packs, plan):
         firsts = sorted(set(planned.targets.values()))
         for low, high in zip(firsts, [*firsts[1:], n]):
             names = [name for name, first in planned.targets.items() if first <= low]
-            apart = {pos for pos in range(low, high) if head.ids[pos - head.first] in jobs} if jobs else ()
+            apart = {pos for pos in range(low, high) if plan.waiting(head.lane, head.ids[pos - head.first])}
             cuts = sorted({low, high, *apart, *(pos + 1 for pos in apart)})
             for start, end in zip(cuts, cuts[1:]):
                 marks = [(obj, slot + max(start, first) - first, end - max(start, first))
                          for _, obj, slot, first in planned.copies if max(start, first) < end]
-                segment = (head, start, end, names, marks)
+                # Only this object's copy can be marked item by item.
+                _, _, slot, first = next(c for c in planned.copies if c[1] == page["key"] and c[3] <= start)
+                segment = (head, start, end, names, marks, slot + start - first)
                 if same and owned and start not in apart:
+                    if _marked(page, segment[5], end - start):
+                        continue
                     calls.setdefault((head.lane, head.kind, head.at, tuple(names)), []).append(segment)
                 else:
                     fallback.append(segment)
@@ -482,13 +532,13 @@ async def _restore_packs(q, shard, page, packs, plan):
                 i += 1
             lane, kind, at = batch[0][0].lane, batch[0][0].kind, batch[0][0].at
             pages = {page["key"]: []}
-            for *_, marks in batch:
+            for *_, marks, _ in batch:
                 for obj, slot, length in marks:
                     pages.setdefault(obj, []).extend((slot, length))
             ids = [uid for pack, start, end, *_ in batch for uid in pack.ids[start - pack.first:end - pack.first]]
             p = dict(shard=shard, lane=lane, kind=kind, at=at, grace=q._grace, vector=len(ids),
                      frames=[[str(uuid4()), end - start] for _, start, end, *_ in batch],
-                     restore=dict(names=batch[0][3], expires=[s[0].ex for s in batch],
+                     restore=dict(token=page["recover"], names=batch[0][3], expires=[s[0].ex for s in batch],
                                   pages=[[k, plan.sizes[k], slots] for k, slots in pages.items()]))
             # A partly read packet gets a new frame holding only its unread payloads.
             bodies = [bytes.fromhex("".join(ids).replace("-", ""))]
@@ -499,22 +549,24 @@ async def _restore_packs(q, shard, page, packs, plan):
                 bodies.append(b"".join(sha256(prefix + part).digest()
                                        for pack, start, end, *_ in batch for part in pack.parts[start:end]))
                 p["digestVector"] = True
-            if await q._local(shard, "e:pack", p, *bodies, indexes=(page["index"],)) not in (1, 3):
+            if await q._local(shard, "e:pack", p, *bodies, indexes=(page["index"],)) in (1, 3):
+                for *_, marks, _ in batch:
+                    for copy in marks:
+                        _mark(page, *copy)
+            else:
                 fallback += batch
     # Declined segments go item by item, which handles existing IDs, closed lanes and other shards.
     lanes = {}
     for segment in fallback:
         lanes.setdefault(segment[0].lane, []).append(segment)
     for lane, segments in lanes.items():
-        jobs, names, items = plan.jobs.get(lane, {}), {}, []
-        for pack, start, end, dest, _ in segments:
-            # Only this object's copy can be marked here.
-            _, _, slot, first = next(c for c in plan.packets[pack.ids[-1]].copies if c[1] == page["key"] and c[3] <= start)
+        names, items = {}, []
+        for pack, start, end, dest, _, slot in segments:
             for pos in range(start, end):
                 uid = pack.ids[pos - pack.first]
-                waiting = dict.fromkeys((*dest, *jobs.pop(uid, ())))
+                waiting = dict.fromkeys((*dest, *plan.take(lane, uid)))
                 targets = [names.setdefault(name, len(names) + 1) for name in waiting]
-                items.append((uid, pack.kind, pack.at, pack.ex, pack.parts[pos], targets, slot + pos - first))
+                items.append((uid, pack.kind, pack.at, pack.ex, pack.parts[pos], targets, slot + pos - start))
         await restore_items(q, shard, lane, list(names), items, page)
 
 
@@ -583,15 +635,15 @@ class _Shard:
         self.table, self.objects, self.cursors, self.dues = {}, {}, {}, {}
         self.sources, self.names = {}, None
         self.discover = self.next_sweep = self.cleanups = self.renew_at = 0
-        self.orphaned = self.recovered = False
+        self.orphaned = False
         self.recovery = None
 
-    def _run(self, op, indexes=(), **p):
-        return self.q._local(self.shard, op, _params(shard=self.shard, **p), indexes=indexes)
+    def _run(self, op, indexes=(), bodies=(), **p):
+        return self.q._local(self.shard, op, _params(shard=self.shard, **p), *bodies, indexes=indexes)
 
-    async def renew(self):
+    async def renew(self, now=False):
         """A tick that finds nothing due sends no command. Renew the lease before it lapses."""
-        if not self.held or self.recovery or _now() < self.renew_at:
+        if not self.held or self.recovery or (not now and _now() < self.renew_at):
             return True
         granted, marker = await self._lease()
         if granted and marker == self.epoch:
@@ -631,12 +683,14 @@ class _Shard:
         self.discover = 0
         self.names = self.recovery = None
 
-    async def _lease(self, **extra):
-        granted, marker = await self._run("p:lease", token=self.token, ttl=self.s["ttl"], **extra)
+    async def _lease(self, held=True, marks=None, **extra):
+        marks = marks or {}
+        granted, marker = await self._run("p:lease", _PROGRESS, map(bytes, marks.values()), token=self.token,
+                                          ttl=self.s["ttl"], held=held, fields=[*marks], **extra)
         return granted == 1, marker.decode() if marker else False
 
     async def _acquire(self):
-        granted, marker = await self._lease()
+        granted, marker = await self._lease(held=False)
         if not granted:
             return False
         # A missing marker with saved objects means the shard lost its data.
@@ -647,34 +701,40 @@ class _Shard:
                 return True
         return await self._begin(marker)
 
-    async def _begin(self, expect):
+    async def _begin(self, expect, marks=None):
+        """With marks, this ends a recovery. The shard must still hold everything that was restored."""
         epoch = _base36(_now()).rjust(9, "0") + os.urandom(3).hex()
-        granted, marker = await self._lease(epoch=epoch, expect=expect)
+        granted, marker = await self._lease(marks=marks, epoch=epoch, expect=expect)
         if not granted or marker != epoch:
             return False
         self.held, self.epoch, self.started, self.seq = True, epoch, _now(), 0
         self.renew_at = self.started + self.s["ttl"] // 3
         # Older epochs stay until this one has saved everything old enough.
-        self.cleanups = 2 if expect or self.recovered else 0
+        self.cleanups = 2 if expect or marks else 0
         self.next_sweep = self.started + self.s["sweep"]
         return True
 
     async def _recover(self):
         # A job's subscriptions can be saved in different objects. Find every copy before restoring any.
-        ensured, plan, cached, budget = set(), _Plan(), {}, 64 * _MIB
-        started, packed, separate, single = [], [], set(), None
+        ensured, plan, packed, separate, single = set(), _Plan(), [], [], None
+        # Restoring reads an object again, unless all of them fit in memory.
+        cached, size = {}, 0
 
         def decode(data):
             return asyncio.to_thread(_object_items, data, self.q._codec.limit)
 
-        for key in self.recovery:
+        async def load(key):
+            return cached.get(key) or await _bounded(self.s["store"].get, key)
+
+        marks = dict(zip(self.recovery, await self._run("p:progress", _PROGRESS, fields=self.recovery)))
+        # Only an earlier version finishes one object before the others. Plan what it restored first.
+        finished = {key for key, state in marks.items() if state == b"+"}
+        left = [key for key in self.recovery if key not in finished]
+        for key in [*sorted(finished), *left] if left else ():
             granted, _ = await self._lease()
             if not granted:
                 return self._reset()
-            if await self._run("p:progress", _PROGRESS, field=key, start=True) == b"+":
-                continue
-            data = await _bounded(self.s["store"].get, key)
-            started.append(key)
+            data = await load(key)
             if not data:
                 continue
             try:
@@ -683,49 +743,41 @@ class _Shard:
                 # Retrying cannot repair a damaged object. Report it and restore the rest.
                 await self.q._report(_damaged(f"Skipped damaged persistence object {key}", error))
                 continue
+            plan.add(key, items, key in finished)
+            if key in finished:
+                continue
+            marks[key] = bytearray(marks[key].ljust(max(2, (plan.sizes[key] + 7) // 8), b"\0"))
             # A planned job can reach subscriptions listed only in a later object.
             await _ensure(self.q, items[0], ensured)
+            size += len(data)
             if len(self.recovery) == 1:
                 # No other subscription copy can change this object's plan.
                 single = items
-            elif len(data) <= budget:
-                budget -= len(data)
+            elif size <= _CACHE_BYTES:
                 cached[key] = data
-            plan.add(key, items)
+            else:
+                cached.clear()
             if items[2]:
                 packed.append(key)
             if items[1]:
-                separate.add(key)
-
-        async def load(key):
-            if single:
-                return single
-            data = cached.get(key) or await _bounded(self.s["store"].get, key)
-            return await decode(data) if data else ((), {}, (), 0)
-
-        def page(key):
-            return dict(index=_PROGRESS[0], key=key, size=plan.sizes[key], recover=True)
-
-        for key in packed:
-            granted, _ = await self._lease()
-            if not granted:
-                return self._reset()
-            _, _, packs, _ = await load(key)
-            if key not in separate:
-                cached.pop(key, None)
-            await _restore_packs(self.q, self.shard, page(key), packs, plan)
-        # A packet can span objects. Finish them only after every packet is back.
-        for key in started:
-            granted, _ = await self._lease()
-            if not granted:
-                return self._reset()
-            if key in separate:
-                _, lanes, _, _ = await load(key)
-                cached.pop(key, None)
-                await _restore_jobs(self.q, self.shard, page(key), lanes, plan)
-            await self._run("p:progress", _PROGRESS, field=key, finish=True)
-        self.recovery, self.recovered = None, True
-        if not await self._begin(False):
+                separate.append(key)
+        for restore, keys, part in (_restore_packs, packed, 2), (_restore_jobs, separate, 1):
+            for key in keys:
+                granted, _ = await self._lease()
+                if not granted:
+                    return self._reset()
+                items = single
+                if not items:
+                    data = await load(key)
+                    # Its jobs were planned from this object. Without it, their other copies need a new plan.
+                    if not data:
+                        return self._reset()
+                    items = await decode(data)
+                page = dict(index=_PROGRESS[0], key=key, size=plan.sizes[key], recover=self.token, marks=marks)
+                await restore(self.q, self.shard, page, items[part], plan)
+        # Finish every object at once. A job can have copies in several, and each needs the mark of the one restored.
+        self.recovery = None
+        if not await self._begin(False, marks):
             self._reset()
 
     def _schedule(self, dues):
@@ -883,6 +935,9 @@ class _Shard:
         # A delete that keeps failing must not force a full sweep on every tick.
         self.next_sweep = _now() + max(self.s["sweep"], 10 * (_now() - started))
         dead = [n for n in self.objects if n not in live]
+        # This sweep may have moved their jobs to newer objects. A recovery that began meanwhile does not know those.
+        if dead and not await self.renew(now=True):
+            return
         # A failed delete keeps the rest listed, so the next sweep retries them.
         await self._remove([self.objects[n] for n in dead])
         for n in dead:
@@ -891,9 +946,8 @@ class _Shard:
         if aged or self.orphaned:
             # Keys listed while this epoch still holds the marker cannot belong to a later epoch.
             keys = await _bounded(self.s["store"].list, self.prefix)
-            granted, marker = await self._lease()
-            if not granted or marker != self.epoch:
-                return self._reset()
+            if not await self.renew(now=True):
+                return
             mine, own = set(self.objects.values()), f"{self.prefix}{self.epoch}/"
             # Older epochs go only after this one has saved every job they hold.
             await self._remove([k for k in keys if k not in mine and (aged or k.startswith(own))])
@@ -901,8 +955,7 @@ class _Shard:
             if aged:
                 self.cleanups -= 1
                 if not self.cleanups:
-                    await self._run("p:progress", _PROGRESS, clear=True)
-                    self.recovered = False
+                    await self._run("p:progress", _PROGRESS, epoch=self.epoch, clear=True)
         self.sources.clear()
         self.names = None
 

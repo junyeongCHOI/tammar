@@ -1,5 +1,6 @@
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use std::cell::RefCell;
 use std::collections::{hash_map::Entry, BTreeMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
@@ -65,11 +66,12 @@ pub struct RestoreResult {
 
 const MIB: usize = 1 << 20;
 const OBJECT_BYTES: usize = 8 * MIB;
+const CACHE_BYTES: usize = 16 * MIB;
 const MAGIC: &[u8] = b"TAMMAR-PERSIST/1\n";
 const PROGRESS: &str = "persist:restoring";
 const NONE: u32 = u32::MAX;
 const DAY: i64 = 86_400_000;
-// Tests run a namespace's hook before each e:restore, e:pack and p:progress. An error stands in for a failed call.
+// Tests run a namespace's hook before each e:restore, e:pack, p:progress and p:lease. An error stands in for a failed call.
 #[cfg(test)]
 pub(super) type RestoreHook = Box<dyn FnMut(&str, &Value) -> Result<()> + Send>;
 #[cfg(test)]
@@ -422,6 +424,35 @@ struct Item {
     slot: Option<usize>,
 }
 type Lane = (String, Vec<String>, Vec<Item>);
+// An object whose restored items are marked in the hash `index`.
+#[derive(Clone, Copy)]
+struct Page<'a> {
+    index: &'a str,
+    key: &'a str,
+    size: usize,
+    recovery: Option<&'a Recovery<'a>>,
+}
+struct Recovery<'a> {
+    token: &'a str,
+    // A bit for each restored slot of every object, or `+` for one that an earlier version finished.
+    marks: RefCell<HashMap<&'a str, Vec<u8>>>,
+}
+impl Page<'_> {
+    fn marked(&self, slot: usize, count: usize) -> bool {
+        self.recovery.is_some_and(|r| {
+            let marks = &r.marks.borrow()[self.key];
+            (slot..slot + count).all(|i| marks.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1))
+        })
+    }
+    fn mark(&self, key: &str, slot: usize, count: usize) {
+        let Some(r) = self.recovery else { return };
+        if let Some(marks) = r.marks.borrow_mut().get_mut(key).filter(|m| *m != b"+") {
+            for i in slot..slot + count {
+                marks[i / 8] |= 1 << (i % 8);
+            }
+        }
+    }
+}
 // A lane's items and the one-based index of the subscription in its names.
 fn target<'l>(lanes: &'l mut Vec<Lane>, lane: &str, name: &str) -> (&'l mut Vec<Item>, usize) {
     let i = lanes.iter().position(|l| l.0 == lane).unwrap_or_else(|| {
@@ -559,15 +590,65 @@ fn object_items<'a>(o: &Object<'a>) -> Result<Items<'a>> {
 struct Planned {
     object: String,
     first: usize,
+    // No object restores it again.
+    finished: bool,
     targets: Vec<(String, usize)>,
     // Name, object, slot and first position of each copy.
     copies: Vec<(String, String, usize, usize)>,
 }
-// Subscriptions waiting for each separately saved job of a lane. Its first restore takes them all.
-#[derive(Default)]
+// The audience of each separately saved job of a lane. Its first restore takes every waiting subscription.
 struct Jobs {
     names: Vec<String>,
-    waiting: HashMap<Uuid, Vec<usize>>,
+    saved: HashMap<Uuid, u32>,
+    audiences: Vec<Audience>,
+}
+// The subscriptions that saved a job. Jobs with the same subscriptions share one.
+#[derive(Default)]
+struct Audience {
+    names: Vec<usize>,
+    waiting: Vec<usize>,
+    next: HashMap<(usize, bool), u32>,
+}
+impl Default for Jobs {
+    fn default() -> Self {
+        Self {
+            names: Vec::new(),
+            saved: HashMap::new(),
+            audiences: vec![Audience::default()],
+        }
+    }
+}
+impl Jobs {
+    fn join(&mut self, id: Uuid, name: usize, finished: bool) {
+        let at = self.saved.entry(id).or_default();
+        let size = self.audiences.len() as u32;
+        let audience = &mut self.audiences[*at as usize];
+        if audience.names.contains(&name) {
+            return;
+        }
+        *at = *audience.next.entry((name, finished)).or_insert(size);
+        if *at == size {
+            let mut grown = Audience {
+                names: audience.names.clone(),
+                waiting: audience.waiting.clone(),
+                next: HashMap::new(),
+            };
+            grown.names.push(name);
+            if !finished {
+                grown.waiting.push(name);
+            }
+            self.audiences.push(grown);
+        }
+    }
+    fn waiting(&self, id: &Uuid) -> &[usize] {
+        let at = self.saved.get(id).copied().unwrap_or_default();
+        &self.audiences[at as usize].waiting
+    }
+    fn take(&mut self, id: &Uuid) -> Vec<usize> {
+        let waiting = self.waiting(id).to_vec();
+        self.saved.remove(id);
+        waiting
+    }
 }
 #[derive(Default)]
 struct Plan {
@@ -576,29 +657,33 @@ struct Plan {
     jobs: HashMap<String, Jobs>,
 }
 impl Plan {
-    fn add(&mut self, key: &str, items: &Items) {
+    // With finished, an earlier version already restored everything in the object.
+    fn add(&mut self, key: &str, items: &Items, finished: bool) {
         self.sizes.insert(key.into(), items.size);
         for (lane, names, list) in &items.lanes {
             let jobs = self.jobs.entry(lane.clone()).or_default();
             let names: Vec<_> = names.iter().map(|n| position(&mut jobs.names, n)).collect();
             for item in list {
-                let waiting = jobs.waiting.entry(item.id).or_default();
-                for target in item.targets.iter().map(|t| names[t - 1]) {
-                    if !waiting.contains(&target) {
-                        waiting.push(target);
-                    }
+                for target in &item.targets {
+                    jobs.join(item.id, names[target - 1], finished);
                 }
             }
         }
         for p in &items.packs {
+            if finished {
+                let jobs = self.jobs.entry(p.lane.clone()).or_default();
+                let name = position(&mut jobs.names, &p.name);
+                p.ids.iter().for_each(|&id| jobs.join(id, name, true));
+            }
             let last = *p.ids.last().unwrap();
             let packet = self.packets.entry(last).or_insert_with(|| Planned {
                 object: key.into(),
                 first: p.first,
+                finished,
                 targets: Vec::new(),
                 copies: Vec::new(),
             });
-            if p.first < packet.first {
+            if !packet.finished && p.first < packet.first {
                 packet.object = key.into();
                 packet.first = p.first;
             }
@@ -617,6 +702,8 @@ struct Segment<'p, 'a> {
     pack: &'p Pack<'a>,
     from: usize,
     to: usize,
+    // The first slot of this object's copy.
+    slot: usize,
     names: Vec<String>,
     marks: Vec<(&'p str, usize, usize)>,
 }
@@ -674,7 +761,6 @@ struct Shard {
     next_sweep: i64,
     cleanups: u8,
     orphaned: bool,
-    recovered: bool,
     recovery: Option<Vec<String>>,
     renew_at: i64,
 }
@@ -713,11 +799,11 @@ impl Shard {
         result
     }
     // A tick that finds nothing due sends no command. Renew the lease before it lapses.
-    fn renew(&mut self, q: &DistributedQueue, s: &Settings) -> Result<bool> {
-        if !self.held || self.recovery.is_some() || now() < self.renew_at {
+    fn renew(&mut self, q: &DistributedQueue, s: &Settings, force: bool) -> Result<bool> {
+        if !self.held || self.recovery.is_some() || !force && now() < self.renew_at {
             return Ok(true);
         }
-        let (granted, marker) = self.lease(q, s, json!({}))?;
+        let (granted, marker) = self.lease(q, s, json!({"held":true}), &[])?;
         if granted && marker.as_deref() == Some(self.epoch.as_str()) {
             self.renew_at = now() + s.ttl / 3;
         } else {
@@ -732,7 +818,7 @@ impl Shard {
         sweep: bool,
         notes: &mut Vec<String>,
     ) -> Result<()> {
-        if !self.renew(q, s)? {
+        if !self.renew(q, s, false)? {
             return Ok(());
         }
         let now = now();
@@ -770,13 +856,17 @@ impl Shard {
         &self,
         q: &DistributedQueue,
         s: &Settings,
-        extra: Value,
+        mut p: Value,
+        marks: &[&[u8]],
     ) -> Result<(bool, Option<String>)> {
-        let mut p = json!({"token":self.token,"ttl":s.ttl});
-        p.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().cloned().unwrap_or_default());
-        let mut r = rows(self.run(q, "p:lease", p)?)?;
+        p["token"] = json!(self.token);
+        p["ttl"] = json!(s.ttl);
+        #[cfg(test)]
+        hook(&q.0.t.name, "p:lease", &p)?;
+        let reply = q
+            .node(self.shard)?
+            .execute("p:lease", p, marks, &[PROGRESS])?;
+        let mut r = rows(reply)?;
         let granted = matches!(r.first(), Some(Reply::Int(1)));
         let marker = match take(&mut r, 1) {
             Reply::BulkString(b) => Some(String::from_utf8(b)?),
@@ -785,7 +875,7 @@ impl Shard {
         Ok((granted, marker))
     }
     fn acquire(&mut self, q: &DistributedQueue, s: &Settings) -> Result<bool> {
-        let (granted, marker) = self.lease(q, s, json!({}))?;
+        let (granted, marker) = self.lease(q, s, json!({}), &[])?;
         if !granted {
             return Ok(false);
         }
@@ -798,13 +888,15 @@ impl Shard {
                 return Ok(true);
             }
         }
-        self.begin(q, s, marker)
+        self.begin(q, s, marker, None)
     }
+    // With marks, this ends a recovery. The shard must still hold everything that was restored.
     fn begin(
         &mut self,
         q: &DistributedQueue,
         s: &Settings,
         expect: Option<String>,
+        marks: Option<&HashMap<&str, Vec<u8>>>,
     ) -> Result<bool> {
         let r = Uuid::new_v4();
         let r = r.as_bytes();
@@ -815,11 +907,14 @@ impl Shard {
             r[1],
             r[2]
         );
-        let (granted, marker) = self.lease(
-            q,
-            s,
-            json!({"epoch":epoch,"expect":expect.as_deref().map_or(json!(false), |m| json!(m))}),
-        )?;
+        let (fields, maps): (Vec<&str>, Vec<&[u8]>) = marks
+            .into_iter()
+            .flatten()
+            .map(|(key, map)| (*key, map.as_slice()))
+            .unzip();
+        let expected = expect.as_deref().map_or(json!(false), |m| json!(m));
+        let p = json!({"held":true,"epoch":epoch,"expect":expected,"fields":fields});
+        let (granted, marker) = self.lease(q, s, p, &maps)?;
         if !granted || marker.as_deref() != Some(epoch.as_str()) {
             return Ok(false);
         }
@@ -829,7 +924,7 @@ impl Shard {
         self.seq = 0;
         self.renew_at = self.started + s.ttl / 3;
         // Older epochs stay until this one has saved everything old enough.
-        self.cleanups = if expect.is_some() || self.recovered {
+        self.cleanups = if expect.is_some() || marks.is_some() {
             2
         } else {
             0
@@ -847,18 +942,25 @@ impl Shard {
         let mut ensured = HashSet::new();
         // A job's subscriptions can be saved in different objects. Find every copy before restoring any.
         let mut plan = Plan::default();
-        let (mut started, mut packed, mut separate) = (Vec::new(), Vec::new(), HashSet::new());
-        let (mut cached, mut budget) = (HashMap::new(), 64 * MIB);
-        for key in &keys {
-            if !self.lease(q, s, json!({}))?.0 {
+        let (mut packed, mut separate) = (Vec::new(), Vec::new());
+        // Restoring reads an object again, unless all of them fit in memory.
+        let (mut cached, mut size) = (HashMap::new(), 0);
+        let states = rows(self.progress(q, json!({"fields":keys}))?)?;
+        let states: Vec<_> = states.into_iter().map(bytes).collect::<Result<_>>()?;
+        let mut marks: HashMap<_, _> = keys.iter().map(String::as_str).zip(states).collect();
+        // Only an earlier version finishes one object before the others. Plan what it restored first.
+        let (mut order, left): (Vec<_>, Vec<_>) = keys
+            .iter()
+            .map(|key| (key.as_str(), marks[key.as_str()] == b"+"))
+            .partition(|(_, finished)| *finished);
+        if left.is_empty() {
+            order.clear();
+        }
+        for (key, finished) in order.into_iter().chain(left) {
+            if !self.lease(q, s, json!({"held":true}), &[])?.0 {
                 self.reset();
                 return Ok(());
             }
-            let state = self.progress(q, json!({"field":key,"start":true}))?;
-            if matches!(state, Reply::BulkString(b) if b == b"+") {
-                continue;
-            }
-            started.push(key);
             let Some(data) = s.store.get(key)? else {
                 continue;
             };
@@ -870,55 +972,69 @@ impl Shard {
                     continue;
                 }
             };
+            plan.add(key, &items, finished);
+            if finished {
+                continue;
+            }
+            let map = marks.get_mut(key).unwrap();
+            map.resize(map.len().max(2).max(items.size.div_ceil(8)), 0);
             // A planned job can reach subscriptions listed only in a later object.
             q.ensure_subscriptions(&o.sources, &mut ensured)?;
-            plan.add(key, &items);
             if !items.packs.is_empty() {
                 packed.push(key);
             }
             if !items.lanes.is_empty() {
-                separate.insert(key);
+                separate.push(key);
             }
-            if data.len() <= budget {
-                budget -= data.len();
+            size += data.len();
+            if size <= CACHE_BYTES {
                 cached.insert(key, data);
-            }
-        }
-        let mut load = |key: &String, last: bool| {
-            let data = if last {
-                cached.remove(key)
             } else {
-                cached.get(key).cloned()
-            };
-            data.map_or_else(|| s.store.get(key), |data| Ok(Some(data)))
+                cached.clear();
+            }
+        }
+        let token = self.token.clone();
+        let recovery = Recovery {
+            token: &token,
+            marks: RefCell::new(marks),
         };
-        for key in packed {
-            if !self.lease(q, s, json!({}))?.0 {
+        let packed = packed.into_iter().map(|key| (key, true));
+        for (key, packs) in packed.chain(separate.into_iter().map(|key| (key, false))) {
+            if !self.lease(q, s, json!({"held":true}), &[])?.0 {
                 self.reset();
                 return Ok(());
             }
-            if let Some(data) = load(key, !separate.contains(key))? {
-                let packs = object_items(&decode(&data)?)?.packs;
-                q.restore_packs(self.shard, key, &packs, &mut plan)?;
+            let read;
+            let data = match cached.get(key) {
+                Some(data) => data,
+                None => match s.store.get(key)? {
+                    Some(data) => {
+                        read = data;
+                        &read
+                    }
+                    // Its jobs were planned from this object. Without it, their other copies need a new plan.
+                    None => {
+                        self.reset();
+                        return Ok(());
+                    }
+                },
+            };
+            let items = object_items(&decode(data)?)?;
+            let page = Page {
+                index: PROGRESS,
+                key,
+                size: items.size,
+                recovery: Some(&recovery),
+            };
+            if packs {
+                q.restore_packs(self.shard, page, &items.packs, &mut plan)?;
+            } else {
+                q.restore_jobs(self.shard, page, items.lanes, &mut plan)?;
             }
         }
-        // A packet can span objects. Finish them only after every packet is back.
-        for key in started {
-            if !self.lease(q, s, json!({}))?.0 {
-                self.reset();
-                return Ok(());
-            }
-            if separate.contains(key) {
-                if let Some(data) = load(key, true)? {
-                    let lanes = object_items(&decode(&data)?)?.lanes;
-                    q.restore_jobs(self.shard, key, lanes, &mut plan)?;
-                }
-            }
-            self.progress(q, json!({"field":key,"finish":true}))?;
-        }
+        // Finish every object at once. A job can have copies in several, and each still needs the mark of the one restored.
         self.recovery = None;
-        self.recovered = true;
-        if !self.begin(q, s, None)? {
+        if !self.begin(q, s, None, Some(&recovery.marks.borrow()))? {
             self.reset();
         }
         Ok(())
@@ -1229,6 +1345,10 @@ impl Shard {
             .map(|(&n, k)| (n, k.clone()))
             .unzip();
         if !keys.is_empty() {
+            // This sweep may have moved their jobs to newer objects. A recovery that began meanwhile does not know those.
+            if !self.renew(q, s, true)? {
+                return Ok(());
+            }
             s.store.delete_many(&keys)?;
         }
         for n in dead {
@@ -1238,9 +1358,7 @@ impl Shard {
         if aged || self.orphaned {
             // Keys listed while this epoch still holds the marker cannot belong to a later epoch.
             let keys = s.store.list(&self.prefix)?;
-            let (granted, marker) = self.lease(q, s, json!({}))?;
-            if !granted || marker.as_deref() != Some(self.epoch.as_str()) {
-                self.reset();
+            if !self.renew(q, s, true)? {
                 return Ok(());
             }
             let mine: HashSet<&String> = self.objects.values().collect();
@@ -1257,8 +1375,7 @@ impl Shard {
             if aged {
                 self.cleanups -= 1;
                 if self.cleanups == 0 {
-                    self.progress(q, json!({"clear":true}))?;
-                    self.recovered = false;
+                    self.progress(q, json!({"clear":true,"epoch":self.epoch}))?;
                 }
             }
         }
@@ -1395,7 +1512,7 @@ impl DistributedQueue {
         }
         // A long step on one shard must not let the others lapse.
         for i in &assigned {
-            if let Some(Err(e)) = shards.get_mut(i).map(|s| s.renew(self, &w.settings)) {
+            if let Some(Err(e)) = shards.get_mut(i).map(|s| s.renew(self, &w.settings, false)) {
                 first.get_or_insert(e);
             }
         }
@@ -1481,7 +1598,12 @@ impl DistributedQueue {
                     .map(|wire| page_items(&wire, lane, name));
                 match read {
                     Some(Ok((items, size))) => {
-                        let page_ref = Some((restoring.as_str(), page.as_str(), size));
+                        let page_ref = Some(Page {
+                            index: &restoring,
+                            key: &page,
+                            size,
+                            recovery: None,
+                        });
                         let names = [name.to_string()];
                         for s in self
                             .restore_items(shard, lane, &names, &items, page_ref, Some(&mut front))?
@@ -1515,16 +1637,15 @@ impl DistributedQueue {
     fn restore_jobs(
         &self,
         shard: usize,
-        key: &str,
+        page: Page,
         lanes: Vec<Lane>,
         plan: &mut Plan,
     ) -> Result<()> {
-        let page = (PROGRESS, key, plan.sizes[key]);
         for (lane, _, mut items) in lanes {
             let jobs = plan.jobs.get_mut(&lane).ok_or(INVALID)?;
             items.retain_mut(|item| {
-                let waiting = jobs.waiting.remove(&item.id);
-                waiting.map(|targets| item.targets = targets).is_some()
+                item.targets = jobs.take(&item.id);
+                !item.targets.is_empty()
             });
             self.restore_items(shard, &lane, &jobs.names, &items, Some(page), None)?;
         }
@@ -1536,7 +1657,7 @@ impl DistributedQueue {
     fn restore_packs(
         &self,
         shard: usize,
-        key: &str,
+        page: Page,
         packs: &[Pack],
         plan: &mut Plan,
     ) -> Result<()> {
@@ -1559,10 +1680,10 @@ impl DistributedQueue {
             group.sort_by_key(|p| p.first);
             let (head, n) = (group[0], group[0].parts.len());
             let planned = packets.get(head.ids.last().unwrap()).ok_or(INVALID)?;
-            if planned.object != key || planned.first != head.first {
+            if planned.finished || planned.object != page.key || planned.first != head.first {
                 continue;
             }
-            let waiting = jobs.get(&head.lane).map(|jobs| &jobs.waiting);
+            let jobs = jobs.get(&head.lane);
             // Every saved suffix must be the tail of the longest one.
             let same = group.iter().all(|p| {
                 (&p.lane, &p.kind, p.at, p.ex) == (&head.lane, &head.kind, head.at, head.ex)
@@ -1581,6 +1702,13 @@ impl DistributedQueue {
                     .map(|t| t.0.clone())
                     .collect();
                 let mut add = |from: usize, to: usize, pack: bool| {
+                    // Only this object's copy can be marked item by item.
+                    let own = |c: &&(String, String, usize, usize)| c.1 == page.key && c.3 <= from;
+                    let slot = planned.copies.iter().find(own).map(|c| c.2 + from - c.3);
+                    let slot = slot.ok_or(INVALID)?;
+                    if pack && page.marked(slot, to - from) {
+                        return Ok(());
+                    }
                     let marks = planned
                         .copies
                         .iter()
@@ -1593,12 +1721,13 @@ impl DistributedQueue {
                         pack: head,
                         from,
                         to,
+                        slot,
                         names: names.clone(),
                         marks: marks.collect(),
                     };
                     if !pack {
                         fallback.push(segment);
-                        return;
+                        return Ok(());
                     }
                     let call = (&head.lane, &head.kind, head.at, names.clone());
                     let i = *by_call.entry(call).or_insert_with(|| {
@@ -1606,19 +1735,21 @@ impl DistributedQueue {
                         calls.len() - 1
                     });
                     calls[i].push(segment);
+                    Result::Ok(())
                 };
                 let mut start = from;
                 for pos in from..to {
-                    if waiting.is_some_and(|w| w.contains_key(&head.ids[pos - head.first])) {
+                    let id = &head.ids[pos - head.first];
+                    if jobs.is_some_and(|jobs| !jobs.waiting(id).is_empty()) {
                         if start < pos {
-                            add(start, pos, same && owned);
+                            add(start, pos, same && owned)?;
                         }
-                        add(pos, pos + 1, false);
+                        add(pos, pos + 1, false)?;
                         start = pos + 1;
                     }
                 }
                 if start < to {
-                    add(start, to, same && owned);
+                    add(start, to, same && owned)?;
                 }
             }
         }
@@ -1635,7 +1766,7 @@ impl DistributedQueue {
                     k += 1;
                 }
                 let batch: Vec<Segment> = segments.drain(..k).collect();
-                if !self.restore_packets(shard, key, &batch, sizes)? {
+                if !self.restore_packets(shard, page, &batch, sizes)? {
                     fallback.extend(batch);
                 }
             }
@@ -1644,10 +1775,6 @@ impl DistributedQueue {
         let mut lanes: HashMap<&str, Vec<Item>> = HashMap::new();
         for s in &fallback {
             let p = s.pack;
-            // Only this object's copy can be marked here.
-            let copies = &packets[p.ids.last().unwrap()].copies;
-            let copy = copies.iter().find(|c| c.1 == key && c.3 <= s.from);
-            let copy = copy.ok_or(INVALID)?;
             let jobs = jobs.entry(p.lane.clone()).or_default();
             let names: Vec<_> = s
                 .names
@@ -1657,7 +1784,7 @@ impl DistributedQueue {
             let items = lanes.entry(&p.lane).or_default();
             for pos in s.from..s.to {
                 let id = p.ids[pos - p.first];
-                let mut targets = jobs.waiting.remove(&id).unwrap_or_default();
+                let mut targets = jobs.take(&id);
                 targets.retain(|target| !names.contains(target));
                 targets.extend(&names);
                 items.push(Item {
@@ -1667,11 +1794,10 @@ impl DistributedQueue {
                     ex: p.ex,
                     payload: p.parts[pos].clone(),
                     targets,
-                    slot: Some(copy.2 + pos - copy.3),
+                    slot: Some(s.slot + pos - s.from),
                 });
             }
         }
-        let page = (PROGRESS, key, sizes[key]);
         for (lane, items) in &lanes {
             self.restore_items(shard, lane, &jobs[*lane].names, items, Some(page), None)?;
         }
@@ -1681,7 +1807,7 @@ impl DistributedQueue {
     fn restore_packets(
         &self,
         shard: usize,
-        key: &str,
+        page: Page,
         batch: &[Segment],
         sizes: &HashMap<String, usize>,
     ) -> Result<bool> {
@@ -1690,7 +1816,7 @@ impl DistributedQueue {
         let (mut ids, mut digests, mut frames, mut expires) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut bodies: Vec<std::borrow::Cow<[u8]>> = Vec::new();
-        let mut pages: Vec<(&str, Vec<usize>)> = vec![(key, Vec::new())];
+        let mut pages: Vec<(&str, Vec<usize>)> = vec![(page.key, Vec::new())];
         for s in batch {
             let p = s.pack;
             let events: Vec<Event> = (s.from..s.to)
@@ -1728,7 +1854,7 @@ impl DistributedQueue {
             .collect();
         let head = batch[0].pack;
         let mut p = json!({"lane":head.lane,"kind":head.kind,"at":time(head.at),"vector":ids.len() / 16,
-            "frames":frames,"restore":{"names":batch[0].names,"expires":expires,"pages":pages}});
+            "frames":frames,"restore":{"token":page.recovery.map(|r| r.token),"names":batch[0].names,"expires":expires,"pages":pages}});
         let mut all: Vec<&[u8]> = vec![&ids];
         all.extend(bodies.iter().map(|b| &b[..]));
         if signed {
@@ -1737,10 +1863,16 @@ impl DistributedQueue {
         }
         #[cfg(test)]
         hook(&self.0.t.name, "e:pack", &p)?;
-        Ok(matches!(
+        let done = matches!(
             q.execute("e:pack", p, &all, &[PROGRESS])?,
             Reply::Int(1 | 3)
-        ))
+        );
+        if done {
+            for &(object, start, count) in batch.iter().flat_map(|s| &s.marks) {
+                page.mark(object, start, count);
+            }
+        }
+        Ok(done)
     }
     // Recreate missing subscriptions from the saved rows, once per recovery. Existing ones stay.
     fn ensure_subscriptions(&self, sources: &[Value], ensured: &mut HashSet<String>) -> Result<()> {
@@ -1773,19 +1905,22 @@ impl DistributedQueue {
     }
     /// Restore jobs under their original IDs. With a page, each item applies once.
     /// Statuses: 0 present, 1 restored, 2 busy, 3 no subscription, 4 expired, 5 conflicting ID, 6 lane closed.
-    /// None means the page is already finished.
+    /// None means the page is already finished, or that a recovery lost its shard.
     fn restore_items(
         &self,
         shard: usize,
         lane: &str,
         names: &[String],
         items: &[Item],
-        page: Option<(&str, &str, usize)>,
+        page: Option<Page>,
         mut front: Option<&mut Option<i64>>,
     ) -> Result<Option<Vec<i64>>> {
         let n = self.n();
         let mut batches: Vec<(usize, Vec<usize>)> = Vec::new();
         for (i, item) in items.iter().enumerate() {
+            if page.is_some_and(|p| item.slot.is_some_and(|slot| p.marked(slot, 1))) {
+                continue;
+            }
             let to = if n > 1 { owner(item.id, n) } else { shard };
             match batches.iter_mut().find(|b| b.0 == to) {
                 Some(b) => b.1.push(i),
@@ -1840,12 +1975,15 @@ impl DistributedQueue {
                     p["due"] = json!(due);
                 }
                 // In recovery a completed ID counts as present, so two epochs never run it twice.
-                if page.is_some_and(|p| p.0 == PROGRESS) {
-                    p["recover"] = json!(true);
+                if let Some(r) = page.and_then(|p| p.recovery) {
+                    p["recover"] = json!(r.token);
                 }
                 let mut indexes: &[&str] = &[];
                 let held;
-                if let Some((index, key, size)) = local {
+                if let Some(Page {
+                    index, key, size, ..
+                }) = local
+                {
                     p["page"] = json!(key);
                     p["size"] = json!(size);
                     held = [index];
@@ -1867,7 +2005,11 @@ impl DistributedQueue {
                     let Reply::Int(s) = s else {
                         return Err(INVALID.into());
                     };
-                    statuses[list[batch + j]] = s;
+                    let i = list[batch + j];
+                    statuses[i] = s;
+                    if let (Some(page), Some(slot), true) = (local, items[i].slot, s != 2) {
+                        page.mark(page.key, slot, 1);
+                    }
                 }
             }
         }

@@ -1937,3 +1937,28 @@ fn one_timer_sweep_clears_every_due_policy_however_many_others_are_idle() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn clients_that_make_the_same_edits_together_all_succeed() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let name = format!("edits{}", Uuid::new_v4().simple());
+    let options = json!({"shards":[url,url],"namespace":name,"maintenanceIntervalMs":0});
+    let clients: Vec<_> = (0..3)
+        .map(|_| DistributedQueue::open(options.clone()))
+        .collect::<Result<_>>()?;
+    let edit = |q: &DistributedQueue| -> Result<()> {
+        for lane in 1..=100 {
+            q.create_consumer_group(lane, "g", &ConsumerOptions::default())?;
+        }
+        Ok(())
+    };
+    thread::scope(|s| {
+        let edits: Vec<_> = clients.iter().map(|q| s.spawn(move || edit(q))).collect();
+        edits
+            .into_iter()
+            .try_for_each(|edits| edits.join().unwrap())
+    })?;
+    clients.into_iter().try_for_each(DistributedQueue::close)
+}

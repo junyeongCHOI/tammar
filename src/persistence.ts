@@ -2,14 +2,13 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ArchiveIntegrityError, readS3Bytes, S3ArchiveSink,
-  type ArchiveReceipt, type ArchiveSink, type ArchiveSource } from './archive.js';
+  type ArchiveReceipt, type ArchiveSink } from './archive.js';
 import { ArchivePageLimitError, decodeArchivePage } from './archive-format.js';
-import { byteaArray, unpackBodies, unpackIds } from './arrays.js';
+import { byteaArray, countBodies, packIds, unpackBodies, unpackIds, uuidWords } from './arrays.js';
 import { eventSignature, PayloadCodec } from './codec.js';
 import { consumerArgs } from './events.js';
 import { native } from './native.js';
 import { SHA256_SIZE } from './signatures.js';
-import { records } from './retention-data.js';
 import { owner } from './shard-data.js';
 
 type Run = (op: string, params: object, bodies?: Buffer[], indexes?: string[]) => Promise<any>;
@@ -45,6 +44,8 @@ const MIB = 1024 * 1024;
 const OBJECT_BYTES = 8 * MIB;
 const SCAN_ENTRIES = 1024;
 const S3_READS = 4;
+// Recovery reads an object once to plan and again to restore it, unless all of them fit in memory in between.
+const CACHE_BYTES = 16 * MIB;
 const S3_DELETE_LIMIT = 1000;
 // XML 1.0 excludes these characters. Unicode mode accepts paired surrogates.
 const INVALID_XML = /[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/u;
@@ -382,22 +383,101 @@ function encodeObject(shard: number, sources: Source[], draft: Draft) {
   return Buffer.concat([MAGIC, size, header, ...draft.bodies]);
 }
 
-function decodeObject(bytes: Uint8Array) {
+interface Pack {
+  lane: string; name: string; body: number; raw: Buffer; first: number; count: number; ids: Buffer;
+  at: number | false; ex: number | false; kind: string; slot: number;
+}
+
+interface SavedObject {
+  sources: Source[];
+  bodies: Buffer[];
+  /** The separately saved jobs as JSON rows. */
+  entries: Buffer;
+  /** Frames stay packed. Each holds the unread suffix of one subscription's packet. */
+  packs: Pack[];
+  /** Slots that the frames take after those of the entries. */
+  packed: number;
+}
+
+function decodeObject(bytes: Uint8Array): SavedObject {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (data.length < MAGIC.length + 4 || !data.subarray(0, MAGIC.length).equals(MAGIC))
     throw new Error('Invalid persistence object');
   const start = MAGIC.length + 4;
   const end = start + data.readUInt32BE(MAGIC.length);
-  const header = JSON.parse(data.toString('utf8', start, end));
+  const header = data.subarray(start, end);
+  // Every SDK writes these keys in this order without spaces. Quotes inside a string are escaped.
+  const from = header.indexOf('"entries":[') + 11, to = header.indexOf('],"frames":[', from);
+  if (from < 11 || to < 0) throw new Error('Invalid persistence object');
+  const { sources, sizes, frames } = JSON.parse(header.toString('utf8', 0, from) + header.toString('utf8', to));
   const bodies: Buffer[] = [];
   let at = end;
-  for (const n of header.sizes) {
+  for (const n of sizes) {
     bodies.push(data.subarray(at, at += n));
   }
-  if (at !== data.length || !Array.isArray(header.sources) || !Array.isArray(header.entries) || !Array.isArray(header.frames))
+  if (at !== data.length || !Array.isArray(sources) || !Array.isArray(frames))
     throw new Error('Invalid persistence object');
-  return { sources: header.sources as Source[], entries: header.entries as [unknown[], number, number][], bodies,
-    frames: header.frames as [number, number, number, number, number, number | false, number | false, boolean, string][] };
+  const packs: Pack[] = [], lists = new Map<number, Buffer>();
+  let packed = 0;
+  for (const [body, source, list, w, first, at, ex, , kind] of frames) {
+    const raw = bodies[body - 1], count = bodies[list - 1]?.length / w;
+    if (!raw || (w !== 16 && w !== 36) || !Number.isInteger(count) || count < 1 || !Number.isInteger(first) || first < 0 ||
+        first + count > 64 || typeof kind !== 'string') throw new Error('Invalid persistence object');
+    let ids = lists.get(list);
+    if (!ids) lists.set(list, ids = w === 16 ? bodies[list - 1] : packIds(idList(bodies[list - 1].toString('latin1'))));
+    const s = sources[source - 1];
+    if (s) packs.push({ lane: s[0], name: s[1], body, raw, first, count, ids, at, ex, kind, slot: packed });
+    packed += count;
+  }
+  return { sources, bodies, entries: header.subarray(from, to), packs, packed };
+}
+
+function idList(text: string) {
+  return Array.from({ length: text.length / 36 }, (_, i) => text.slice(36 * i, 36 * i + 36));
+}
+
+// A large object can hold tens of thousands of entries. Parse them in parts, so only a few exist at a time.
+function* entryRows(text: Buffer): Generator<[unknown[], number, number]> {
+  let from = 0, depth = 0, quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === 34) quoted = !quoted;
+    else if (quoted) i += +(c === 92);
+    else if (c === 91) depth++;
+    else if (c === 93) depth--;
+    else if (c === 44 && !depth && i - from >= 65536) {
+      yield* JSON.parse('[' + text.toString('utf8', from, i) + ']');
+      from = i + 1;
+    }
+  }
+  yield* JSON.parse('[' + text.toString('utf8', from) + ']');
+}
+
+/** Decode the separately saved jobs one at a time, with undefined for one whose subscription is unknown. */
+function* savedJobs(ctx: RestoreContext, { sources, entries, bodies }: SavedObject) {
+  const codec = new PayloadCodec(), decoder = ctx.decoder ?? ctx.encoder ?? codec;
+  const frames = new Map<number, Buffer[]>();
+  let slot = 0;
+  for (const [[id, type, at, expires, , , , , encoded, pos], body, number] of entryRows(entries)) {
+    const source = sources[number - 1];
+    let payload: Buffer | undefined = bodies[body - 1];
+    if (typeof id !== 'string' || !UUID.test(id) || source === undefined || !payload) throw new Error('Invalid persistence object');
+    if (pos !== false) {
+      let parts = frames.get(body);
+      if (!parts) {
+        parts = unpackBodies(codec.decodeFrame(payload), true);
+        // Neighbors usually share a frame.
+        if (frames.size === 16) frames.delete(frames.keys().next().value!);
+        frames.set(body, parts);
+      }
+      payload = parts[pos as number];
+      if (!payload) throw new Error('Invalid persistence object');
+    } else if (encoded) payload = decoder.decode(payload);
+    const item: RestoreItem | undefined = source && typeof type === 'string'
+      ? { id, type, at: time(at), expires: time(expires), payload, targets: [], slot } : undefined;
+    yield { number, lane: source?.[0] ?? '', item };
+    slot++;
+  }
 }
 
 export interface RestoreContext {
@@ -422,6 +502,31 @@ export interface RestoreItem {
   slot?: number;
 }
 
+interface RestorePage {
+  index: string;
+  key: string;
+  size: number;
+  /** The lease token of a recovery. */
+  recover?: string;
+  /** During a recovery, a bit for each restored slot of every object. */
+  marks?: Map<string, Buffer>;
+}
+
+function isMarked({ key, marks }: RestorePage, slot: number, count: number) {
+  const map = marks?.get(key);
+  if (!map) return false;
+  for (let i = slot; i < slot + count; i++) if (!(map[i >> 3] & 1 << (i & 7))) return false;
+  return true;
+}
+
+function mark({ marks }: RestorePage, key: string, slot: number, count: number) {
+  const map = marks?.get(key);
+  // An object that an earlier version finished takes no marks.
+  if (map && !isFinished(map)) for (let i = slot; i < slot + count; i++) map[i >> 3] |= 1 << (i & 7);
+}
+
+const isFinished = (map: Buffer) => map.length === 1 && map[0] === 0x2b; // '+'
+
 function time(value: unknown): number | false {
   if (typeof value === 'number' && Number.isSafeInteger(value)) return value;
   const ms = typeof value === 'string' ? Date.parse(value) : NaN;
@@ -431,13 +536,14 @@ function time(value: unknown): number | false {
 /**
  * Restore jobs under their original IDs. With a page, each item applies once.
  * Statuses: 0 present, 1 restored, 2 busy, 3 no subscription, 4 expired, 5 conflicting ID, 6 lane closed.
- * Undefined means the page is already finished.
+ * Undefined means the page is already finished, or that a recovery lost its shard.
  */
 export async function restoreItems(ctx: RestoreContext, shard: number, lane: string, names: string[],
-  items: RestoreItem[], page?: { index: string; key: string; size: number; recover?: boolean }, front?: { due?: number }) {
+  items: RestoreItem[], page?: RestorePage, front?: { due?: number }) {
   const statuses: number[] = [];
   const batches = new Map<number, number[]>();
   for (let i = 0; i < items.length; i++) {
+    if (page && isMarked(page, items[i].slot!, 1)) continue;
     const to = ctx.shardCount > 1 ? owner(items[i].id, ctx.shardCount) : shard;
     let list = batches.get(to);
     if (!list) batches.set(to, list = []);
@@ -468,7 +574,11 @@ export async function restoreItems(ctx: RestoreContext, shard: number, lane: str
       if (!reply.length) return undefined;
       const due = reply.pop();
       if (front && typeof due === 'number') front.due = due;
-      for (let j = 0; j < reply.length; j++) statuses[indexes[batch + j]] = reply[j]!;
+      for (let j = 0; j < reply.length; j++) {
+        const i = indexes[batch + j];
+        statuses[i] = reply[j]!;
+        if (local && reply[j] !== 2) mark(page, page.key, items[i].slot!, 1);
+      }
     }
   }
   return statuses;
@@ -496,154 +606,283 @@ async function ensureSubscriptions(run: Run, sources: Source[], ensured: Set<str
   }
 }
 
-// Decode a saved object into items per lane. Throws when any part is damaged.
-interface Pack {
-  lane: string; name: string; body: number; raw: Buffer; plain: Buffer; parts: Buffer[]; first: number; ids: string[];
-  at: number | false; ex: number | false; kind: string; slot: number;
+/** Check that every payload decodes. Returns the four ID words and the source of each separately saved job. */
+function checkObject(ctx: RestoreContext, object: SavedObject) {
+  const counts = new Map<number, number>();
+  const codec = new PayloadCodec();
+  for (const { body, raw, first, count } of object.packs) {
+    let n = counts.get(body);
+    if (!n) counts.set(body, n = countBodies(codec.decodeFrame(raw)));
+    if (first + count !== n) throw new Error('Invalid persistence object');
+  }
+  let jobs = new Uint32Array(5 * 1024), size = 0;
+  for (const { number, item } of savedJobs(ctx, object)) {
+    if (5 * size === jobs.length) {
+      const all = new Uint32Array(2 * jobs.length);
+      all.set(jobs);
+      jobs = all;
+    }
+    // A skipped job still takes a slot.
+    if (item) {
+      textKey(item.id, number);
+      jobs.set(key, 5 * size);
+    }
+    size++;
+  }
+  return jobs.subarray(0, 5 * size);
 }
 
-function objectItems(namespace: string, decoder: PayloadCodec | undefined, bytes: Uint8Array) {
-  const { sources, entries, bodies, frames } = decodeObject(bytes);
-  const archived: ArchiveSource[] = sources.map(s => ({ kind: 'group', namespace, queue: s?.[0] ?? '', group: s?.[1] ?? '' }));
-  const frame = new PayloadCodec();
-  const lanes = new Map<string, { names: string[]; items: RestoreItem[] }>();
-  let slot = 0;
-  for (const record of records({ sources: archived }, [null, entries, bodies], frame, decoder ?? frame)) {
-    const source = record.source!;
-    const m = record.metadata ?? {};
-    if (!UUID.test(record.id)) throw new Error('Invalid job ID');
-    if (source.queue && typeof m.type === 'string') {
-      let lane = lanes.get(source.queue);
-      if (!lane) lanes.set(source.queue, lane = { names: [], items: [] });
-      let target = lane.names.indexOf(source.group!) + 1;
-      if (!target) target = lane.names.push(source.group!);
-      lane.items.push({ id: record.id, type: m.type, at: time(m.scheduledAt), expires: time(m.expiresAt),
-        payload: record.payload, targets: [target], slot });
-    }
-    slot++;
-  }
-  // Frames stay packed. Each holds the unread suffix of one subscription's packet.
-  const packs: Pack[] = [], parts = new Map<number, { plain: Buffer; parts: Buffer[] }>();
-  const lists = new Map<Buffer, string[]>();
-  for (const [body, source, list, w, first, at, ex, , kind] of frames) {
-    const ids = bodies[list - 1], raw = bodies[body - 1];
-    const n = ids && (w === 16 || w === 36) ? ids.length / w : 0;
-    if (!raw || !Number.isInteger(n) || n < 1 || !Number.isInteger(first) || first < 0 || first + n > 64)
-      throw new Error('Invalid persistence object');
-    let decoded = parts.get(body);
-    if (!decoded) {
-      const plain = frame.decodeFrame(raw);
-      // Only restore sees these views, and already holds the complete object.
-      parts.set(body, decoded = { plain, parts: unpackBodies(plain) });
-    }
-    if (first + n !== decoded.parts.length || typeof kind !== 'string')
-      throw new Error('Invalid persistence object');
-    let list2 = lists.get(ids);
-    if (!list2 || list2.length !== n) {
-      const text = w === 16 ? unpackIds(ids) : ids.toString('latin1');
-      list2 = [];
-      for (let k = 0; k < n; k++) {
-        const id = text.slice(k * 36, k * 36 + 36);
-        if (w === 36 && !UUID.test(id)) throw new Error('Invalid job ID');
-        list2.push(id);
-      }
-      lists.set(ids, list2);
-    }
-    const s = sources[source - 1];
-    if (s) packs.push({ lane: s[0], name: s[1], body, raw, plain: decoded.plain, parts: decoded.parts, first, ids: list2, at, ex, kind, slot });
-    slot += n;
-  }
-  return { sources, lanes, packs, size: slot };
+// The ID that IdMap reads and writes: its four words and a scope.
+const key = new Uint32Array(5);
+const KEY_WORDS = 6;
+const BLOCK = 8192;
+
+function textKey(id: string, scope: number) {
+  uuidWords(id, key);
+  key[4] = scope;
 }
+
+function rawKey(ids: Buffer, i: number, scope: number) {
+  for (let j = 0; j < 4; j++) key[j] = ids.readUInt32BE(16 * i + 4 * j);
+  key[4] = scope;
+}
+
+function keyHash(words: Uint32Array, at: number) {
+  let h = 0;
+  for (let i = at; i < at + 5; i++) {
+    h = Math.imul(h ^ words[i], 0x5bd1e995);
+    h ^= h >>> 15;
+  }
+  return h;
+}
+
+/** Integers by scoped ID, for a shard with millions of waiting jobs. An entry takes about 30 bytes. */
+class IdMap {
+  // Each entry holds a key and its value. Growing copies only the index.
+  private readonly blocks: Uint32Array[] = [];
+  private index = new Uint32Array(1024);
+  private size = 0;
+
+  private find() {
+    const { blocks, index } = this, mask = index.length - 1;
+    for (let i = keyHash(key, 0) & mask; ; i = (i + 1) & mask) {
+      const n = index[i] - 1;
+      if (n < 0) return i;
+      const block = blocks[Math.floor(n / BLOCK)], at = n % BLOCK * KEY_WORDS;
+      if (block[at] === key[0] && block[at + 1] === key[1] && block[at + 2] === key[2] && block[at + 3] === key[3] &&
+          block[at + 4] === key[4]) return i;
+    }
+  }
+
+  /** The value of the current key, or 0. */
+  get() {
+    const n = this.index[this.find()] - 1;
+    return n < 0 ? 0 : this.blocks[Math.floor(n / BLOCK)][n % BLOCK * KEY_WORDS + 5];
+  }
+
+  set(value: number) {
+    const i = this.find();
+    let n = this.index[i] - 1;
+    if (n < 0) {
+      n = this.size++;
+      this.index[i] = this.size;
+      if (n % BLOCK === 0) this.blocks.push(new Uint32Array(BLOCK * KEY_WORDS));
+      this.blocks[Math.floor(n / BLOCK)].set(key, n % BLOCK * KEY_WORDS);
+    }
+    this.blocks[Math.floor(n / BLOCK)][n % BLOCK * KEY_WORDS + 5] = value;
+    if (this.size * 4 > this.index.length * 3) this.grow();
+  }
+
+  private grow() {
+    const index = this.index = new Uint32Array(this.index.length * 2), mask = index.length - 1;
+    for (let n = 0; n < this.size; n++) {
+      let i = keyHash(this.blocks[Math.floor(n / BLOCK)], n % BLOCK * KEY_WORDS) & mask;
+      while (index[i]) i = (i + 1) & mask;
+      index[i] = n + 1;
+    }
+  }
+}
+
+/** Subscriptions that saved one job. Jobs with the same subscriptions share an entry. */
+interface Audience { names: string[]; waiting: string[]; next: Map<string, number> }
+interface Copy { name: string; object: string; slot: number; count: number }
+const COPY_WORDS = 5;
+const TAKEN = 1;
 
 /**
- * Every saved copy of a packet, by its last ID. The object holding the longest suffix restores it
- * for every subscription and marks each copy, so no other object restores it again.
+ * Every saved copy of every job, found before any is restored. The first copy of a separately saved job restores
+ * it for all its subscriptions. A packet is known by its last ID. The object holding its longest suffix restores
+ * it for every subscription and marks each copy, so no other object restores it again.
  */
-interface Planned { object: string; first: number; targets: Map<string, number>; copies: [string, string, number, number][] }
-interface Plan {
-  packets: Map<string, Planned>;
-  sizes: Map<string, number>;
-  /** Subscriptions waiting for each separately saved job, by lane and ID. Its first restore takes them all. */
-  jobs: Map<string, Map<string, string[]>>;
-}
+class Plan {
+  readonly sizes = new Map<string, number>();
+  private readonly objects: string[] = [];
+  private readonly names: string[] = [];
+  private readonly numbers = new Map<string, number>();
+  private readonly lanes = new Map<string, number>();
+  // A lane's number scopes its separate jobs. Scope 0 holds packets.
+  private readonly ids = new IdMap();
+  private readonly audiences: Audience[] = Array.from({ length: 2 }, () => ({ names: [], waiting: [], next: new Map() }));
+  // Name, object, slot, count and the packet's previous copy.
+  private copies = new Uint32Array(COPY_WORDS * 256);
+  private copied = 0;
 
-function planObject(plan: Plan, key: string, { lanes, packs, size }: ReturnType<typeof objectItems>) {
-  plan.sizes.set(key, size);
-  for (const [lane, { names, items }] of lanes) {
-    let jobs = plan.jobs.get(lane);
-    if (!jobs) plan.jobs.set(lane, jobs = new Map());
-    const single = names.map(name => [name]);
-    for (const { id, targets: [target] } of items) {
-      const waiting = jobs.get(id);
-      if (!waiting) jobs.set(id, single[target - 1]);
-      else if (!waiting.includes(names[target - 1])) jobs.set(id, [...waiting, names[target - 1]]);
+  /** With finished, an earlier version already restored everything in this object. */
+  add(object: string, { sources, packs, packed }: SavedObject, jobs: Uint32Array, finished: boolean) {
+    const entries = jobs.length / 5;
+    this.sizes.set(object, entries + packed);
+    this.objects.push(object);
+    for (let i = 0; i < jobs.length; i += 5) {
+      if (!jobs[i + 4]) continue;
+      const [lane, name] = sources[jobs[i + 4] - 1]!;
+      for (let j = 0; j < 4; j++) key[j] = jobs[i + j];
+      key[4] = position(this.lanes, lane);
+      this.join(name, finished);
+    }
+    for (const { lane, name, ids, count, slot } of packs) {
+      for (let i = 0; finished && i < count; i++) {
+        rawKey(ids, i, position(this.lanes, lane));
+        this.join(name, true);
+      }
+      const number = position(this.numbers, name), at = COPY_WORDS * this.copied++;
+      this.names[number - 1] = name;
+      if (at === this.copies.length) {
+        const { copies } = this;
+        this.copies = new Uint32Array(2 * at);
+        this.copies.set(copies);
+      }
+      rawKey(ids, count - 1, 0);
+      this.copies.set([number, this.objects.length, entries + slot, finished ? NONE : count, this.ids.get()], at);
+      this.ids.set(this.copied);
     }
   }
-  for (const { ids, name, first, slot } of packs) {
-    const last = ids[ids.length - 1];
-    let packet = plan.packets.get(last);
-    if (!packet) plan.packets.set(last, packet = { object: key, first, targets: new Map(), copies: [] });
-    else if (first < packet.first) Object.assign(packet, { object: key, first });
-    if (!(packet.targets.get(name)! <= first)) packet.targets.set(name, first);
-    packet.copies.push([name, key, slot, first]);
-  }
-}
 
-/** Restore the separately saved jobs of one object that no packet or earlier object restored. */
-async function restoreJobs(ctx: RestoreContext, shard: number, page: { index: string; key: string; size: number; recover: boolean },
-  lanes: ReturnType<typeof objectItems>['lanes'], plan: Plan) {
-  for (const [lane, { items }] of lanes) {
-    const jobs = plan.jobs.get(lane)!, names = new Map<string, number>(), left: RestoreItem[] = [];
-    for (const item of items) {
-      const waiting = jobs.get(item.id);
-      if (!waiting) continue;
-      jobs.delete(item.id);
-      left.push({ ...item, targets: waiting.map(name => position(names, name)) });
+  private join(name: string, finished: boolean) {
+    const { names, waiting, next } = this.audiences[this.ids.get()];
+    if (names.includes(name)) return;
+    const step = (finished ? '+' : '-') + name;
+    let to = next.get(step);
+    if (to === undefined) {
+      to = this.audiences.push({ names: [...names, name], waiting: finished ? waiting : [...waiting, name], next: new Map() }) - 1;
+      next.set(step, to);
     }
-    await restoreItems(ctx, shard, lane, [...names.keys()], left, page);
+    this.ids.set(to);
+  }
+
+  /** The number of a lane with separately saved jobs. */
+  scope(lane: string) { return this.lanes.get(lane); }
+
+  /** Subscriptions whose separate copies of the current key are not back yet. */
+  waiting() { return this.audiences[this.ids.get()].waiting; }
+
+  /** The same, for the caller to restore. A later copy finds none. */
+  take() {
+    const waiting = this.waiting();
+    if (waiting.length) this.ids.set(TAKEN);
+    return waiting;
+  }
+
+  /** A packet's copies in saved order. */
+  packet({ ids, count }: Pack) {
+    const found: Copy[] = [];
+    rawKey(ids, count - 1, 0);
+    for (let n = this.ids.get(); n;) {
+      const at = COPY_WORDS * (n - 1);
+      found.push({ name: this.names[this.copies[at] - 1], object: this.objects[this.copies[at + 1] - 1],
+        slot: this.copies[at + 2], count: this.copies[at + 3] });
+      n = this.copies[at + 4];
+    }
+    return found.reverse();
   }
 }
 
 function position(names: Map<string, number>, name: string) {
-  if (!names.has(name)) names.set(name, names.size + 1);
-  return names.get(name)!;
+  let n = names.get(name);
+  if (!n) names.set(name, n = names.size + 1);
+  return n;
+}
+
+/** Jobs of one object that go back one by one, sent in parts so that their payloads never pile up. */
+class Separate {
+  private readonly lanes = new Map<string, { names: Map<string, number>; items: RestoreItem[] }>();
+  private count = 0;
+  private bytes = 0;
+
+  constructor(private readonly ctx: RestoreContext, private readonly shard: number, private readonly page: RestorePage) {}
+
+  /** Returns whether the caller should send now. */
+  add(lane: string, item: RestoreItem, waiting: string[]) {
+    let batch = this.lanes.get(lane);
+    if (!batch) this.lanes.set(lane, batch = { names: new Map(), items: [] });
+    for (const name of waiting) item.targets.push(position(batch.names, name));
+    batch.items.push(item);
+    this.bytes += item.payload.length;
+    return ++this.count >= 4096 || this.bytes >= 4 * MIB;
+  }
+
+  async send() {
+    for (const [lane, { names, items }] of this.lanes)
+      await restoreItems(this.ctx, this.shard, lane, [...names.keys()], items, this.page);
+    this.lanes.clear();
+    this.count = this.bytes = 0;
+  }
+}
+
+/** Restore the separately saved jobs of one object that no packet or earlier object restored. */
+async function restoreJobs(ctx: RestoreContext, shard: number, page: RestorePage, object: SavedObject, plan: Plan) {
+  const separate = new Separate(ctx, shard, page);
+  for (const { lane, item } of savedJobs(ctx, object)) {
+    if (!item) continue;
+    textKey(item.id, plan.scope(lane)!);
+    const waiting = plan.take();
+    if (waiting.length && separate.add(lane, item, waiting)) await separate.send();
+  }
+  await separate.send();
 }
 
 /** A run of packet positions for the subscriptions that have not read it, with the saved slots it covers. */
-interface Segment { pack: Pack; from: number; to: number; names: string[]; marks: [string, number, number][] }
+interface Segment { pack: Pack; from: number; to: number; names: string[]; marks: [string, number, number][]; slot: number }
+
+function segmentIds({ pack, from, to }: Segment) {
+  return idList(unpackIds(pack.ids.subarray(16 * (from - pack.first), 16 * (to - pack.first))));
+}
 
 /**
  * Restore saved frames as packets. Subscriptions at different offsets split a packet into segments,
  * so no ID lands in two packets. A packet cannot take another delivery of its jobs, so a job that
  * another subscription saved separately stays out of it. A declined call restores its jobs one by one.
  */
-async function restorePacks(ctx: RestoreContext, shard: number, page: { index: string; key: string; size: number; recover: boolean },
-  packs: Pack[], plan: Plan) {
+async function restorePacks(ctx: RestoreContext, shard: number, page: RestorePage, { packs }: SavedObject, plan: Plan) {
   const calls = new Map<string, Segment[]>();
   const fallback: Segment[] = [];
-  let sealer: PayloadCodec | undefined;
   for (const packed of Map.groupBy(packs, p => p.body).values()) {
     packed.sort((a, b) => a.first - b.first);
-    const head = packed[0], n = head.parts.length;
-    const planned = plan.packets.get(head.ids[head.ids.length - 1])!;
-    if (planned.object !== page.key || planned.first !== head.first) continue;
-    const jobs = plan.jobs.get(head.lane);
+    const head = packed[0], n = head.first + head.count, copies = plan.packet(head);
+    const longest = copies.reduce((a, b) => b.count > a.count ? b : a);
+    if (longest.object !== page.key || longest.count !== head.count) continue;
     // Every saved suffix must be the tail of the longest one.
     const same = packed.every(p => p.lane === head.lane && p.kind === head.kind && p.at === head.at && p.ex === head.ex &&
-      (p.ids === head.ids || p.ids.every((id, k) => id === head.ids[p.first - head.first + k])));
-    const owned = ctx.shardCount < 2 || head.ids.every(id => owner(id, ctx.shardCount) === shard);
-    const firsts = [...new Set(planned.targets.values())].sort((a, b) => a - b);
+      (p.ids === head.ids || p.ids.equals(head.ids.subarray(-16 * p.count))));
+    let owned = true;
+    for (let i = 0; ctx.shardCount > 1 && i < head.count; i++)
+      owned &&= head.ids.readUInt32BE(16 * i + 12) % ctx.shardCount === shard;
+    const targets = new Map<string, number>();
+    for (const { name, count } of copies) targets.set(name, Math.min(targets.get(name) ?? n, n - count));
+    const firsts = [...new Set(targets.values())].sort((a, b) => a - b);
+    const scope = plan.scope(head.lane);
     for (let i = 0; i < firsts.length; i++) {
       const from = firsts[i], to = firsts[i + 1] ?? n;
-      const names = [...planned.targets].filter(([, first]) => first <= from).map(([name]) => name);
+      const names = [...targets].filter(([, first]) => first <= from).map(([name]) => name);
       const add = (from: number, to: number, packed: boolean) => {
         const marks: [string, number, number][] = [];
-        for (const [, object, slot, first] of planned.copies) {
-          const start = Math.max(from, first);
-          if (start < to) marks.push([object, slot + start - first, to - start]);
+        for (const { object, slot, count } of copies) {
+          const start = Math.max(from, n - count);
+          if (start < to) marks.push([object, slot + start - (n - count), to - start]);
         }
-        const segment = { pack: head, from, to, names, marks };
+        // This object's copy holds the whole segment.
+        const slot = marks.find(([object, , count]) => object === page.key && count === to - from)![1];
+        if (packed && isMarked(page, slot, to - from)) return;
+        const segment = { pack: head, from, to, names, marks, slot };
         if (!packed) {
           fallback.push(segment);
           return;
@@ -654,8 +893,9 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
         list.push(segment);
       };
       let start = from;
-      for (let pos = from; jobs && pos < to; pos++) {
-        if (!jobs.has(head.ids[pos - head.first])) continue;
+      for (let pos = from; scope && pos < to; pos++) {
+        rawKey(head.ids, pos - head.first, scope);
+        if (!plan.waiting().length) continue;
         if (start < pos) add(start, pos, same && owned);
         add(pos, pos + 1, false);
         start = pos + 1;
@@ -663,6 +903,13 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
       if (start < to) add(start, to, same && owned);
     }
   }
+  const codec = new PayloadCodec();
+  let opened: Pack | undefined, plain: Buffer;
+  const open = (pack: Pack) => {
+    if (pack !== opened) plain = codec.decodeFrame(pack.raw);
+    opened = pack;
+    return plain;
+  };
   for (const segments of calls.values()) {
     for (let i = 0; i < segments.length;) {
       const batch: Segment[] = [];
@@ -678,10 +925,11 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
       // A partly read packet gets a new frame holding only its unread payloads.
       const frames: Buffer[] = [];
       const bodies = batch.map(({ pack, from, to }) => {
-        const whole = from === 0 && to === pack.parts.length;
-        const frame = whole ? pack.plain : byteaArray(pack.parts.slice(from, to));
+        const whole = from === 0 && to === pack.first + pack.count;
+        if (whole && !ctx.grace) return pack.raw;
+        const frame = whole ? open(pack) : byteaArray(unpackBodies(open(pack)).slice(from, to));
         frames.push(frame);
-        return whole ? pack.raw : (sealer ??= new PayloadCodec()).rawFrame(frame);
+        return whole ? pack.raw : codec.rawFrame(frame);
       });
       let signatures: Buffer | undefined;
       if (ctx.grace) {
@@ -692,8 +940,8 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
           const seed = createHash('sha256').update(prefix);
           signatures = Buffer.allocUnsafe(ids * SHA256_SIZE);
           let offset = 0;
-          for (const { pack, from, to } of batch) for (let j = from; j < to; j++) {
-            seed.copy().update(pack.parts[j]).digest().copy(signatures, offset);
+          for (const frame of frames) for (const part of unpackBodies(frame)) {
+            seed.copy().update(part).digest().copy(signatures, offset);
             offset += SHA256_SIZE;
           }
         }
@@ -708,31 +956,29 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: { index: s
       }
       const reply = await ctx.run('e:pack', {
         shard, lane, kind, at, signatures,
-        ids: batch.flatMap(({ pack, from, to }) => pack.ids.slice(from - pack.first, to - pack.first)),
+        ids: batch.flatMap(segmentIds),
         frames: batch.map(({ from, to }) => [randomUUID(), to - from]),
-        restore: { names: batch[0].names, expires: batch.map(s => s.pack.ex),
+        restore: { token: page.recover, names: batch[0].names, expires: batch.map(s => s.pack.ex),
           pages: [...pages].map(([key, slots]) => [key, plan.sizes.get(key), slots]) },
       }, bodies, [page.index]);
       if (reply !== 1 && reply !== 3) fallback.push(...batch);
+      else for (const { marks } of batch) for (const copy of marks) mark(page, ...copy);
     }
   }
   // Declined segments go item by item, which handles existing IDs, closed lanes and other shards.
-  for (const [lane, segments] of Map.groupBy(fallback, s => s.pack.lane)) {
-    const jobs = plan.jobs.get(lane), names = new Map<string, number>(), items: RestoreItem[] = [];
-    for (const { pack, from, to, names: dest } of segments) {
-      // Only this object's copy can be marked here.
-      const copy = plan.packets.get(pack.ids[pack.ids.length - 1])!.copies
-        .find(([, object, , first]) => object === page.key && first <= from)!;
-      for (let pos = from; pos < to; pos++) {
-        const id = pack.ids[pos - pack.first];
-        const waiting = new Set([...dest, ...jobs?.get(id) ?? []]);
-        jobs?.delete(id);
-        items.push({ id, type: pack.kind, at: pack.at, expires: pack.ex, payload: pack.parts[pos],
-          targets: [...waiting].map(name => position(names, name)), slot: copy[2] + pos - copy[3] });
-      }
+  const separate = new Separate(ctx, shard, page);
+  for (const segment of fallback) {
+    // Only this object's copy can be marked here.
+    const { pack, from, names, slot } = segment;
+    const scope = plan.scope(pack.lane), parts = unpackBodies(open(pack));
+    for (const [i, id] of segmentIds(segment).entries()) {
+      if (scope) textKey(id, scope);
+      const waiting = scope ? [...new Set([...names, ...plan.take()])] : names;
+      if (separate.add(pack.lane, { id, type: pack.kind, at: pack.at, expires: pack.ex, payload: parts[from + i],
+        targets: [], slot: slot + i }, waiting)) await separate.send();
     }
-    await restoreItems(ctx, shard, lane, [...names.keys()], items, page);
   }
+  await separate.send();
 }
 
 /** Drop the receipts of archived pages. The pages stay in the archive. */
@@ -847,7 +1093,6 @@ class ShardPersister {
   private nextSweep = 0;
   private cleanups = 0;
   private orphaned = false;
-  private recovered = false;
   private recovery?: string[];
   private renewAt = 0;
 
@@ -856,8 +1101,8 @@ class ShardPersister {
   }
 
   // A tick that finds nothing due sends no command. Renew the lease before it lapses.
-  async renew() {
-    if (!this.held || this.recovery || Date.now() < this.renewAt) return true;
+  async renew(now = false) {
+    if (!this.held || this.recovery || (!now && Date.now() < this.renewAt)) return true;
     const [granted, marker] = await this.lease();
     if (granted && marker === this.epoch) this.renewAt = Date.now() + this.settings.ttl / 3;
     else this.reset();
@@ -898,14 +1143,14 @@ class ShardPersister {
     this.recovery = undefined;
   }
 
-  private async lease(extra: object = {}): Promise<[boolean, string | false]> {
+  private async lease(extra: object = {}, maps?: Buffer[]): Promise<[boolean, string | false]> {
     const [granted, marker] = await this.ctx.run('p:lease',
-      { shard: this.shard, token: this.token, ttl: this.settings.ttl, ...extra });
+      { shard: this.shard, token: this.token, ttl: this.settings.ttl, held: true, ...extra }, maps, maps && PROGRESS);
     return [granted === 1, marker ? marker.toString() : false];
   }
 
   private async acquire() {
-    const [granted, marker] = await this.lease();
+    const [granted, marker] = await this.lease({ held: false });
     if (!granted) return false;
     // A missing marker with saved objects means the shard lost its data.
     if (!marker) {
@@ -919,9 +1164,10 @@ class ShardPersister {
     return this.begin(marker);
   }
 
-  private async begin(expect: string | false) {
+  /** With marks, this ends a recovery. The shard must still hold everything that was restored. */
+  private async begin(expect: string | false, marks?: Map<string, Buffer>) {
     const epoch = Date.now().toString(36).padStart(9, '0') + randomBytes(3).toString('hex');
-    const [granted, marker] = await this.lease({ epoch, expect });
+    const [granted, marker] = await this.lease({ epoch, expect, fields: marks && [...marks.keys()] }, marks && [...marks.values()]);
     if (!granted || marker !== epoch) return false;
     this.held = true;
     this.epoch = epoch;
@@ -929,86 +1175,72 @@ class ShardPersister {
     this.seq = 0;
     this.renewAt = this.started + this.settings.ttl / 3;
     // Older epochs stay until this one has saved everything old enough.
-    this.cleanups = expect || this.recovered ? 2 : 0;
+    this.cleanups = expect || marks ? 2 : 0;
     this.nextSweep = this.started + this.settings.sweep;
     return true;
   }
 
   private async recover() {
-    const { run } = this.ctx;
-    const ensured = new Set<string>();
-    const open = (bytes: Uint8Array) => objectItems(this.settings.namespace, this.ctx.decoder ?? this.ctx.encoder, bytes);
-    // A job's subscriptions can be saved in different objects. Find every copy before restoring any.
-    const plan: Plan = { packets: new Map(), sizes: new Map(), jobs: new Map() };
-    const started: string[] = [], packed: string[] = [], separate = new Set<string>();
-    const cached = new Map<string, Uint8Array>();
-    let single: ReturnType<typeof objectItems> | undefined;
-    let budget = 64 * MIB;
+    const { store } = this.settings;
     const keys = this.recovery!;
+    const states: Buffer[] = await this.ctx.run('p:progress', { shard: this.shard, fields: keys }, [], PROGRESS);
+    const marks = new Map(keys.map((key, i) => [key, states[i]]));
+    const left = keys.filter(key => !isFinished(marks.get(key)!));
+    // Only an earlier version finishes one object before the others. Plan what it restored first.
+    const finished = left.length ? keys.length - left.length : 0;
+    const order = finished ? [...keys.filter(key => isFinished(marks.get(key)!)), ...left] : left;
+    // A job's subscriptions can be saved in different objects. Find every copy before restoring any.
+    const plan = new Plan(), ensured = new Set<string>(), cached = new Map<string, Uint8Array>();
+    const packed: string[] = [], separate: string[] = [];
+    let bytesRead = 0;
+    const read = (key: string) => store.get(key, AbortSignal.timeout(60_000));
     const batch = smallObjects.has(keys) ? S3_READS : 1;
-    for (let i = 0; i < keys.length; i += batch) {
+    for (let i = 0; i < order.length; i += batch) {
       const [granted] = await this.lease();
       if (!granted) return this.reset();
-      const reads = await Promise.allSettled(keys.slice(i, i + batch).map(async key => {
-        const state = await run('p:progress', { shard: this.shard, field: key, start: true }, [], PROGRESS);
-        if (state?.toString() === '+') return null;
-        return this.settings.store.get(key, AbortSignal.timeout(60_000));
-      }));
+      const reads = await Promise.allSettled(order.slice(i, i + batch).map(async key => read(key)));
       for (let j = 0; j < reads.length; j++) {
-        const key = keys[i + j], read = reads[j];
-        if (read.status === 'rejected') throw read.reason;
-        const bytes = read.value;
-        if (bytes === null) continue;
-        started.push(key);
+        const key = order[i + j], result = reads[j];
+        if (result.status === 'rejected') throw result.reason;
+        const bytes = result.value;
         if (!bytes) continue;
-        let object;
+        let object, jobs;
         try {
-          object = open(bytes);
+          object = decodeObject(bytes);
+          jobs = checkObject(this.ctx, object);
         } catch (error) {
           // Retrying cannot repair a damaged object. Report it and restore the rest.
           this.settings.report(new Error('Skipped damaged persistence object ' + key, { cause: error }));
           continue;
         }
+        plan.add(key, object, jobs, i + j < finished);
+        if (i + j < finished) continue;
+        const map = Buffer.alloc(Math.max(2, Math.ceil(plan.sizes.get(key)! / 8)));
+        map.set(marks.get(key)!);
+        marks.set(key, map);
         // A planned job can reach subscriptions listed only in a later object.
-        await ensureSubscriptions(run, object.sources, ensured);
-        // With just one object, pass its decoded frames straight to restore.
-        // Larger recoveries retain only the bounded compressed cache.
-        if (keys.length === 1) single = object;
-        else if (bytes.length <= budget) {
-          budget -= bytes.length;
-          cached.set(key, bytes);
-        }
-        planObject(plan, key, object);
+        await ensureSubscriptions(this.ctx.run, object.sources, ensured);
         if (object.packs.length) packed.push(key);
-        if (object.lanes.size) separate.add(key);
+        if (jobs.length) separate.push(key);
+        bytesRead += bytes.length;
+        if (bytesRead <= CACHE_BYTES) cached.set(key, bytes);
+        else cached.clear();
       }
     }
-    const load = async (key: string) => {
-      const bytes = single ? undefined : cached.get(key) ?? await this.settings.store.get(key, AbortSignal.timeout(60_000));
-      return bytes ? open(bytes) : single;
-    };
-    const page = (key: string) => ({ index: PROGRESS[0], key, size: plan.sizes.get(key)!, recover: true });
-    for (const key of packed) {
-      const [granted] = await this.lease();
-      if (!granted) return this.reset();
-      const object = await load(key);
-      if (!separate.has(key)) cached.delete(key);
-      if (object) await restorePacks(this.ctx, this.shard, page(key), object.packs, plan);
-    }
-    // A packet can span objects. Finish them only after every packet is back.
-    for (const key of started) {
-      const [granted] = await this.lease();
-      if (!granted) return this.reset();
-      if (separate.has(key)) {
-        const object = await load(key);
-        cached.delete(key);
-        if (object) await restoreJobs(this.ctx, this.shard, page(key), object.lanes, plan);
+    for (const [list, restore] of [[packed, restorePacks], [separate, restoreJobs]] as const) {
+      for (const key of list) {
+        const [granted] = await this.lease();
+        if (!granted) return this.reset();
+        const bytes = cached.get(key) ?? await read(key);
+        // Its jobs were planned from this object. Without it, their other copies need a new plan.
+        if (!bytes) return this.reset();
+        const page = { index: PROGRESS[0], key, size: plan.sizes.get(key)!, recover: this.token, marks };
+        await restore(this.ctx, this.shard, page, decodeObject(bytes), plan);
       }
-      await run('p:progress', { shard: this.shard, field: key, finish: true }, [], PROGRESS);
     }
+    // Finish every object at once. A job can have copies in several, and each still needs the mark of the one restored.
     this.recovery = undefined;
-    this.recovered = true;
-    if (!await this.begin(false)) this.reset();
+    if (!await this.begin(false, marks)) this.reset();
   }
 
   private schedule(dues: Buffer[]) {
@@ -1212,6 +1444,8 @@ class ShardPersister {
     this.discover = started + this.settings.age;
     this.nextSweep = Date.now() + Math.max(this.settings.sweep, 10 * (Date.now() - started));
     const dead = [...this.objects].filter(([n]) => !live.has(n));
+    // This sweep may have moved their jobs to newer objects. A recovery that began meanwhile does not know those.
+    if (dead.length && !await this.renew(true)) return;
     // A failed delete keeps the rest listed, so the next sweep retries them.
     await this.remove(dead.map(([, key]) => key));
     for (const [n] of dead) this.objects.delete(n);
@@ -1219,15 +1453,13 @@ class ShardPersister {
     if (aged || this.orphaned) {
       // Keys listed while this epoch still holds the marker cannot belong to a later epoch.
       const keys = await this.settings.store.list(this.prefix);
-      const [granted, marker] = await this.lease();
-      if (!granted || marker !== this.epoch) return this.reset();
+      if (!await this.renew(true)) return;
       const mine = new Set(this.objects.values()), own = this.prefix + this.epoch + '/';
       // Older epochs go only after this one has saved every job they hold.
       await this.remove(keys.filter(key => !mine.has(key) && (aged || key.startsWith(own))));
       this.orphaned = false;
       if (aged && !--this.cleanups) {
-        await this.ctx.run('p:progress', { shard: this.shard, clear: true }, [], PROGRESS);
-        this.recovered = false;
+        await this.ctx.run('p:progress', { shard: this.shard, epoch: this.epoch, clear: true }, [], PROGRESS);
       }
     }
     this.sources.clear();

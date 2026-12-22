@@ -125,7 +125,7 @@ def integration(cluster):
             report(check(cluster.pub[0], "python", "bench/interop.py", *modes))
 
     common = ["./test/boundaries.mjs", "./test/integration.mjs", "./test/maintenance.mjs",
-              "./test/packet-release.mjs", "./test/shard-loss.mjs"]
+              "./test/packet-release.mjs", "./test/shard-loss.mjs", "./test/concurrent-edits.mjs"]
     # Concurrent checks use disjoint namespaces. Print each suite as a unit
     # so the matrix output never breaks a TAP record or a Python traceback.
     with ThreadPoolExecutor(max_workers=2) as worker:
@@ -168,6 +168,14 @@ class Cluster:
                 # Only the non-benchmark check runs Python and JS side by side.
                 role.append(start("-v", f"{self.input}:/input:ro", image, "sleep", "infinity",
                                   cpus=2 if checking and role is self.sub else 1))
+
+        if checking:
+            db = start("valkey/valkey:9.2.2", "valkey-server", "--port", "6380", "--bind", "127.0.0.1",
+                       "--cluster-enabled", "yes", "--cluster-announce-ip", "127.0.0.1", "--save", "", "--appendonly", "no")
+            docker("exec", db, "sh", "-c", """
+                until valkey-cli -p 6380 cluster addslotsrange 0 16383; do sleep 0.1; done
+                until valkey-cli -p 6380 cluster info | grep -q cluster_state:ok; do sleep 0.1; done
+            """)
 
     def counters(self):
         cpu = net = memory = scripts = script_us = 0

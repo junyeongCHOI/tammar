@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -527,10 +528,15 @@ func TestPersistenceLargePayloadsSplitObjects(t *testing.T) {
 // manual opens a client whose persistence runs only through MaintainPersistence.
 func manual(t *testing.T, name string, store PersistenceStore, age int64, edit func(*DistributedOptions)) *DistributedClient {
 	q := open(t, name, nil, edit)
+	restart(t, q, store, age)
+	return q
+}
+
+// restart gives the client a new persistence worker, as a new process would have.
+func restart(t *testing.T, q *DistributedClient, store PersistenceStore, age int64) {
 	settings, e := persistenceSettings(&PersistenceOptions{Store: store, AgeMS: age, IntervalMS: 3600000, SweepMS: 3600000})
 	check(t, e)
 	q.persistence = &persistWorker{q: q, s: settings, shards: map[int]*shardPersist{}}
-	return q
 }
 
 // restores sends each call of op (e:restore by default) through fail, which may answer it with an error, then calls after.
@@ -1545,18 +1551,19 @@ func TestPersistenceFrameTwoEpochsRunOnce(t *testing.T) {
 	same(t, ids(append(seen, drain(t, peer, 1, "a")...)), ids(batch))
 }
 
-// The first object finishes before the recovery stops. Only its marks on the second object stop a second restore.
+// The recovery stops before it finishes the objects. Only the first one's marks on the second stop a second restore.
 func TestPersistenceFrameTwoEpochsInterrupted(t *testing.T) {
 	container(t)
 	name, store, batch := twoEpochs(t, graceMS(0))
-	keys, _ := store.List(bg, "")
 	peer := manual(t, name, store, 20, graceMS(0))
 	db := peer.nodes[0].db
-	peer.nodes[0].db = &restores{Client: db, op: "p:progress", fail: func(p Object) bool {
-		return p["field"] == keys[1] && p["finish"] == true
+	peer.nodes[0].db = &restores{Client: db, op: "p:lease", fail: func(p Object) bool {
+		// The call that ends a recovery names its objects.
+		fields, _ := p["fields"].([]any)
+		return len(fields) > 0
 	}}
 	if e := peer.MaintainPersistence(bg, false); e == nil || !strings.Contains(e.Error(), "TAMMAR.LOST") {
-		t.Fatal("expected the lost progress write:", e)
+		t.Fatal("expected the lost last call:", e)
 	}
 	seen := drain(t, peer, 1, "a")
 	peer.nodes[0].db = db
@@ -1765,4 +1772,485 @@ func TestPersistenceMergesSubscriptionsOfOneJob(t *testing.T) {
 	}}
 	persist(t, peer, false)
 	same(t, seen, []string{"a" + only.ID, "b" + only.ID})
+}
+
+// cut loses the connection at one call, before it is sent or before its reply arrives.
+type cut struct {
+	valkey.Client
+	at, calls int
+	reply     bool
+}
+
+func (c *cut) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+	c.calls++
+	if c.calls < c.at {
+		return c.Client.Do(ctx, cmd)
+	}
+	if c.calls == c.at && c.reply {
+		c.Client.Do(ctx, cmd)
+	}
+	return c.Client.Do(ctx, c.Client.B().Arbitrary("TAMMAR.LOST").Build())
+}
+
+func TestPersistenceRecoveryCutAnywhere(t *testing.T) {
+	container(t)
+	for _, groups := range [][]string{{"a"}, {"a", "b"}} {
+		for _, grace := range []int64{0, 3600000} {
+			t.Run(fmt.Sprintf("groups %v grace %d", groups, grace), func(t *testing.T) { cutAnywhere(t, groups, grace) })
+		}
+	}
+}
+
+func cutAnywhere(t *testing.T, groups []string, grace int64) {
+	retry := 1
+	name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+	edit := func(o *DistributedOptions) {
+		o.CompletionGraceMS = &grace
+		o.Extra = Object{"autoBatch": false}
+	}
+	q := open(t, name, store, edit)
+	persist(t, q, false)
+	last := groups[len(groups)-1]
+	for _, g := range groups {
+		_, e := q.CreateConsumerGroup(bg, 1, g, ConsumerOptions{MaxRetries: 3, RetryDelayMS: &retry})
+		check(t, e)
+	}
+	batch := jobs(46, 0)
+	for i, x := range batch {
+		if i == 2 {
+			publish(t, q, batch[2:42])
+		}
+		if i < 2 || i >= 42 {
+			_, e := q.PublishEvent(bg, 1, x, 0)
+			check(t, e)
+		}
+	}
+	finished := consume(t, q, "a", 9)
+	// These jobs return on their own, so a later object holds copies that the first one lacks.
+	held, e := q.ConsumeEvents(bg, 1, last, 7, ReadOptions{})
+	check(t, e)
+	age := func() { time.Sleep(40 * time.Millisecond) }
+	age()
+	persist(t, q, false)
+	for _, d := range held {
+		_, e := q.FailEvent(bg, 1, last, d.Receipt, "retry")
+		check(t, e)
+	}
+	age()
+	_, e = q.MaintainConsumerEvents(bg, 2048)
+	check(t, e)
+	age()
+	persist(t, q, false)
+	check(t, q.Close())
+	// A new epoch saves every waiting job again.
+	next := open(t, name, store, edit)
+	persist(t, next, false)
+	check(t, next.Close())
+	if n := count(store); n != 3 {
+		t.Fatal("objects:", n)
+	}
+	var want []string
+	for _, g := range groups {
+		for _, x := range batch {
+			if g != "a" || !finished[x.ID] {
+				want = append(want, g+x.ID)
+			}
+		}
+	}
+	slices.Sort(want)
+
+	peer := manual(t, name, store, 20, edit)
+	db := peer.nodes[0].db
+	for _, other := range []bool{false, true} {
+		for early := 1; early <= len(groups); early++ {
+			for _, reply := range []bool{false, true} {
+				for at, done := 1, false; !done; at++ {
+					wipe(t, c, name)
+					saved := NewMemoryPersistenceStore()
+					saved.objects = maps.Clone(store.objects)
+					restart(t, peer, saved, 20)
+					link := &cut{Client: db, at: at, reply: reply}
+					peer.nodes[0].db = link
+					e := peer.MaintainPersistence(bg, false)
+					peer.nodes[0].db = db
+					if done = link.calls < at; done {
+						check(t, e)
+					}
+					var seen []string
+					read := func(groups []string) {
+						for _, g := range groups {
+							for {
+								rows, e := peer.ConsumeEvents(bg, 1, g, 64, ReadOptions{})
+								if e != nil && !strings.Contains(e.Error(), "unknown consumer group") {
+									t.Fatal(e)
+								}
+								if len(rows) == 0 {
+									break
+								}
+								ackBatch(t, peer, 1, g, rows)
+								for _, d := range rows {
+									seen = append(seen, g+d.ID)
+								}
+							}
+						}
+					}
+					read(groups[:early])
+					if other {
+						// The stopped worker's lease runs out.
+						check(t, c.Do(bg, c.B().Hdel().Key("{tammar:"+name+"}:groups").Field("#persist:lease").Build()).Error())
+						restart(t, peer, saved, 20)
+					}
+					persist(t, peer, false)
+					persist(t, peer, false)
+					read(groups)
+					slices.Sort(seen)
+					if !slices.Equal(seen, want) {
+						t.Fatalf("other %v, %d groups read, call %d, reply %v: got %v\nwant %v", other, early, at, reply, seen, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestPersistenceKeepsWhatAnEarlierVersionFinished(t *testing.T) {
+	container(t)
+	retry := 1
+	name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+	edit := func(o *DistributedOptions) {
+		graceMS(0)(o)
+		o.Extra = Object{"autoBatch": false}
+	}
+	q := open(t, name, store, edit)
+	persist(t, q, false)
+	for _, g := range []string{"a", "b"} {
+		_, e := q.CreateConsumerGroup(bg, 1, g, ConsumerOptions{MaxRetries: 3, RetryDelayMS: &retry})
+		check(t, e)
+	}
+	batch := jobs(12, 0)
+	_, e := q.PublishEvent(bg, 1, batch[0], 0)
+	check(t, e)
+	publish(t, q, batch[1:6])
+	held, e := q.ConsumeEvent(bg, 1, "b", ReadOptions{})
+	check(t, e)
+	age := func() { time.Sleep(40 * time.Millisecond) }
+	age()
+	persist(t, q, false)
+	_, e = q.FailEvent(bg, 1, "b", held.Receipt, "retry")
+	check(t, e)
+	check(t, q.Close())
+	// The next epoch saves these jobs again, with newer ones and the copy that b was holding.
+	next := open(t, name, store, edit)
+	_, e = next.PublishEvent(bg, 1, batch[6], 0)
+	check(t, e)
+	publish(t, next, batch[7:])
+	age()
+	_, e = next.MaintainConsumerEvents(bg, 2048)
+	check(t, e)
+	age()
+	persist(t, next, false)
+	check(t, next.Close())
+	keys, _ := store.List(bg, "")
+	if len(keys) < 2 {
+		t.Fatal("objects:", keys)
+	}
+	wipe(t, c, name)
+	// Earlier versions finished an object once its own jobs were back.
+	progress := c.B().Hset().Key("{tammar:"+name+"}:persist:restoring").FieldValue().FieldValue(keys[0], "+").Build()
+	check(t, c.Do(bg, progress).Error())
+	peer := open(t, name, store, edit)
+	persist(t, peer, false)
+	same(t, ids(drain(t, peer, 1, "a")), ids(batch[6:]))
+	same(t, ids(drain(t, peer, 1, "b")), ids(append([]Event{batch[0]}, batch[6:]...)))
+}
+
+// losing empties shards at call number at and at every fifth call after it, before the call or after its reply.
+type losing struct {
+	calls, at, times int
+	reply            bool
+	lose             func()
+}
+
+type losingClient struct {
+	valkey.Client
+	*losing
+}
+
+// next counts a call. The caller defers the result.
+func (l *losing) next() func() {
+	l.calls++
+	if l.times == 0 || l.calls < l.at || (l.calls-l.at)%5 != 0 {
+		return func() {}
+	}
+	l.times--
+	if l.reply {
+		return l.lose
+	}
+	l.lose()
+	return func() {}
+}
+
+func (l losingClient) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+	defer l.next()()
+	return l.Client.Do(ctx, cmd)
+}
+
+func TestPersistenceRecoveryLosesItsShardAgain(t *testing.T) {
+	container(t)
+	for _, x := range []struct {
+		shards int
+		lost   []int
+		times  int
+	}{{1, []int{0}, 1}, {2, []int{0}, 1}, {2, []int{0, 1}, 3}} {
+		t.Run(fmt.Sprintf("shards %d lost %v times %d", x.shards, x.lost, x.times), func(t *testing.T) { loseAnywhere(t, x.shards, x.lost, x.times) })
+	}
+}
+
+func loseAnywhere(t *testing.T, shards int, lost []int, times int) {
+	name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+	edit := func(o *DistributedOptions) {
+		graceMS(0)(o)
+		o.Extra = Object{"autoBatch": false}
+		sharded(shards, nil)(o)
+	}
+	q := open(t, name, store, edit)
+	persist(t, q, false)
+	for _, g := range []string{"a", "b"} {
+		_, e := q.CreateConsumerGroup(bg, 1, g, ConsumerOptions{})
+		check(t, e)
+	}
+	batch := jobs(46, 0)
+	publish(t, q, batch[:40])
+	for _, x := range batch[40:] {
+		_, e := q.PublishEvent(bg, 1, x, 0)
+		check(t, e)
+	}
+	time.Sleep(25 * time.Millisecond)
+	persist(t, q, false)
+	check(t, q.Close())
+
+	peer := manual(t, name, store, 1, edit)
+	for _, reply := range []bool{false, true} {
+		for at, done := 1, false; !done; at++ {
+			wipe(t, c, name)
+			saved := NewMemoryPersistenceStore()
+			saved.objects = maps.Clone(store.objects)
+			restart(t, peer, saved, 1)
+			link := &losing{at: at, times: times, reply: reply, lose: func() { lose(t, c, peer, lost...) }}
+			for _, node := range peer.nodes {
+				db := node.db
+				node.db = losingClient{db, link}
+				defer func() { node.db = db }()
+			}
+			for range times + 2 {
+				// A loss while the shard's settings come back fails the pass, and the next one goes on.
+				if e := peer.MaintainPersistence(bg, false); !lostShard(e) {
+					check(t, e)
+				}
+			}
+			done, link.times = link.calls < at, 0
+			// The new epoch replaces the saved objects. A loss after that shows whether it holds every job.
+			for range 3 {
+				time.Sleep(3 * time.Millisecond)
+				persist(t, peer, true)
+			}
+			for key := range saved.objects {
+				if store.objects[key] != nil {
+					t.Fatal("an old object is left:", key)
+				}
+			}
+			for _, node := range peer.nodes {
+				node.db = node.db.(losingClient).Client
+			}
+			wipe(t, c, name)
+			restart(t, peer, saved, 1)
+			persist(t, peer, false)
+			for _, g := range []string{"a", "b"} {
+				if got := ids(drainWithLimit(t, peer, 1, g, 64)); !slices.Equal(got, ids(batch)) {
+					t.Fatalf("call %d, reply %v: %s got %d of %d", at, reply, g, len(got), len(batch))
+				}
+			}
+		}
+	}
+}
+
+// A replica that takes over can miss the last writes that were confirmed.
+func TestPersistenceRecoveryRepeatsWhatAFailoverDropped(t *testing.T) {
+	container(t)
+	name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+	edit := func(o *DistributedOptions) {
+		graceMS(0)(o)
+		o.Extra = Object{"autoBatch": false}
+	}
+	q := open(t, name, store, edit)
+	persist(t, q, false)
+	_, e := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{})
+	check(t, e)
+	batch := jobs(1300, 0)
+	publish(t, q, batch[:1000])
+	for _, x := range batch[1000:] {
+		_, e := q.PublishEvent(bg, 1, x, 0)
+		check(t, e)
+	}
+	time.Sleep(40 * time.Millisecond)
+	persist(t, q, false)
+	check(t, q.Close())
+	for _, op := range []string{"e:pack", "e:restore"} {
+		wipe(t, c, name)
+		peer := manual(t, name, store, 20, edit)
+		db, dropped, saved := peer.nodes[0].db, false, map[string]string{}
+		peer.nodes[0].db = &restores{Client: db, op: op, fail: func(Object) bool {
+			if !dropped {
+				keys, e := c.Do(bg, c.B().Keys().Pattern("{tammar:"+name+"}:*").Build()).AsStrSlice()
+				check(t, e)
+				for _, key := range keys {
+					saved[key], e = c.Do(bg, c.B().Dump().Key(key).Build()).ToString()
+					check(t, e)
+				}
+			}
+			return false
+		}, after: func() {
+			if dropped {
+				return
+			}
+			dropped = true
+			wipe(t, c, name)
+			for key, value := range saved {
+				check(t, c.Do(bg, c.B().Restore().Key(key).Ttl(0).SerializedValue(value).Build()).Error())
+			}
+		}}
+		persist(t, peer, false)
+		persist(t, peer, false)
+		same(t, ids(drainWithLimit(t, peer, 1, "a", 64)), ids(batch))
+	}
+}
+
+// losingStore counts the store's calls with those of the client.
+type losingStore struct {
+	*MemoryPersistenceStore
+	*losing
+}
+
+func (l losingStore) Put(ctx context.Context, key string, body []byte) error {
+	defer l.next()()
+	return l.MemoryPersistenceStore.Put(ctx, key, body)
+}
+
+func (l losingStore) List(ctx context.Context, prefix string) ([]string, error) {
+	defer l.next()()
+	return l.MemoryPersistenceStore.List(ctx, prefix)
+}
+
+func (l losingStore) Delete(ctx context.Context, key string) error {
+	defer l.next()()
+	return l.MemoryPersistenceStore.Delete(ctx, key)
+}
+
+// readStore calls before ahead of each read.
+type readStore struct {
+	*MemoryPersistenceStore
+	before func()
+}
+
+func (s readStore) Get(ctx context.Context, key string) ([]byte, error) {
+	s.before()
+	return s.MemoryPersistenceStore.Get(ctx, key)
+}
+
+// Another worker lists the objects right after the loss, and reads them once the old holder is done.
+func TestPersistenceLateDeleteKeepsWhatARecoveryNeeds(t *testing.T) {
+	container(t)
+	c, retry := raw(t), 1
+	for _, reply := range []bool{false, true} {
+		for at, done := 1, false; !done; at++ {
+			name, store := namespace(), NewMemoryPersistenceStore()
+			q := manual(t, name, store, 20, nil)
+			persist(t, q, false)
+			_, e := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{MaxRetries: 3, RetryDelayMS: &retry})
+			check(t, e)
+			batch := jobs(3, 0)
+			for _, x := range batch {
+				_, e := q.PublishEvent(bg, 1, x, 0)
+				check(t, e)
+			}
+			age := func() { time.Sleep(25 * time.Millisecond) }
+			age()
+			persist(t, q, false)
+			// The retries move to a new object, which leaves the first one without a job.
+			rows, e := q.ConsumeEvents(bg, 1, "a", 3, ReadOptions{})
+			check(t, e)
+			for _, d := range rows {
+				_, e := q.FailEvent(bg, 1, "a", d.Receipt, "retry")
+				check(t, e)
+			}
+			age()
+			_, e = q.MaintainConsumerEvents(bg, 2048)
+			check(t, e)
+			age()
+			next := open(t, name, nil, nil)
+			swept, passed := make(chan struct{}), make(chan error, 1)
+			link := &losing{at: at, times: 1, reply: reply, lose: func() {
+				wipe(t, c, name)
+				listed := make(chan struct{})
+				var once sync.Once
+				restart(t, next, readStore{store, func() { once.Do(func() { close(listed) }); <-swept }}, 20)
+				finished := make(chan struct{})
+				go func() {
+					defer close(finished)
+					passed <- next.MaintainPersistence(bg, false)
+				}()
+				select {
+				case <-listed:
+				case <-finished:
+				}
+			}}
+			q.persistence.s.store = losingStore{store, link}
+			q.nodes[0].db = losingClient{q.nodes[0].db, link}
+			persist(t, q, true)
+			close(swept)
+			if done = link.calls < at; done {
+				break
+			}
+			check(t, <-passed)
+			persist(t, next, false)
+			if got := ids(drain(t, next, 1, "a")); !slices.Equal(got, ids(batch)) {
+				t.Fatalf("call %d, reply %v: got %d of %d", at, reply, len(got), len(batch))
+			}
+		}
+	}
+}
+
+func TestPersistencePlansAgainWithoutAGoneObject(t *testing.T) {
+	container(t)
+	name, store := namespace(), NewMemoryPersistenceStore()
+	q := open(t, name, store, nil)
+	persist(t, q, false)
+	_, e := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{})
+	check(t, e)
+	// Too much to keep between the plan and the restore, so each object is read again.
+	batch := jobs(18000, 512)
+	publish(t, q, batch)
+	time.Sleep(25 * time.Millisecond)
+	persist(t, q, false)
+	check(t, q.Close())
+	old, e := store.List(bg, "")
+	check(t, e)
+	next := open(t, name, store, nil)
+	persist(t, next, false)
+	check(t, next.Close())
+	planned, reads := count(store), 0
+	wipe(t, raw(t), name)
+	peer := manual(t, name, readStore{store, func() {
+		if reads++; reads > planned {
+			for _, key := range old {
+				check(t, store.Delete(bg, key))
+			}
+		}
+	}}, 20, nil)
+	persist(t, peer, false)
+	persist(t, peer, false)
+	if reads <= planned {
+		t.Fatal("no object was read again")
+	}
+	same(t, ids(drainWithLimit(t, peer, 1, "a", 512)), ids(batch))
 }

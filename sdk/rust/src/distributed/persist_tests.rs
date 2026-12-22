@@ -881,7 +881,7 @@ impl Hook {
             move |op, _| if op == "e:restore" { hook() } else { Ok(()) },
         )
     }
-    // Also sees e:pack and p:progress, with their parameters.
+    // Also sees e:pack, p:progress and p:lease, with their parameters.
     fn on(name: &str, hook: impl FnMut(&str, &Value) -> Result<()> + Send + 'static) -> Self {
         persist::RESTORE_HOOKS
             .lock()
@@ -1733,7 +1733,7 @@ fn finish_early(name: &str) -> (Hook, Seen) {
                 taken.extend(rows.iter().map(|row| (group, row.id)));
             }
         }
-        restores += usize::from(restores == 1 || op != "p:progress");
+        restores += usize::from(restores == 1 || op.starts_with("e:"));
         Ok(())
     });
     (hook, seen)
@@ -1831,6 +1831,498 @@ fn recovery_merges_subscriptions_saved_separately_for_one_job() {
     drop(hook);
     assert_eq!(*seen.lock().unwrap(), [("a", only.id), ("b", only.id)]);
     q.close().unwrap();
+    peer.close().unwrap();
+    wipe(&name);
+}
+
+#[test]
+fn a_recovery_cut_at_any_point_neither_loses_nor_repeats_a_job() {
+    if !enabled() {
+        return;
+    }
+    for groups in [&["a"][..], &["a", "b"]] {
+        for grace in [0, 3_600_000] {
+            cut_anywhere(groups, grace);
+        }
+    }
+}
+fn cut_anywhere(groups: &[&'static str], grace: i64) {
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let extra = json!({"autoBatch":false,"completionGraceMs":grace});
+    let q = open_with(&name, store.clone(), extra.clone());
+    let last = groups[groups.len() - 1];
+    for name in groups {
+        let o = ConsumerOptions {
+            max_retries: 3,
+            retry_delay_ms: 1,
+            ..Default::default()
+        };
+        group(&q, 1, name, o);
+    }
+    let batch: Vec<Job> = (0..46).map(|_| job(None)).collect();
+    let single = |j: &Job| {
+        let event = Event::new(j.id, "job", &j.payload);
+        assert!(q.publish_event(1, event, None).unwrap());
+    };
+    batch[..2].iter().for_each(single);
+    publish(&q, 1, &batch[2..42]);
+    batch[42..].iter().for_each(single);
+    let done = q.consume_events(1, "a", 9, false).unwrap();
+    assert_eq!(q.ack_events(1, "a", &done).unwrap(), done.len());
+    // These jobs return on their own, so a later object holds copies that the first one lacks.
+    let held = q.consume_events(1, last, 7, false).unwrap();
+    sleep(40);
+    q.maintain_persistence(false).unwrap();
+    assert_eq!(q.fail_events(1, last, &held, "retry").unwrap(), held.len());
+    sleep(40);
+    q.maintain(&mut vec![Backoff::new(0); q.n()]).unwrap();
+    sleep(40);
+    q.maintain_persistence(false).unwrap();
+    q.close().unwrap();
+    // A new epoch saves every waiting job again.
+    open_with(&name, store.clone(), extra.clone())
+        .close()
+        .unwrap();
+    assert_eq!(count(&store), 3);
+    let mut want: Vec<(&str, Uuid)> = Vec::new();
+    for &group in groups {
+        let left = batch
+            .iter()
+            .filter(|j| group != "a" || !done.iter().any(|d| d.id == j.id));
+        want.extend(left.map(|j| (group, j.id)));
+    }
+    want.sort();
+
+    for other in [false, true] {
+        for early in 1..=groups.len() {
+            for cut in 1.. {
+                wipe(&name);
+                let saved = Arc::new(MemoryPersistenceStore::default());
+                *saved.objects.lock().unwrap() = store.objects.lock().unwrap().clone();
+                let (calls, seen) = (Arc::new(AtomicUsize::new(0)), Seen::default());
+                let sent = calls.clone();
+                let hook = Hook::on(&name, move |_, _| {
+                    if sent.fetch_add(1, Ordering::SeqCst) + 1 >= cut {
+                        return Err("lost connection".into());
+                    }
+                    Ok(())
+                });
+                let read = |q: &DistributedQueue, groups: &[&'static str]| {
+                    for &group in groups {
+                        loop {
+                            let rows = match q.consume_events(1, group, 64, false) {
+                                Ok(rows) => rows,
+                                Err(e) if e.to_string().contains("unknown consumer group") => break,
+                                Err(e) => panic!("{e}"),
+                            };
+                            if rows.is_empty() {
+                                break;
+                            }
+                            assert_eq!(q.ack_events(1, group, &rows).unwrap(), rows.len());
+                            let mut seen = seen.lock().unwrap();
+                            seen.extend(rows.iter().map(|row| (group, row.id)));
+                        }
+                    }
+                };
+                // The pass at open meets the cut.
+                let peer = open_with(&name, saved.clone(), extra.clone());
+                drop(hook);
+                read(&peer, &groups[..early]);
+                let next = other.then(|| {
+                    // The stopped worker's lease runs out.
+                    redis::cmd("HDEL")
+                        .arg(format!("{{tammar:{name}}}:groups"))
+                        .arg("#persist:lease")
+                        .query::<()>(&mut connection())
+                        .unwrap();
+                    open_with(&name, saved.clone(), extra.clone())
+                });
+                let q = next.as_ref().unwrap_or(&peer);
+                q.maintain_persistence(false).unwrap();
+                q.maintain_persistence(false).unwrap();
+                read(q, groups);
+                let mut seen = seen.lock().unwrap().clone();
+                seen.sort();
+                assert_eq!(
+                    seen, want,
+                    "groups {groups:?}, grace {grace}, other {other}, {early} read, call {cut}"
+                );
+                if let Some(next) = next {
+                    next.close().unwrap();
+                }
+                peer.close().unwrap();
+                if calls.load(Ordering::SeqCst) < cut {
+                    break;
+                }
+            }
+        }
+    }
+    wipe(&name);
+}
+
+#[test]
+fn a_recovery_that_an_earlier_version_interrupted_keeps_what_it_finished() {
+    if !enabled() {
+        return;
+    }
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let extra = json!({"autoBatch":false,"completionGraceMs":0});
+    let q = open_with(&name, store.clone(), extra.clone());
+    for name in ["a", "b"] {
+        let o = ConsumerOptions {
+            max_retries: 3,
+            retry_delay_ms: 1,
+            ..Default::default()
+        };
+        group(&q, 1, name, o);
+    }
+    let batch: Vec<Job> = (0..12).map(|_| job(None)).collect();
+    let single = |q: &DistributedQueue, j: &Job| {
+        let event = Event::new(j.id, "job", &j.payload);
+        assert!(q.publish_event(1, event, None).unwrap());
+    };
+    single(&q, &batch[0]);
+    publish(&q, 1, &batch[1..6]);
+    let held = q.consume_events(1, "b", 1, false).unwrap();
+    sleep(40);
+    q.maintain_persistence(false).unwrap();
+    assert_eq!(q.fail_events(1, "b", &held, "retry").unwrap(), 1);
+    q.close().unwrap();
+    // The next epoch saves these jobs again, with newer ones and the copy that b was holding.
+    let next = open_with(&name, store.clone(), extra.clone());
+    single(&next, &batch[6]);
+    publish(&next, 1, &batch[7..]);
+    sleep(40);
+    next.maintain(&mut vec![Backoff::new(0); next.n()]).unwrap();
+    sleep(40);
+    next.maintain_persistence(false).unwrap();
+    next.close().unwrap();
+    let keys: Vec<String> = store.objects.lock().unwrap().keys().cloned().collect();
+    assert!(keys.len() > 1);
+    wipe(&name);
+    // Earlier versions finished an object once its own jobs were back.
+    redis::cmd("HSET")
+        .arg(format!("{{tammar:{name}}}:persist:restoring"))
+        .arg(&keys[0])
+        .arg("+")
+        .query::<()>(&mut connection())
+        .unwrap();
+    let peer = open_with(&name, store, extra);
+    peer.maintain_persistence(false).unwrap();
+    assert_eq!(ids(&drain(&peer, 1, "a")), want(&batch[6..]));
+    let left = std::iter::once(&batch[0]).chain(&batch[6..]);
+    assert_eq!(ids(&drain(&peer, 1, "b")), want(left));
+    peer.close().unwrap();
+    wipe(&name);
+}
+
+// Each run empties shards before a different call of the recovery, once or again and again.
+#[test]
+fn a_recovery_that_loses_its_shard_again_starts_over() {
+    if !enabled() {
+        return;
+    }
+    lose_anywhere(1, &[0], 1);
+    lose_anywhere(2, &[0], 1);
+    lose_anywhere(2, &[0, 1], 3);
+}
+fn lose_anywhere(shards: usize, lost: &[usize], times: usize) {
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let open = |store: &Arc<MemoryPersistenceStore>, age: i64| {
+        let mut o = options(
+            &name,
+            json!({"shards":vec![url(); shards],"autoBatch":false,"completionGraceMs":0}),
+        );
+        o.as_object_mut().unwrap().remove("url");
+        o["persistence"]["ageMs"] = json!(age);
+        open_with_options(o, store.clone())
+    };
+    let copy = |store: &Arc<MemoryPersistenceStore>| {
+        let copy = Arc::new(MemoryPersistenceStore::default());
+        *copy.objects.lock().unwrap() = store.objects.lock().unwrap().clone();
+        copy
+    };
+    let q = open(&store, 20);
+    for name in ["a", "b"] {
+        group(&q, 1, name, Default::default());
+    }
+    let batch: Vec<Job> = (0..46).map(|_| job(None)).collect();
+    publish(&q, 1, &batch[..40]);
+    for j in &batch[40..] {
+        let event = Event::new(j.id, "job", &j.payload);
+        assert!(q.publish_event(1, event, None).unwrap());
+    }
+    sleep(25);
+    q.maintain_persistence(false).unwrap();
+    let node = |&shard: &usize| q.node(shard).unwrap().prefix.clone();
+    let lost: Vec<String> = lost.iter().map(node).collect();
+    q.close().unwrap();
+    for at in 1.. {
+        wipe(&name);
+        let saved = copy(&store);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sent, lost, mut left) = (calls.clone(), lost.clone(), times);
+        let hook = Hook::on(&name, move |_, _| {
+            let n = sent.fetch_add(1, Ordering::SeqCst) + 1;
+            if left > 0 && n >= at && (n - at) % 5 == 0 {
+                left -= 1;
+                lost.iter().for_each(|prefix| wipe(&prefix[8..]));
+            }
+            Ok(())
+        });
+        let peer = open(&saved, 1);
+        for _ in 0..=times {
+            peer.maintain_persistence(false).unwrap();
+        }
+        let done = calls.load(Ordering::SeqCst) < at;
+        drop(hook);
+        // The new epoch replaces the saved objects. A loss after that shows whether it holds every job.
+        for _ in 0..3 {
+            sleep(3);
+            peer.maintain_persistence(true).unwrap();
+        }
+        peer.close().unwrap();
+        let old = store.objects.lock().unwrap();
+        let left = saved.objects.lock().unwrap();
+        assert!(!left.keys().any(|key| old.contains_key(key)));
+        drop((old, left));
+        wipe(&name);
+        let last = open(&saved, 20);
+        for group in ["a", "b"] {
+            assert_eq!(
+                ids(&drain_with_limit(&last, 1, group, 64)),
+                want(&batch),
+                "{shards} shards, {times} times, group {group}, call {at}"
+            );
+        }
+        last.close().unwrap();
+        if done {
+            break;
+        }
+    }
+    wipe(&name);
+}
+
+// A replica that takes over can miss the last writes that were confirmed.
+#[test]
+fn a_recovery_sends_again_what_a_failover_dropped() {
+    if !enabled() {
+        return;
+    }
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let extra = json!({"autoBatch":false,"completionGraceMs":0});
+    let q = open_with(&name, store.clone(), extra.clone());
+    group(&q, 1, "a", Default::default());
+    let batch: Vec<Job> = (0..1300).map(|_| job(None)).collect();
+    publish(&q, 1, &batch[..1000]);
+    for j in &batch[1000..] {
+        let event = Event::new(j.id, "job", &j.payload);
+        assert!(q.publish_event(1, event, None).unwrap());
+    }
+    sleep(40);
+    q.maintain_persistence(false).unwrap();
+    q.close().unwrap();
+    for dropped in ["e:pack", "e:restore"] {
+        wipe(&name);
+        let (space, mut c) = (name.clone(), connection());
+        let mut saved: Option<Vec<(String, Vec<u8>)>> = None;
+        let mut restored = false;
+        let hook = Hook::on(&name, move |op, _| {
+            if restored {
+                return Ok(());
+            }
+            if let Some(saved) = &saved {
+                wipe(&space);
+                for (key, value) in saved {
+                    redis::cmd("RESTORE")
+                        .arg(key)
+                        .arg(0)
+                        .arg(value)
+                        .query::<()>(&mut c)?;
+                }
+                restored = true;
+            } else if op == dropped {
+                let keys: Vec<String> = redis::cmd("KEYS")
+                    .arg(format!("{{tammar:{space}}}:*"))
+                    .query(&mut c)?;
+                let mut rows = Vec::new();
+                for key in keys {
+                    let value = redis::cmd("DUMP").arg(&key).query(&mut c)?;
+                    rows.push((key, value));
+                }
+                saved = Some(rows);
+            }
+            Ok(())
+        });
+        let peer = open_with(&name, store.clone(), extra.clone());
+        peer.maintain_persistence(false).unwrap();
+        drop(hook);
+        let seen = ids(&drain_with_limit(&peer, 1, "a", 64));
+        assert_eq!(seen, want(&batch), "{dropped}");
+        peer.close().unwrap();
+    }
+    wipe(&name);
+}
+
+// A memory store that reports each call before it runs and after its reply.
+struct Watched {
+    inner: Arc<MemoryPersistenceStore>,
+    seen: Box<dyn Fn(&str) + Send + Sync>,
+}
+impl Watched {
+    fn run<T>(&self, op: &str, call: impl FnOnce(&MemoryPersistenceStore) -> T) -> T {
+        (self.seen)(op);
+        let reply = call(&self.inner);
+        (self.seen)(op);
+        reply
+    }
+}
+impl PersistenceStore for Watched {
+    fn put(&self, key: &str, body: &[u8]) -> Result<()> {
+        self.run("put", |s| s.put(key, body))
+    }
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.run("get", |s| s.get(key))
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.run("list", |s| s.list(prefix))
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.run("delete", |s| s.delete(key))
+    }
+}
+
+// Another worker lists the objects right after the loss, and reads them once the old holder is done.
+#[test]
+fn a_late_delete_keeps_what_the_next_recovery_needs() {
+    if !enabled() {
+        return;
+    }
+    for at in 1.. {
+        let name = namespace();
+        let store = Arc::new(MemoryPersistenceStore::default());
+        let (left, sweeping) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(())));
+        let recovery = Arc::new(Mutex::new(None));
+        let lose = {
+            let (name, store) = (name.clone(), store.clone());
+            let (sweeping, recovery) = (sweeping.clone(), recovery.clone());
+            move || {
+                wipe(&name);
+                let (listed, wait) = mpsc::channel();
+                let (opened, sweeping) = (listed.clone(), sweeping.clone());
+                let late = Watched {
+                    inner: store.clone(),
+                    seen: Box::new(move |op| {
+                        if op == "get" {
+                            let _ = listed.send(());
+                            drop(sweeping.lock());
+                        }
+                    }),
+                };
+                let name = name.clone();
+                *recovery.lock().unwrap() = Some(thread::spawn(move || {
+                    let q = open_with(&name, Arc::new(late), json!({}));
+                    let _ = opened.send(());
+                    q
+                }));
+                wait.recv().unwrap();
+            }
+        };
+        let calls = left.clone();
+        let watched = Watched {
+            inner: store.clone(),
+            seen: Box::new(move |_| {
+                if calls.load(Ordering::SeqCst) > 0 && calls.fetch_sub(1, Ordering::SeqCst) == 1 {
+                    lose();
+                }
+            }),
+        };
+        let q = open_with(&name, Arc::new(watched), json!({}));
+        let o = ConsumerOptions {
+            max_retries: 3,
+            retry_delay_ms: 1,
+            ..Default::default()
+        };
+        group(&q, 1, "a", o);
+        let batch: Vec<Job> = (0..3).map(|_| job(None)).collect();
+        for j in &batch {
+            let event = Event::new(j.id, "job", &j.payload);
+            assert!(q.publish_event(1, event, None).unwrap());
+        }
+        sleep(25);
+        q.maintain_persistence(false).unwrap();
+        // The retries move to a new object, which leaves the first one without a job.
+        let held = q.consume_events(1, "a", 3, false).unwrap();
+        assert_eq!(q.fail_events(1, "a", &held, "retry").unwrap(), 3);
+        sleep(25);
+        q.maintain(&mut vec![Backoff::new(0); q.n()]).unwrap();
+        sleep(25);
+        let sweep = sweeping.lock().unwrap();
+        left.store(at, Ordering::SeqCst);
+        q.maintain_persistence(true).unwrap();
+        left.store(0, Ordering::SeqCst);
+        drop(sweep);
+        let next = recovery.lock().unwrap().take();
+        let done = next.is_none();
+        if let Some(next) = next {
+            let next: DistributedQueue = next.join().unwrap();
+            next.maintain_persistence(false).unwrap();
+            assert_eq!(ids(&drain(&next, 1, "a")), want(&batch), "call {at}");
+            next.close().unwrap();
+        }
+        q.close().unwrap();
+        wipe(&name);
+        if done {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_recovery_plans_again_without_a_gone_object() {
+    if !enabled() {
+        return;
+    }
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let q = open(&name, &store);
+    group(&q, 1, "a", Default::default());
+    // Too much to keep between the plan and the restore, so each object is read again.
+    let batch: Vec<Job> = (0..18_000)
+        .map(|_| Job {
+            id: Uuid::new_v4(),
+            payload: noise(512),
+            at: None,
+        })
+        .collect();
+    publish_all(&q, 1, &batch);
+    sleep(25);
+    q.maintain_persistence(false).unwrap();
+    q.close().unwrap();
+    let old: Vec<String> = store.objects.lock().unwrap().keys().cloned().collect();
+    open(&name, &store).close().unwrap();
+    let planned = count(&store);
+    wipe(&name);
+    let (reads, objects) = (Arc::new(AtomicUsize::new(0)), store.clone());
+    let read = reads.clone();
+    let watched = Watched {
+        inner: store,
+        seen: Box::new(move |op| {
+            // Two calls for each read.
+            if op == "get" && read.fetch_add(1, Ordering::SeqCst) >= 2 * planned {
+                let mut objects = objects.objects.lock().unwrap();
+                old.iter().for_each(|key| drop(objects.remove(key)));
+            }
+        }),
+    };
+    let peer = open_with(&name, Arc::new(watched), json!({}));
+    peer.maintain_persistence(false).unwrap();
+    assert!(reads.load(Ordering::SeqCst) > 2 * planned);
+    assert_eq!(ids(&drain_with_limit(&peer, 1, "a", 512)), want(&batch));
     peer.close().unwrap();
     wipe(&name);
 }

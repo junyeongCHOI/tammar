@@ -38,6 +38,12 @@ local function progress(done,ranges,page,size)
     parts[#parts+1]=string.sub(done,from)
     call('HSET',idx(1),page,table.concat(parts))
 end
+local function leaseHolder()
+    local lease=call('HGET',G,'#persist:lease')
+    if not lease then return false,0 end
+    local owner,expiry=string.match(lease,'^(.*)|(%d+)$')
+    return owner,tonumber(expiry)
+end
 `;
 
 // Persistence only reads ready jobs. A lease and the shard's epoch marker fence each holder.
@@ -89,26 +95,38 @@ if op=='p:pages' then
 end
 if op=='p:restores' then return call('ZRANGEBYSCORE',idx(1),'-inf',now,'LIMIT',0,16) end
 if op=='p:progress' then
-    if p.clear then return call('DEL',idx(1)) end
-    if p.finish then call('HSET',idx(1),p.field,'+') end
-    if p.start then call('HSETNX',idx(1),p.field,'') end
-    return call('HGET',idx(1),p.field) or false
+    -- Another recovery may have begun since the caller's epoch.
+    if p.clear then return call('HGET',G,'#persist')==p.epoch and call('DEL',idx(1)) or 0 end
+    -- Returns each object's map of restored slots, or '+' once the object is finished.
+    local out={}
+    for i,field in ipairs(p.fields) do
+        out[i]=call('HSETNX',idx(1),field,'')==1 and '' or call('HGET',idx(1),field)
+    end
+    return out
 end
 if op=='p:lease' or op=='p:scan' then
-    local lease=call('HGET',G,'#persist:lease')
-    local owner,expiry=false,0
-    if lease then
-        owner,expiry=string.match(lease,'^(.*)|(%d+)$')
-        expiry=tonumber(expiry)
-    end
+    local owner,expiry=leaseHolder()
     local marker=call('HGET',G,'#persist') or false
     if op=='p:lease' then
-        if owner~=p.token and expiry>now then return {0,marker} end
+        -- A held lease that is gone means the shard lost its data since.
+        if owner~=p.token and (expiry>now or p.held) then return {0,marker} end
         if p.release then
             call('HDEL',G,'#persist:lease')
             return {0,marker}
         end
         if p.epoch and marker==p.expect then
+            -- A recovery ends only while the shard still has every mark that the caller saw or set.
+            for i,field in ipairs(p.fields or {}) do
+                local saved,want=call('HGET',idx(1),field),body(i)
+                if saved~=want then
+                    if not saved or want=='+' then return {0,marker} end
+                    for j=1,#want do
+                        local b=string.byte(want,j)
+                        if bit.band(string.byte(saved,j) or 0,b)~=b then return {0,marker} end
+                    end
+                end
+            end
+            for _,field in ipairs(p.fields or {}) do call('HSET',idx(1),field,'+') end
             marker=p.epoch
             call('HSET',G,'#persist',marker)
         end
@@ -247,6 +265,8 @@ if op=='e:restore' then
     end
     local invalid=eventKeysError(false,true)
     if invalid then return invalid end
+    -- Recovery stops once another worker holds the shard or the shard lost its data again.
+    if p.page and p.recover and leaseHolder()~=p.recover then return {} end
     -- A closed lane cannot take the jobs back. Retrying would not change that.
     local closed=not canPublish(p.lane)
     local done=''

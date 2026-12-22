@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tammar"
-version = "1.8.0"
+version = "1.8.1"
 description = "Async Valkey job queue with scheduling, shared rate limits and independent consumer groups."
 keywords = ["valkey", "job-queue", "asyncio", "scheduling", "zstd"]
 readme = "python/README.md"

@@ -417,9 +417,10 @@ test('an interrupted recovery continues without restoring an item twice', async 
   const peer = open(t, name, store, { onIdleError: error => errors.push(error) })
   // Fail every batch after the first 256 items until the connection returns.
   const run = peer.engine.run.bind(peer.engine)
-  let calls = 0, failing = true
+  let calls = 0, sent = 0, failing = true
   peer.engine.run = (op, ...rest) => {
     if (op === 'e:restore' && failing && ++calls > 1) throw new Error('lost connection')
+    if (op === 'e:restore') sent += rest[0].items.length
     return run(op, ...rest)
   }
   // The background pass or this call meets the failure. Either way the next pass continues.
@@ -432,6 +433,7 @@ test('an interrupted recovery continues without restoring an item twice', async 
   await peer.maintainPersistence()
   first.push(...await drainPages(peer, 1, 'a'))
   assert.deepEqual(ids(first), ids(jobs))
+  assert.equal(sent, jobs.length, 'a restored job is not sent again')
 })
 
 test('a lapsed lease keeps its epoch while no other worker took the shard', async t => {
@@ -805,13 +807,15 @@ test('an interrupted packed recovery continues without restoring a job twice', a
   const peer = interruptedPeer(t, name, store, { completionGraceMs: 0 })
   const run = peer.engine.run.bind(peer.engine)
   let packs = 0, failing = true
-  peer.engine.run = (op, ...rest) => op === 'e:pack' && failing && ++packs > 1
+  peer.engine.run = (op, ...rest) => op === 'e:pack' && ++packs > 1 && failing
     ? Promise.reject(new Error('lost connection')) : run(op, ...rest)
   await assert.rejects(peer.maintainPersistence(), /lost connection/)
   const seen = await drainPages(peer, 1, 'a')
   assert.equal(seen.length, 1000)
   failing = false
+  packs = 0
   await peer.maintainPersistence()
+  assert.equal(packs, 2, 'a restored packet is not sent again')
   seen.push(...await drainPages(peer, 1, 'a'))
   assert.deepEqual(ids(seen), ids(batch))
 })
@@ -1003,4 +1007,338 @@ test('recovery merges subscriptions saved separately for one job', async t => {
   }
   await peer.maintainPersistence()
   assert.deepEqual(seen, ['a' + only.eventId, 'b' + only.eventId])
+})
+
+// Each run stops recovery at a different call to Valkey or the store, before it is sent or before its reply arrives.
+for (const groups of [['a'], ['a', 'b']]) for (const grace of [0, 3_600_000])
+  test(`a recovery cut at any point neither loses nor repeats a job (groups ${groups}, grace ${grace})`, { timeout: 120_000 }, async t => {
+  const name = namespace()
+  const store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const options = { completionGraceMs: grace, autoBatch: false }
+  const q = await openFresh(t, name, store, options)
+  for (const group of groups) await q.createConsumerGroup(1, group, { maxRetries: 3, retryDelayMs: 1 })
+  const jobs = Array.from({ length: 46 }, () => job())
+  await publishSingles(q, jobs.slice(0, 2))
+  await q.publishEvents(1, jobs.slice(2, 42))
+  await publishSingles(q, jobs.slice(42))
+  const finished = new Set()
+  for (const row of await q.consumeEvents(1, 'a', 9)) {
+    finished.add('a' + row.eventId)
+    assert.equal(await q.ackEvent(1, 'a', row.receipt), true)
+  }
+  // These jobs return on their own, so a later object holds copies that the first one lacks.
+  const held = await q.consumeEvents(1, groups.at(-1), 7)
+  await waitForAge()
+  await q.maintainPersistence()
+  for (const row of held) await q.failEvent(1, groups.at(-1), row.receipt, 'retry')
+  await waitForAge()
+  await q.maintainConsumerEvents()
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.close()
+  // A new epoch saves every waiting job again.
+  const next = open(t, name, store, options)
+  await next.maintainPersistence()
+  await next.close()
+  assert.equal(store.objects.size, 3)
+  const expected = groups.flatMap(group => jobs.map(e => group + e.eventId)).filter(key => !finished.has(key)).sort()
+
+  const reader = open(t, name, undefined, options)
+  for (const resume of ['same', 'other', 'stalled']) for (const early of groups.map((_, i) => groups.slice(0, i + 1)))
+    for (const reply of [false, true]) for (let at = 1, cut = true; cut; at++) {
+    cut = false
+    await wipe(client, name)
+    const saved = new MemoryPersistenceStore()
+    for (const [key, bytes] of store.objects) saved.objects.set(key, bytes)
+    const errors = []
+    const peer = open(t, name, saved, { ...options, onIdleError: error => errors.push(error) })
+    let calls = 0, failing = true, stalled, go
+    const stall = new Promise(resolve => { stalled = resolve })
+    const wait = new Promise(resolve => { go = resolve })
+    const guard = call => async (...args) => {
+      const stop = async () => {
+        cut = true
+        if (resume !== 'stalled') throw new Error('lost connection')
+        stalled()
+        await wait
+      }
+      const n = ++calls
+      if (failing && (n === at && !reply || n > at && resume !== 'stalled')) await stop()
+      const result = await call(...args)
+      if (failing && n === at && reply) await stop()
+      return result
+    }
+    peer.engine.run = guard(peer.engine.run.bind(peer.engine))
+    saved.get = guard(saved.get.bind(saved))
+    const seen = []
+    const consume = async names => {
+      for (const group of names) seen.push(...(await drainPages(reader, 1, group).catch(error => {
+        assert.match(error.message, /unknown consumer group/)
+        return []
+      })).map(row => group + row.eventId))
+    }
+    const pass = peer.maintainPersistence().catch(error => errors.push(error))
+    await Promise.race([pass, stall])
+    // A job that only one subscription finished stays in Valkey for the other.
+    await consume(early)
+    let last = peer
+    if (resume !== 'same') {
+      // The stopped worker's lease runs out.
+      await client.hdel(`{tammar:${name}}:groups`, '#persist:lease')
+      last = open(t, name, saved, options)
+    }
+    failing = false
+    for (let i = 0; i < 4; i++) await last.maintainPersistence()
+    await consume(groups)
+    await last.close()
+    go()
+    await pass
+    await consume(groups)
+    await peer.close()
+    for (const error of errors.flatMap(error => error.errors ?? error)) assert.match(error.message, /lost connection/)
+    assert.deepEqual(seen.sort(), expected, `${resume}, ${early} read, call ${at}, ${reply ? 'after' : 'before'} the reply`)
+  }
+})
+
+// Earlier versions finished an object once its own jobs were back. 1.7 restored only that object's copies of a job.
+// 1.8 also restored those in later objects, and only the completion history shows that they are done.
+for (const { version, completionGraceMs, again } of [
+  { version: '1.7', completionGraceMs: 0, again: true },
+  { version: '1.8', completionGraceMs: 3_600_000, again: false },
+  // Known limit. Without history this looks like 1.7, where the copy is still needed.
+  { version: '1.8', completionGraceMs: 0, again: true },
+]) test(`a recovery that ${version} interrupted keeps what it finished with ${completionGraceMs} ms of history`, async t => {
+  const name = namespace()
+  const store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const options = { completionGraceMs, autoBatch: false }
+  const q = await openFresh(t, name, store, options)
+  for (const group of ['a', 'b']) await q.createConsumerGroup(1, group, { maxRetries: 3, retryDelayMs: 1 })
+  const [held, ...jobs] = Array.from({ length: 12 }, () => job())
+  await q.publishEvent(1, held)
+  await q.publishEvents(1, jobs.slice(0, 5))
+  const { receipt } = await q.consumeEvent(1, 'b')
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.failEvent(1, 'b', receipt, 'retry')
+  await q.close()
+  // The next epoch saves these jobs again, with newer ones and the copy that b was holding.
+  const next = open(t, name, store, options)
+  await next.publishEvent(1, jobs[5])
+  await next.publishEvents(1, jobs.slice(6))
+  await waitForAge()
+  await next.maintainConsumerEvents()
+  await waitForAge()
+  await next.maintainPersistence()
+  await next.close()
+  const [first, ...later] = await store.list('')
+  assert.ok(later.length)
+  await wipe(client, name)
+  if (version === '1.8') {
+    const old = open(t, name, undefined, options)
+    for (const group of ['a', 'b']) await old.createConsumerGroup(1, group)
+    await old.publishEvents(1, [held, ...jobs.slice(0, 5)])
+    for (const group of ['a', 'b']) assert.equal((await drainPages(old, 1, group)).length, 6)
+  }
+  await client.hset(`{tammar:${name}}:persist:restoring`, first, '+')
+  const peer = open(t, name, store, options)
+  await peer.maintainPersistence()
+  assert.deepEqual(ids(await drainPages(peer, 1, 'a')), ids(jobs.slice(5)))
+  assert.deepEqual(ids(await drainPages(peer, 1, 'b')), ids(again ? [held, ...jobs.slice(5)] : jobs.slice(5)))
+})
+
+// Each run empties shards at a different call of the recovery, before it is sent or after its reply, once or again and again.
+for (const { title, count, lost, times } of [
+  { title: 'the only shard', count: 1, lost: [0], times: 1 },
+  { title: 'one of two shards', count: 2, lost: [0], times: 1 },
+  { title: 'both shards', count: 2, lost: [0, 1], times: 3 },
+]) test(`a recovery that loses ${title} again at any point starts over`, { timeout: 120_000 }, async t => {
+  const name = namespace()
+  const store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const options = { completionGraceMs: 0, autoBatch: false, shards: Array(count).fill(url), url: undefined }
+  const q = await openFresh(t, name, store, options)
+  for (const group of ['a', 'b']) await q.createConsumerGroup(1, group, { maxRetries: 3, retryDelayMs: 1 })
+  const jobs = Array.from({ length: 46 }, () => job())
+  await publishSingles(q, jobs.slice(0, 2))
+  await q.publishEvents(1, jobs.slice(2, 42))
+  await publishSingles(q, jobs.slice(42))
+  const held = await q.consumeEvents(1, 'b', 7)
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.failEvents(1, 'b', held.map(row => row.receipt), 'retry')
+  await waitForAge()
+  await q.maintainConsumerEvents()
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.close()
+  const expected = ['a', 'b'].flatMap(group => jobs.map(e => group + e.eventId)).sort()
+
+  const lose = async shards => {
+    for (const shard of shards) {
+      const keys = await client.keys(q.engine.nodes[shard].prefix + '*')
+      if (keys.length) await client.del(...keys)
+    }
+  }
+  const all = q.engine.nodes.map((_, i) => i)
+  for (const reply of [false, true]) for (let at = 1, more = true; more; at++) {
+    more = false
+    await lose(all)
+    const saved = new MemoryPersistenceStore()
+    for (const [key, bytes] of store.objects) saved.objects.set(key, bytes)
+    const errors = []
+    const peer = open(t, name, saved, { ...options, persistenceAgeMs: 1, onIdleError: error => errors.push(error) })
+    let calls = 0, left = times
+    const guard = call => async (...args) => {
+      const n = ++calls
+      const now = left > 0 && n >= at && (n - at) % 5 === 0
+      if (now) {
+        more = true
+        left--
+      }
+      if (now && !reply) await lose(lost)
+      const result = await call(...args)
+      if (now && reply) await lose(lost)
+      return result
+    }
+    for (const node of peer.engine.nodes) node.run = guard(node.run.bind(node))
+    saved.get = guard(saved.get.bind(saved))
+    for (let i = 0; i < times + 2; i++) await peer.maintainPersistence()
+    left = 0
+    // The new epoch replaces the saved objects. A loss after that shows whether it holds every job.
+    for (let i = 0; i < 3; i++) {
+      await waitUntil(Date.now() + 3)
+      await peer.maintainPersistence({ sweep: true })
+    }
+    assert.ok(![...saved.objects.keys()].some(key => store.objects.has(key)), 'the old objects are gone')
+    await peer.close()
+    await lose(all)
+    const last = open(t, name, saved, options)
+    await last.maintainPersistence()
+    const seen = []
+    for (const group of ['a', 'b']) seen.push(...(await drainPages(last, 1, group)).map(row => group + row.eventId))
+    await last.close()
+    assert.deepEqual(errors, [])
+    assert.deepEqual(seen.sort(), expected, `call ${at}, ${reply ? 'after' : 'before'} the reply`)
+  }
+})
+
+// A replica that takes over can miss the last writes that were confirmed.
+test('a recovery sends again what a failover dropped', async t => {
+  const name = namespace()
+  const store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const options = { completionGraceMs: 0, autoBatch: false }
+  const q = await openFresh(t, name, store, options)
+  await q.createConsumerGroup(1, 'a')
+  const jobs = Array.from({ length: 1300 }, () => job())
+  await q.publishEvents(1, jobs.slice(0, 1000))
+  await publishSingles(q, jobs.slice(1000))
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.close()
+  for (const dropped of ['e:pack', 'e:restore']) {
+    await wipe(client, name)
+    const peer = open(t, name, store, options)
+    const run = peer.engine.run.bind(peer.engine)
+    let sent = 0
+    peer.engine.run = async (op, ...rest) => {
+      if (op !== dropped || sent++) return run(op, ...rest)
+      const keys = await client.keys(`{tammar:${name}}:*`)
+      const values = await Promise.all(keys.map(key => client.dumpBuffer(key)))
+      const reply = await run(op, ...rest)
+      await wipe(client, name)
+      await Promise.all(keys.map((key, i) => client.restore(key, 0, values[i])))
+      return reply
+    }
+    await peer.maintainPersistence()
+    await peer.maintainPersistence()
+    assert.deepEqual(ids(await drainPages(peer, 1, 'a')), ids(jobs), dropped)
+    await peer.close()
+  }
+})
+
+// Another worker lists the objects right after the loss, and reads them once the old holder is done.
+test('a holder that lost its shard during a sweep deletes nothing that the next recovery needs', async t => {
+  const client = await redis(t)
+  for (const reply of [false, true]) for (let at = 1, more = true; more; at++) {
+    more = false
+    const name = namespace(), store = new MemoryPersistenceStore()
+    const q = await openFresh(t, name, store)
+    await q.createConsumerGroup(1, 'a', { maxRetries: 3, retryDelayMs: 1 })
+    const jobs = Array.from({ length: 3 }, () => job())
+    await publishSingles(q, jobs)
+    await waitForAge()
+    await q.maintainPersistence()
+    // The retries move to a new object, which leaves the first one without a job.
+    await q.failEvents(1, 'a', (await q.consumeEvents(1, 'a', 3)).map(row => row.receipt), 'retry')
+    await waitForAge()
+    await q.maintainConsumerEvents()
+    await waitForAge()
+    let calls = 0, next, pass, go
+    const wait = new Promise(resolve => { go = resolve })
+    const lose = async () => {
+      more = true
+      await wipe(client, name)
+      const late = Object.create(store)
+      const listed = new Promise(resolve => {
+        late.get = async key => {
+          resolve()
+          await wait
+          return store.get(key)
+        }
+      })
+      next = open(t, name, late)
+      pass = next.maintainPersistence()
+      await Promise.race([pass, listed])
+    }
+    const guard = call => async (...args) => {
+      const now = ++calls === at
+      if (now && !reply) await lose()
+      const result = await call(...args)
+      if (now && reply) await lose()
+      return result
+    }
+    q.engine.run = guard(q.engine.run.bind(q.engine))
+    for (const op of ['put', 'delete', 'list']) q.persistence.settings.store[op] = guard(store[op].bind(store))
+    await q.maintainPersistence({ sweep: true })
+    go()
+    await pass
+    if (more) {
+      await next.maintainPersistence()
+      assert.deepEqual(ids(await drainPages(next, 1, 'a')), ids(jobs), `call ${at}, ${reply ? 'after' : 'before'} the reply`)
+      await next.close()
+    }
+    await q.close()
+  }
+})
+
+test('a recovery makes a new plan when an object that it planned is gone', async t => {
+  const name = namespace(), store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const q = await openFresh(t, name, store)
+  await q.createConsumerGroup(1, 'a')
+  // Too much to keep between the plan and the restore, so each object is read again.
+  const jobs = Array.from({ length: 18_000 }, () => job(null, randomBytes(512)))
+  for (let i = 0; i < jobs.length; i += 1000) await q.publishEvents(1, jobs.slice(i, i + 1000))
+  await waitForAge()
+  await q.maintainPersistence()
+  await q.close()
+  const old = [...store.objects.keys()]
+  const next = open(t, name, store)
+  await next.maintainPersistence()
+  await next.close()
+  const count = store.objects.size
+  await wipe(client, name)
+  const get = store.get.bind(store)
+  let reads = 0
+  store.get = async key => {
+    if (++reads > count) for (const key of old) store.objects.delete(key)
+    return get(key)
+  }
+  const peer = open(t, name, store)
+  for (let i = 0; i < 2; i++) await peer.maintainPersistence()
+  assert.ok(reads > count)
+  assert.deepEqual(ids(await drainPages(peer, 1, 'a')), ids(jobs))
 })

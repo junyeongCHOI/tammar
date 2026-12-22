@@ -305,12 +305,13 @@ begin=function()
     end
     s.rev,s.ticket=seq or '0',ticket or nil
     s.mine=request and request.id==change.id
-    if s.mine then s.request=nil end
+    if s.mine and ticket then s.request=nil end
     if ticket then return transfer(change,empty or nil) end
     return hold(change)
 end
 
 local step=s.step
+if step=='checked' then return done(ARGV[2]) end
 if not step then
     if gate=='0' then
         emit(0,'m:finish',{})
@@ -324,7 +325,8 @@ if not raw or (seq or '0')~=s.rev or (ticket or nil)~=s.ticket then
     if not s.mine then return begin() end
     if s.ticket then return done('1') end
     if call('HGET',G,'#applied')==s.rev then return done(call('HGET',G,'#reply')) end
-    return redis.error_reply('ERR Concurrent policy change completed. Read current settings.')
+    emit(0,'m:check',{op=s.request.op,params=s.request.params})
+    return send('checked')
 end
 local change=read(raw)
 if s.ticket then return payment(change.params.target,step) end

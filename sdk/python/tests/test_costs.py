@@ -266,7 +266,7 @@ class PersistenceCosts(unittest.IsolatedAsyncioTestCase):
         shard.recovery = ["jobs/0/one"]
         shard._lease = AsyncMock(return_value=(True, False))
         shard._begin = AsyncMock(return_value=True)
-        shard._run = AsyncMock(return_value=b"")
+        shard._run = AsyncMock(return_value=[b""])
         with patch("tammar._persistence._object_items", wraps=_object_items) as decode:
             await shard._recover()
             decode.assert_called_once()

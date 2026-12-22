@@ -59,6 +59,16 @@ local function roll(q,start)
 end
 `;
 
+// Why a subscription cannot be declared again with other settings.
+export const consumerConflict = String.raw`
+local function consumerConflict(g,filters,config)
+    for _,f in ipairs({'ackTimeoutMs','maxRetries','retryDelayMs','retryMaxMs','required','capacity','seconds'}) do
+        if g[f]~=config[f] then return 'ERR consumer group already has another policy' end
+    end
+    if encode(filters)~=encode(config.filters) then return 'ERR consumer group already has other filters' end
+end
+`;
+
 // Run under the local script lock or while taking a shard's configuration fence.
 export const removalLua = String.raw`
 local function removalBlocked(op,a)

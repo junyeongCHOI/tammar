@@ -1204,6 +1204,76 @@ if op=='m:finish' then
     end
     return 1
 end
+-- Another client finished this edit, and a later edit replaced its reply. Answer from the settings in force:
+-- done if they still match, the usual conflict for a declaration, otherwise lost to the later edit.
+if op=='m:check' then
+    local function same(a,b) return (a or cjson.null)==(b or cjson.null) end
+
+local function consumerConflict(g,filters,config)
+    for _,f in ipairs({'ackTimeoutMs','maxRetries','retryDelayMs','retryMaxMs','required','capacity','seconds'}) do
+        if g[f]~=config[f] then return 'ERR consumer group already has another policy' end
+    end
+    if encode(filters)~=encode(config.filters) then return 'ERR consumer group already has other filters' end
+end
+
+    local function consumer(op,a)
+        local gid=call('HGET',C,'n:'..a.lane..':'..a.name)
+        if op=='g:deleteConsumer' then return not gid and 'true' end
+        local q=gid and decode(call('HGET',C,'g:'..gid))
+        if not q then return end
+        local filters=q.filters or decode(call('HGET',C,'f:'..gid))
+        if op=='e:create' then
+            local conflict=consumerConflict(q,filters,a.config)
+            return conflict and '!'..conflict or gid
+        end
+        return (op=='e:pause' and same(q.paused,a.paused) or op=='e:filters' and encode(filters)==encode(a.filters)
+            or op=='e:rate' and same(q.capacity,a.capacity) and q.seconds==a.seconds) and '1'
+    end
+    local function lane(op,a)
+        local declared=op=='g:lane' and call('HEXISTS',G,'l'..a.lane)==1
+        local have,want={},{}
+        for _,k in ipairs(bindings(a.lane)) do
+            local group=decode(call('HGET',G,'q'..k)).state
+            if op=='g:lane' or (op=='g:groups' and group) or (op=='g:quotas' and not group) or k==a.key then have[k]=true end
+        end
+        if op=='g:attach' then want[a.key]=true end
+        for _,k in ipairs(a.keys or {}) do want[k]=true end
+        local match=op~='g:lane' or declared
+        for k in pairs(have) do match=match and want[k] end
+        for k in pairs(want) do match=match and have[k] end
+        return match and 'true' or declared and '!ERR Conflicting lane configuration'
+    end
+    local function policy(op,a)
+        local raw=call('HGET',G,'q'..a.key)
+        if op=='g:delete' or op=='g:deleteQuota' then return not raw and 'true' end
+        local q=raw and decode(raw)
+        if not q then return end
+        local rate=same(q.capacity,a.capacity) and q.seconds==a.seconds
+        if op=='g:create' or op=='g:quota' then
+            return not rate and '!ERR Conflicting quota policy' or (op=='g:quota' or q.state) and 'true'
+        end
+        if op=='g:fair' then
+            local digest=a.children~=cjson.null and redis.sha1hex(encode(a.children))
+            return same(type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair,digest) and 'true'
+        end
+        return (op=='g:rate' and rate and (not a.resume or q.state=='ACTIVE') or op=='g:state' and q.state==a.state
+            or op=='g:delay' and same(q.delay,a.afterSeconds) or op=='g:scale' and same(q.quantum,a.quantum)) and 'true'
+    end
+    local function retention(op,a)
+        local raw=call('HGET',G,'#retention:'..a.policy.id)
+        local t,next=raw and decode(raw),a.policy
+        if next.action=='keep' then return not t and 'true' end
+        return t and t.action==next.action and same(t.afterMs,next.afterMs) and same(t.duration,next.duration) and 'true'
+    end
+    local function check(op,a)
+        local held=a.policy and retention or a.name and consumer or a.lane and lane or policy
+        return held(op,a) or '!Concurrent policy change completed. Read current settings.'
+    end
+    if not p.params.items then return check(p.op,p.params) end
+    local out={}
+    for i,item in ipairs(p.params.items) do out[i]=check(item.op,item.params) end
+    return encode(out)
+end
 if p.ticket then
     local previous=call('HGET',G,'#ticket')
     if gate~=p.layout or (call('HGET',G,'#done') or '0')~=p.epoch then return -9 end
@@ -2527,14 +2597,19 @@ if op=='e:create' or op=='e:pause' or op=='e:filters' or op=='e:rate' or op=='e:
         local g=raw and decode(raw)
         if op=='e:create' then
             if g then
-                for _,f in ipairs({'ackTimeoutMs','maxRetries','retryDelayMs','retryMaxMs','required','capacity','seconds'}) do
-                    if g[f]~=p.config[f] then return err('consumer group already has another policy') end
-                end
-                local filters=encode(p.config.filters)
-                if encode(filtersFor(gid,nil,g))~=filters then return err('consumer group already has other filters') end
+
+local function consumerConflict(g,filters,config)
+    for _,f in ipairs({'ackTimeoutMs','maxRetries','retryDelayMs','retryMaxMs','required','capacity','seconds'}) do
+        if g[f]~=config[f] then return 'ERR consumer group already has another policy' end
+    end
+    if encode(filters)~=encode(config.filters) then return 'ERR consumer group already has other filters' end
+end
+
+                local conflict=consumerConflict(g,filtersFor(gid,nil,g),p.config)
+                if conflict then return redis.error_reply(conflict) end
                 if not g.name or g.filters then
                     g.name=p.name; g.filters=nil
-                    call('HSET',C,'g:'..gid,encode(g),'f:'..gid,filters)
+                    call('HSET',C,'g:'..gid,encode(g),'f:'..gid,encode(p.config.filters))
                 end
                 return gid
             end
@@ -6545,6 +6620,12 @@ local function progress(done,ranges,page,size)
     parts[#parts+1]=string.sub(done,from)
     call('HSET',idx(1),page,table.concat(parts))
 end
+local function leaseHolder()
+    local lease=call('HGET',G,'#persist:lease')
+    if not lease then return false,0 end
+    local owner,expiry=string.match(lease,'^(.*)|(%d+)$')
+    return owner,tonumber(expiry)
+end
 
 if op=='e:pack' then
     local dest,remember
@@ -6607,6 +6688,7 @@ if op=='e:pack' then
             seen[dest[i]]=true
         end
         if r.pages then
+            if leaseHolder()~=r.token then return 0 end
             -- Each saved copy is marked, the first in the calling object. A finished object takes no marks.
             local marked,total=0,0
             for i,m in ipairs(r.pages) do
@@ -6863,26 +6945,38 @@ if op=='p:pages' then
 end
 if op=='p:restores' then return call('ZRANGEBYSCORE',idx(1),'-inf',now,'LIMIT',0,16) end
 if op=='p:progress' then
-    if p.clear then return call('DEL',idx(1)) end
-    if p.finish then call('HSET',idx(1),p.field,'+') end
-    if p.start then call('HSETNX',idx(1),p.field,'') end
-    return call('HGET',idx(1),p.field) or false
+    -- Another recovery may have begun since the caller's epoch.
+    if p.clear then return call('HGET',G,'#persist')==p.epoch and call('DEL',idx(1)) or 0 end
+    -- Returns each object's map of restored slots, or '+' once the object is finished.
+    local out={}
+    for i,field in ipairs(p.fields) do
+        out[i]=call('HSETNX',idx(1),field,'')==1 and '' or call('HGET',idx(1),field)
+    end
+    return out
 end
 if op=='p:lease' or op=='p:scan' then
-    local lease=call('HGET',G,'#persist:lease')
-    local owner,expiry=false,0
-    if lease then
-        owner,expiry=string.match(lease,'^(.*)|(%d+)$')
-        expiry=tonumber(expiry)
-    end
+    local owner,expiry=leaseHolder()
     local marker=call('HGET',G,'#persist') or false
     if op=='p:lease' then
-        if owner~=p.token and expiry>now then return {0,marker} end
+        -- A held lease that is gone means the shard lost its data since.
+        if owner~=p.token and (expiry>now or p.held) then return {0,marker} end
         if p.release then
             call('HDEL',G,'#persist:lease')
             return {0,marker}
         end
         if p.epoch and marker==p.expect then
+            -- A recovery ends only while the shard still has every mark that the caller saw or set.
+            for i,field in ipairs(p.fields or {}) do
+                local saved,want=call('HGET',idx(1),field),body(i)
+                if saved~=want then
+                    if not saved or want=='+' then return {0,marker} end
+                    for j=1,#want do
+                        local b=string.byte(want,j)
+                        if bit.band(string.byte(saved,j) or 0,b)~=b then return {0,marker} end
+                    end
+                end
+            end
+            for _,field in ipairs(p.fields or {}) do call('HSET',idx(1),field,'+') end
             marker=p.epoch
             call('HSET',G,'#persist',marker)
         end
@@ -7019,6 +7113,8 @@ if op=='e:restore' then
     end
     local invalid=eventKeysError(false,true)
     if invalid then return invalid end
+    -- Recovery stops once another worker holds the shard or the shard lost its data again.
+    if p.page and p.recover and leaseHolder()~=p.recover then return {} end
     -- A closed lane cannot take the jobs back. Retrying would not change that.
     local closed=not canPublish(p.lane)
     local done=''

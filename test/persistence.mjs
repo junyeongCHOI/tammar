@@ -13,10 +13,10 @@ const ageMs = 20
 const waitForAge = (since = Date.now()) => waitUntil(since + ageMs)
 const job = (at = null, payload = randomBytes(48)) => ({ eventId: randomUUID(), type: 'job', payload, scheduledAt: at })
 
-function open(t, name, store, { persistenceAgeMs = ageMs, ...options } = {}) {
+function open(t, name, store, { persistenceAgeMs = ageMs, secret, ...options } = {}) {
   const queue = new Queue({
     url, namespace: name, maintenanceIntervalMs: 0, ...options,
-    persistence: store && { store, ageMs: persistenceAgeMs, intervalMs: 3_600_000, sweepMs: 3_600_000 },
+    persistence: store && { store, ageMs: persistenceAgeMs, intervalMs: 3_600_000, sweepMs: 3_600_000, secret },
   })
   t.after(() => queue.close())
   return queue
@@ -340,6 +340,58 @@ test(`a damaged ${kind} is skipped and the rest still return`, async t => {
   await peer.maintainPersistence()
   assert.deepEqual(ids(await drain(peer, 1, 'a')), [second.eventId])
   assert.match(errors[0].message, /damaged/)
+})
+
+test('with a secret, only objects signed for their key are restored', async t => {
+  const name = namespace(), secret = 's'.repeat(32)
+  const store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const signed = options => open(t, name, store, { ...options, secret })
+  const q = signed()
+  await q.maintainPersistence()
+  await q.createConsumerGroup(1, 'a')
+  const jobs = Array.from({ length: 4 }, () => job())
+  for (const e of jobs) {
+    await q.publishEvent(1, e)
+    await waitForAge()
+    await q.maintainPersistence()
+  }
+  const keys = [...store.objects.keys()].sort()
+  assert.equal(keys.length, 4)
+  const forged = Buffer.from(store.objects.get(keys[0]))
+  forged[forged.length - 1] ^= 1
+  store.objects.set(keys[0], forged)
+  store.objects.set(keys[1], store.objects.get(keys[1]).subarray(17 + 32))
+  store.objects.set(keys[2], store.objects.get(keys[3]))
+  await wipe(client, name)
+  const errors = []
+  await signed({ onIdleError: error => errors.push(error) }).maintainPersistence()
+  assert.deepEqual(ids(await drain(q, 1, 'a')), [jobs[3].eventId])
+  assert.equal(errors.length, 3)
+  for (const error of errors) assert.match(error.cause.message, /no valid signature/)
+})
+
+test('a worker without the secret still restores signed objects', async t => {
+  const name = namespace(), store = new MemoryPersistenceStore()
+  const client = await redis(t)
+  const q = open(t, name, store, { secret: Buffer.alloc(32, 1) })
+  await q.maintainPersistence()
+  await q.createConsumerGroup(1, 'a')
+  const e = job()
+  await q.publishEvent(1, e)
+  await waitForAge()
+  await q.maintainPersistence()
+  await wipe(client, name)
+  const peer = open(t, name, store)
+  await peer.maintainPersistence()
+  assert.deepEqual(ids(await drain(peer, 1, 'a')), [e.eventId])
+  assert.throws(() => open(t, name, store, { secret: 'short' }), /secret/)
+})
+
+nodeTest('the S3 store refuses an object over 1 GiB', async () => {
+  const store = new S3PersistenceStore({ bucket: 'test', client: { async send() {} } })
+  store.send = async () => ({ ContentLength: 2 ** 30 + 1, Body: { transformToByteArray: () => assert.fail('read') } })
+  await assert.rejects(store.get('key'), /exceeds 1 GiB/)
 })
 
 test('restoring waits for resume, and a plain resume drops the receipts', async t => {

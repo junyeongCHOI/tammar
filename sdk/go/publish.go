@@ -88,6 +88,9 @@ func signatures(lane string, events []Event) []byte {
 	return appendSignatures(make([]byte, 0, len(events)*sha256.Size), lane, events)
 }
 
+// Fields are joined by |, so a | in a fair key becomes a control character, which no key can contain.
+func signedKind(kind string) string { return strings.ReplaceAll(kind, "|", "\x1f") }
+
 func appendSignatures(digests []byte, lane string, events []Event) []byte {
 	h := sha256.New()
 	var prefix [192]byte
@@ -95,7 +98,7 @@ func appendSignatures(digests []byte, lane string, events []Event) []byte {
 		e := &events[i]
 		head := append(prefix[:0], lane...)
 		head = append(head, '|')
-		head = append(head, e.kind()...)
+		head = append(head, signedKind(e.kind())...)
 		head = append(head, '|')
 		if e.ScheduledAt.IsZero() {
 			head = append(head, "false"...)

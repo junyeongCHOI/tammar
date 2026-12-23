@@ -15,7 +15,7 @@ Tammar 是基于 Valkey 的后台任务队列。只需在 Node.js 中发布一�
 Node.js 22.x 需要 22.15 及以上版本，更新的主版本需使用 23.8 或更高版本。将 `VALKEY_URL` 设为 Valkey 9 的连接地址，或[在本地启动 Valkey](docs/guide.md#run-locally)。
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammar.git#main
+npm install git+https://github.com/junyeongCHOI/tammar.git#v1.9.0
 ```
 
 将以下代码保存为 `demo.mjs`，运行 `node demo.mjs`。`workers` 组会订阅队列 1，处理示例发布的任务并输出 `HELLO`。

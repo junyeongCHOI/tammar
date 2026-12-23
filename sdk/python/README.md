@@ -110,6 +110,7 @@ q = DistributedQueue(shards, namespace="jobs4", persistence={"store": store, "ag
 ```
 
 - `age_ms` defaults to 1 minute, `interval_ms` to 5 seconds and `sweep_ms` to 30 seconds. A scan writes at most one object per shard below 8 MiB, and only while a backlog keeps aging. The sweep deletes objects whose jobs all finished. Use S3 Standard.
+- Set `secret`, a `str` or `bytes` of at least 32 bytes, to [sign objects](../../docs/guide.md#saving-waiting-jobs-to-s3) and restore only signed ones.
 - Enable it with the same settings on every worker. One worker per shard holds a lease. Closing the queue releases it. `maintain_persistence(sweep=True)` runs a full pass now. Failures go to `on_idle_error`.
 - A store is any object with `put(key, body)`, `get(key)` returning `None` when absent, `list(prefix)` returning sorted keys and `delete(key)`. Methods may be sync or async. Sync methods run in a worker thread. Each call has a 60 s deadline, or 30 s for `delete`. `MemoryPersistenceStore` is for tests. `S3PersistenceStore` also accepts `client`, `endpoint` and `force_path_style`.
 - Restored jobs start at attempt zero and can repeat if they finished after their last save. Keep handlers idempotent. Use one prefix per namespace, keep the shard count, and delete the prefix before clearing a namespace on purpose.

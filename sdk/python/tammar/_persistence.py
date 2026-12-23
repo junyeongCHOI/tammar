@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import re
 import threading
@@ -17,12 +18,15 @@ import orjson
 
 from ._archive import _LIMIT, _bounded, _decode, _status
 from ._codec import _ARRAY, _U32, Codec, _uuids
-from ._protocol import FAIR, UUID, number
+from ._protocol import FAIR, UUID, number, signed_type
 
 _MIB = 1 << 20
 _OBJECT_BYTES = 8 * _MIB
 _CACHE_BYTES = 16 * _MIB
+_OBJECT_LIMIT = 1 << 30
 _MAGIC = b"TAMMAR-PERSIST/1\n"
+# A signed object is this prefix, an HMAC-SHA256 of its key and content, and then the content.
+_SIGNED = b"TAMMAR-PERSIST/2\n"
 _SIZE = Struct(">I")
 _PROGRESS = ("persist:restoring",)
 _NONE = -1
@@ -70,7 +74,12 @@ def persistence_options(c):
     if store is None or any(not callable(getattr(store, m, None)) for m in ("put", "get", "list", "delete")):
         raise TypeError("Expected a persistence store")
     interval = number(c.get("intervalMs", 5000), 100, 3600000)
-    return dict(store=store, interval=interval, age=number(c.get("ageMs", 60000), 1, 7 * 86400000),
+    secret = c.get("secret")
+    if secret is not None:
+        secret = secret.encode() if isinstance(secret, str) else bytes(memoryview(secret))
+        if len(secret) < 32:
+            raise ValueError("Expected a persistence secret of at least 32 bytes")
+    return dict(store=store, secret=secret, interval=interval, age=number(c.get("ageMs", 60000), 1, 7 * 86400000),
                 sweep=number(c.get("sweepMs", 30000), interval, 86400000), ttl=max(30000, 5 * interval))
 
 
@@ -122,12 +131,15 @@ class S3PersistenceStore:
 
     def _get(self, key):
         try:
-            body = self._send("get_object", key)["Body"]
+            response = self._send("get_object", key)
         except Exception as error:
             if _status(error) == 404:
                 return None
             raise
+        body = response["Body"]
         try:
+            if response.get("ContentLength", 0) > _OBJECT_LIMIT:
+                raise ValueError(f"Persistence object {key} exceeds 1 GiB")
             return body.read()
         finally:
             body.close()
@@ -238,6 +250,26 @@ def _encode(shard, sources, draft):
     return b"".join((_MAGIC, _SIZE.pack(len(header)), header, *draft.bodies))
 
 
+def _mac(secret, key, content):
+    h = hmac.new(secret, key.encode() + b"\0", sha256)
+    h.update(content)
+    return h.digest()
+
+
+def _seal_object(content, key, secret):
+    return b"".join((_SIGNED, _mac(secret, key, content), content)) if secret else content
+
+
+def _open_object(data, key, secret):
+    """Without a secret, signed objects are read unverified, so workers can receive the secret one by one."""
+    start = len(_SIGNED) + 32
+    signed = len(data) >= start and data[:len(_SIGNED)] == _SIGNED
+    content = data[start:] if signed else data
+    if secret and not (signed and hmac.compare_digest(_mac(secret, key, content), data[len(_SIGNED):start])):
+        raise ValueError("Persistence object has no valid signature")
+    return content
+
+
 def _decode_object(data):
     data = bytes(data)
     start = len(_MAGIC) + 4
@@ -300,7 +332,7 @@ async def restore_items(q, shard, lane, names, items, page=None, front=None):
             while first < len(indexes) and len(args) < 256 and size < 4 * _MIB:
                 uid, kind, at, ex, raw, targets, slot = items[indexes[first]]
                 wire = q._codec.encode(raw)
-                h = sha256(f"{lane}|{kind}|{'false' if at is False else at}|".encode())
+                h = sha256(f"{lane}|{signed_type(kind)}|{'false' if at is False else at}|".encode())
                 h.update(raw)
                 args.append([uid, urlsafe_b64encode(h.digest())[:-1].decode(), kind, at, ex, wire is not raw, targets,
                              slot if local and slot is not None else False])
@@ -553,7 +585,7 @@ async def _restore_packs(q, shard, page, packs, plan):
             bodies += [pack.raw if start == 0 and end == len(pack.parts) else _seal(pack.parts[start:end])
                        for pack, start, end, *_ in batch]
             if q._grace:
-                prefix = f"{lane}|{kind}|{'false' if at is False else at}|".encode()
+                prefix = f"{lane}|{signed_type(kind)}|{'false' if at is False else at}|".encode()
                 bodies.append(b"".join(sha256(prefix + part).digest()
                                        for pack, start, end, *_ in batch for part in pack.parts[start:end]))
                 p["digestVector"] = True
@@ -728,8 +760,10 @@ class _Shard:
         # Restoring reads an object again, unless all of them fit in memory.
         cached, size = {}, 0
 
-        def decode(data):
-            return asyncio.to_thread(_object_items, data, self.q._codec.limit)
+        def decode(key, data):
+            def run():
+                return _object_items(_open_object(data, key, self.s.get("secret")), self.q._codec.limit)
+            return asyncio.to_thread(run)
 
         async def load(key):
             return cached.get(key) or await _bounded(self.s["store"].get, key)
@@ -746,7 +780,7 @@ class _Shard:
             if not data:
                 continue
             try:
-                items = await decode(data)
+                items = await decode(key, data)
             except Exception as error:
                 # Retrying cannot repair a damaged object. Report it and restore the rest.
                 await self.q._report(_damaged(f"Skipped damaged persistence object {key}", error))
@@ -780,7 +814,7 @@ class _Shard:
                     # Its jobs were planned from this object. Without it, their other copies need a new plan.
                     if not data:
                         return self._reset()
-                    items = await decode(data)
+                    items = await decode(key, data)
                 page = dict(index=_PROGRESS[0], key=key, size=plan.sizes[key], recover=self.token, marks=marks)
                 await restore(self.q, self.shard, page, items[part], plan)
         # Finish every object at once. A job can have copies in several, and each needs the mark of the one restored.
@@ -865,7 +899,8 @@ class _Shard:
             self.seq += 1
             key = f"{self.prefix}{self.epoch}/{self.seq:010d}"
             try:
-                await _bounded(self.s["store"].put, key, _encode(self.shard, sources, draft))
+                body = _seal_object(_encode(self.shard, sources, draft), key, self.s.get("secret"))
+                await _bounded(self.s["store"].put, key, body)
             except BaseException:
                 self.orphaned = True
                 raise

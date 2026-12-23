@@ -43,6 +43,10 @@ events.
 Upgrade every client and worker of a namespace before you publish events with a
 `fairKey`. Earlier versions cannot read them.
 
+Versions 1.10 and later sign events whose `fairKey` contains `|` differently. If you
+use such keys, upgrade all publishers together. A retry of such an event across the
+two versions fails with a conflicting event ID instead of counting as a duplicate.
+
 ## Frames and precision
 
 With packing on, which is the default, up to 64 events of one customer in a

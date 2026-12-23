@@ -673,3 +673,15 @@ for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4]) test(`random use o
   assert.deepEqual([stats.ready, stats.bodies, stats.timers], [0, 0, 0])
   assert.deepEqual(await q.ring(), {})
 })
+
+test('a | in a fair key cannot make two different events look identical', async t => {
+  for (const fairStrict of [true, false]) {
+    const q = await open(t, { strictFair: fairStrict })
+    const eventId = randomUUID()
+    const event = (fairKey, payload) => ({ eventId, type: 'job.run', payload: Buffer.from(payload), fairKey })
+    assert.equal(await q.publishEvent(lane, event('a|false', 'x')), true)
+    assert.equal(await q.publishEvent(lane, event('a|false', 'x')), false)
+    await assert.rejects(q.publishEvent(lane, event('a', 'false|x')), /conflict/)
+    await assert.rejects(q.publishEvents(lane, [event('a', 'false|x'), job('b')]), /conflict/)
+  }
+})

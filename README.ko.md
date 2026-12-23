@@ -15,7 +15,7 @@ Tammar는 Valkey 기반 백그라운드 작업 큐입니다. Node.js에서 한 �
 Node.js 22.x는 22.15 이상, 23.x부터는 23.8 이상을 사용하세요. `VALKEY_URL`에 Valkey 9 접속 주소를 지정하거나 [로컬에서 Valkey를 실행](docs/guide.md#run-locally)하세요.
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammar.git#main
+npm install git+https://github.com/junyeongCHOI/tammar.git#v1.9.0
 ```
 
 아래 코드를 `demo.mjs`로 저장하고 `node demo.mjs`를 실행하세요. `workers` 그룹이 1번 큐를 구독한 뒤 예제에서 발행한 작업을 처리해 `HELLO`를 출력합니다.

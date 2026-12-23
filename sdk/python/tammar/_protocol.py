@@ -104,6 +104,11 @@ def fair_type(event):
     return f"{event.type}#{event.cost}#{event.fair_key or ''}"
 
 
+def signed_type(kind):
+    """Fields are joined by |, so a | in a fair key becomes a control character, which no key can contain."""
+    return kind.replace("|", "\x1f")
+
+
 def fair_read(max_cost):
     params = dict(fair=True, scheduled=False)
     if max_cost is not None:

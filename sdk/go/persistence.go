@@ -3,7 +3,9 @@ package tammar
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -40,6 +42,8 @@ type PersistenceStore interface {
 type PersistenceOptions struct {
 	Store                      PersistenceStore
 	AgeMS, IntervalMS, SweepMS int64
+	// Secret signs objects, and only signed ones are restored. Give every worker the same 32 bytes or more.
+	Secret []byte
 }
 
 // RestoreResult counts restored jobs and jobs that wait for another subscription to finish the same event.
@@ -127,7 +131,11 @@ func (s *S3PersistenceStore) Get(ctx context.Context, key string) ([]byte, error
 		return nil, e
 	}
 	defer out.Body.Close()
-	return io.ReadAll(out.Body)
+	body, e := io.ReadAll(io.LimitReader(out.Body, persistObjectLimit+1))
+	if len(body) > persistObjectLimit {
+		return nil, fmt.Errorf("tammar: persistence object %s exceeds 1 GiB", key)
+	}
+	return body, e
 }
 func (s *S3PersistenceStore) List(ctx context.Context, prefix string) ([]string, error) {
 	var keys []string
@@ -196,6 +204,9 @@ const (
 	persistCache       = 16 << 20
 	persistNone        = ^uint32(0)
 	persistMagic       = "TAMMAR-PERSIST/1\n"
+	// A signed object is this prefix, an HMAC-SHA256 of its key and content, and then the content.
+	persistSigned      = "TAMMAR-PERSIST/2\n"
+	persistObjectLimit = 1 << 30
 )
 
 var (
@@ -1320,13 +1331,40 @@ func (q *DistributedClient) ResumeConsumerGroup(ctx context.Context, lane int64,
 type persistSettings struct {
 	store                     PersistenceStore
 	age, interval, sweep, ttl int64
+	secret                    []byte
+}
+
+func (s *persistSettings) mac(key string, content []byte) []byte {
+	h := hmac.New(sha256.New, s.secret)
+	h.Write(append([]byte(key), 0))
+	h.Write(content)
+	return h.Sum(nil)
+}
+
+func (s *persistSettings) seal(key string, content []byte) []byte {
+	if s.secret == nil {
+		return content
+	}
+	return slices.Concat([]byte(persistSigned), s.mac(key, content), content)
+}
+
+// Without a secret, signed objects are read unverified, so workers can receive the secret one by one.
+func (s *persistSettings) open(key string, raw []byte) (*persistObject, error) {
+	mac, signed := bytes.CutPrefix(raw, []byte(persistSigned))
+	if signed = signed && len(mac) >= sha256.Size; signed {
+		mac, raw = mac[:sha256.Size], mac[sha256.Size:]
+	}
+	if s.secret != nil && !(signed && hmac.Equal(mac, s.mac(key, raw))) {
+		return nil, errors.New("tammar: persistence object has no valid signature")
+	}
+	return decodePersist(raw)
 }
 
 func persistenceSettings(o *PersistenceOptions) (*persistSettings, error) {
 	if o == nil {
 		return nil, nil
 	}
-	s := &persistSettings{store: o.Store, age: o.AgeMS, interval: o.IntervalMS, sweep: o.SweepMS}
+	s := &persistSettings{store: o.Store, age: o.AgeMS, interval: o.IntervalMS, sweep: o.SweepMS, secret: bytes.Clone(o.Secret)}
 	if s.age == 0 {
 		s.age = 60000
 	}
@@ -1336,7 +1374,7 @@ func persistenceSettings(o *PersistenceOptions) (*persistSettings, error) {
 	if s.sweep == 0 {
 		s.sweep = 30000
 	}
-	if s.store == nil || s.interval < 100 || s.interval > 3600000 || s.age < 1 || s.age > 7*86400000 || s.sweep < s.interval || s.sweep > 86400000 {
+	if s.store == nil || s.secret != nil && len(s.secret) < 32 || s.interval < 100 || s.interval > 3600000 || s.age < 1 || s.age > 7*86400000 || s.sweep < s.interval || s.sweep > 86400000 {
 		return nil, errInvalid
 	}
 	s.ttl = max(30000, 5*s.interval)
@@ -1620,7 +1658,7 @@ func (s *shardPersist) recover(ctx context.Context) error {
 		if e != nil || raw == nil {
 			return e
 		}
-		o, e := decodePersist(raw)
+		o, e := s.w.s.open(key, raw)
 		if e != nil {
 			// Retrying cannot repair a damaged object. Report it and restore the rest.
 			q.report(fmt.Errorf("tammar: skipped damaged persistence object %s: %w", key, e))
@@ -1664,7 +1702,7 @@ func (s *shardPersist) recover(ctx context.Context) error {
 			if raw == nil {
 				return errPlanGone
 			}
-			o, e := decodePersist(raw)
+			o, e := s.w.s.open(key, raw)
 			if e != nil {
 				return e
 			}
@@ -1878,7 +1916,7 @@ func (s *shardPersist) flush(ctx context.Context, d *persistDraft, table *finger
 		s.seq++
 		key := fmt.Sprintf("%s%s/%010d", s.prefix, s.epoch, s.seq)
 		write, cancel := context.WithTimeout(ctx, time.Minute)
-		e = s.w.s.store.Put(write, key, body)
+		e = s.w.s.store.Put(write, key, s.w.s.seal(key, body))
 		cancel()
 		if e != nil {
 			s.orphaned = true

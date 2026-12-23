@@ -1,6 +1,6 @@
 # Tammar for Go
 
-Go 1.24+ · Valkey 9+
+Go 1.25+ · Valkey 9+
 
 From a Go application next to a local Tammar checkout, run the following commands. Adjust the path to the checkout as needed.
 
@@ -133,6 +133,7 @@ q, err := tammar.OpenDistributed(ctx, tammar.DistributedOptions{
 ```
 
 - One client holds each shard's lease and scans every `IntervalMS` (5 s). A sweep at least every `SweepMS` (30 s) deletes objects whose jobs are gone. After a loss, the holder restores jobs under their IDs and recreates their subscriptions. `MaintainPersistence(ctx, sweep)` runs a pass now.
+- Set `Secret` to at least 32 bytes to [sign objects](../../docs/guide.md#saving-waiting-jobs-to-s3) and restore only signed ones.
 - Jobs ready for less than `AgeMS` are not saved. Use an S3 Standard bucket: other classes bill minimum storage durations. `NewMemoryPersistenceStore` is for tests.
 - A paused subscription archived with `RetentionPolicy{Action: "archive"}` can return its jobs: `ResumeConsumerGroup(ctx, lane, group, tammar.ResumeOptions{Restore: true})` puts them ahead of newer jobs. A plain resume leaves them only in the archive. The built-in S3 archive reads pages back. A custom `ArchiveSink` must also implement `ArchivePageReader`.
 - `RestoreConsumerGroup` finishes a restore later. Events still live for another subscription wait until it finishes them, and maintenance retries them.

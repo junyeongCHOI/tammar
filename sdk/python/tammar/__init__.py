@@ -15,7 +15,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from ._codec import MAX_BYTES, SUFFIX, Codec, DeadLetter, Delivery, FanoutBlock, FanoutEvent
-from ._protocol import KIND, UUID, Engine, ack_count, fair_read, fair_type, flag, lane_id, name, number, subscriber
+from ._protocol import KIND, UUID, Engine, ack_count, fair_read, fair_type, flag, lane_id, name, number, signed_type, subscriber
 
 __all__ = ["Queue", "Event", "Delivery", "DeadLetter", "FanoutBlock", "FanoutEvent"]
 _MAX_TIME = 49_999_999_999_999
@@ -81,7 +81,7 @@ def _digest(lane, event):
     # Encode the complete single-event prefix once. Required groups are a
     # publication precondition and do not change the event's identity.
     at = event.scheduled_at_ms
-    h = sha256(f"{lane}|{fair_type(event)}|{'false' if at is None else at}|".encode())
+    h = sha256(f"{lane}|{signed_type(fair_type(event))}|{'false' if at is None else at}|".encode())
     h.update(event.payload)
     return h.digest()
 

@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ArchiveIntegrityError, readS3Bytes, S3ArchiveSink,
@@ -8,7 +8,7 @@ import { byteaArray, countBodies, packIds, unpackBodies, unpackIds, uuidWords } 
 import { eventSignature, PayloadCodec } from './codec.js';
 import { consumerArgs } from './events.js';
 import { native } from './native.js';
-import { SHA256_SIZE } from './signatures.js';
+import { SHA256_SIZE, signedType } from './signatures.js';
 import { owner } from './shard-data.js';
 
 type Run = (op: string, params: object, bodies?: Buffer[], indexes?: string[]) => Promise<any>;
@@ -32,6 +32,8 @@ export interface PersistenceOptions {
   readonly intervalMs?: number;
   /** Minimum interval of the full check that deletes finished objects. Defaults to 30 seconds. */
   readonly sweepMs?: number;
+  /** Sign objects with this secret of 32 bytes or more, and restore only signed ones. Share it between all workers. */
+  readonly secret?: string | Uint8Array;
 }
 
 export interface RestoreResult {
@@ -47,6 +49,7 @@ const S3_READS = 4;
 // Recovery reads an object once to plan and again to restore it, unless all of them fit in memory in between.
 const CACHE_BYTES = 16 * MIB;
 const S3_DELETE_LIMIT = 1000;
+const OBJECT_LIMIT = 1024 * MIB;
 // XML 1.0 excludes these characters. Unicode mode accepts paired surrogates.
 const INVALID_XML = /[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]/u;
 // List responses already include the size. Retain a hint without keeping a second list of keys.
@@ -56,6 +59,8 @@ function smallObject(size: number | undefined) {
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAGIC = Buffer.from('TAMMAR-PERSIST/1\n');
+// A signed object is this prefix, an HMAC-SHA256 of its key and content, and then the content.
+const SIGNED = Buffer.from('TAMMAR-PERSIST/2\n');
 const PROGRESS = ['persist:restoring'];
 const NONE = 0xffffffff;
 // Each fair key orders its own members, so it is part of their base.
@@ -70,12 +75,14 @@ function bounded(n: number, name: string, min: number, max: number) {
 
 export function persistenceOptions(options?: PersistenceOptions) {
   if (options === undefined) return undefined;
-  const { store, ageMs = 60_000, intervalMs = 5_000, sweepMs = 30_000 } = options;
+  const { store, ageMs = 60_000, intervalMs = 5_000, sweepMs = 30_000, secret } = options;
   if (!store || ['put', 'get', 'list', 'delete'].some(m => typeof (store as any)[m] !== 'function'))
     throw new TypeError('Expected a persistence store');
+  if (secret !== undefined && ((typeof secret !== 'string' && !(secret instanceof Uint8Array)) || Buffer.byteLength(secret) < 32))
+    throw new TypeError('Expected a persistence secret of at least 32 bytes');
   const interval = bounded(intervalMs, 'intervalMs', 100, 3_600_000);
   return {
-    store, interval,
+    store, interval, secret: secret === undefined ? undefined : Buffer.from(secret as Uint8Array),
     age: bounded(ageMs, 'ageMs', 1, 7 * 24 * 3_600_000),
     sweep: bounded(sweepMs, 'sweepMs', interval, 24 * 3_600_000),
     ttl: Math.max(30_000, 5 * interval),
@@ -166,7 +173,11 @@ export class S3PersistenceStore implements PersistenceStore {
   async get(key: string, signal?: AbortSignal): Promise<Uint8Array | undefined> {
     try {
       const { Body, ContentLength } = await this.send('GetObjectCommand', { Key: this.prefix + key }, signal);
-      if (Body instanceof Readable) return await readS3Bytes(Body, ContentLength);
+      if (ContentLength > OBJECT_LIMIT) {
+        if (Body instanceof Readable) Body.destroy();
+        throw new RangeError('Persistence object ' + key + ' exceeds 1 GiB');
+      }
+      if (Body instanceof Readable) return await readS3Bytes(Body, ContentLength, OBJECT_LIMIT);
       return await Body.transformToByteArray() as Uint8Array;
     } catch (error) {
       if (absent(error)) return undefined;
@@ -388,6 +399,24 @@ function encodeObject(shard: number, sources: Source[], draft: Draft) {
   return Buffer.concat([MAGIC, size, header, ...draft.bodies]);
 }
 
+function objectMac(secret: Buffer, key: string, content: Uint8Array) {
+  return createHmac('sha256', secret).update(key + '\0').update(content).digest();
+}
+
+function sealObject(content: Buffer, key: string, secret?: Buffer) {
+  return secret ? Buffer.concat([SIGNED, objectMac(secret, key, content), content]) : content;
+}
+
+// Without a secret, signed objects are read unverified, so workers can receive the secret one by one.
+function openObject(bytes: Uint8Array, key: string, secret?: Buffer): Uint8Array {
+  const start = SIGNED.length + SHA256_SIZE;
+  const signed = bytes.length >= start && SIGNED.equals(bytes.subarray(0, SIGNED.length));
+  const content = signed ? bytes.subarray(start) : bytes;
+  if (secret && !(signed && timingSafeEqual(objectMac(secret, key, content), bytes.subarray(SIGNED.length, start))))
+    throw new Error('Persistence object has no valid signature');
+  return content;
+}
+
 interface Pack {
   lane: string; name: string; body: number; raw: Buffer; first: number; count: number; ids: Buffer;
   at: number | false; ex: number | false; kind: string; slot: number;
@@ -567,7 +596,7 @@ export async function restoreItems(ctx: RestoreContext, shard: number, lane: str
         const raw = Buffer.isBuffer(item.payload) ? item.payload :
           Buffer.from(item.payload.buffer, item.payload.byteOffset, item.payload.byteLength);
         const wire = ctx.encoder?.encode(raw) ?? raw;
-        args.push([item.id, eventSignature(lane + '|' + item.type + '|' + item.at + '|', raw), item.type,
+        args.push([item.id, eventSignature(lane + '|' + signedType(item.type) + '|' + item.at + '|', raw), item.type,
           item.at, item.expires, wire !== raw, item.targets, local ? item.slot ?? false : false]);
         bodies.push(wire);
         bytes += wire.length;
@@ -938,7 +967,7 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: RestorePag
       });
       let signatures: Buffer | undefined;
       if (ctx.grace) {
-        const prefix = Buffer.from(lane + '|' + kind + '|' + at + '|');
+        const prefix = Buffer.from(lane + '|' + signedType(kind) + '|' + at + '|');
         if (native?.sha256Frames && prefix.length <= 192)
           signatures = native.sha256Frames(ids, true, prefix, ...frames);
         else {
@@ -1186,7 +1215,7 @@ class ShardPersister {
   }
 
   private async recover() {
-    const { store } = this.settings;
+    const { store, secret } = this.settings;
     const keys = this.recovery!;
     const states: Buffer[] = await this.ctx.run('p:progress', { shard: this.shard, fields: keys }, [], PROGRESS);
     const marks = new Map(keys.map((key, i) => [key, states[i]]));
@@ -1211,7 +1240,7 @@ class ShardPersister {
         if (!bytes) continue;
         let object, jobs;
         try {
-          object = decodeObject(bytes);
+          object = decodeObject(openObject(bytes, key, secret));
           jobs = checkObject(this.ctx, object);
         } catch (error) {
           // Retrying cannot repair a damaged object. Report it and restore the rest.
@@ -1240,7 +1269,7 @@ class ShardPersister {
         // Its jobs were planned from this object. Without it, their other copies need a new plan.
         if (!bytes) return this.reset();
         const page = { index: PROGRESS[0], key, size: plan.sizes.get(key)!, recover: this.token, marks };
-        await restore(this.ctx, this.shard, page, decodeObject(bytes), plan);
+        await restore(this.ctx, this.shard, page, decodeObject(openObject(bytes, key, secret)), plan);
       }
     }
     // Finish every object at once. A job can have copies in several, and each still needs the mark of the one restored.
@@ -1348,7 +1377,8 @@ class ShardPersister {
       const sources = await this.resolve(draft.gids);
       const key = this.prefix + this.epoch + '/' + String(++this.seq).padStart(10, '0');
       try {
-        await this.settings.store.put(key, encodeObject(this.shard, sources, draft), AbortSignal.timeout(60_000));
+        const { store, secret } = this.settings;
+        await store.put(key, sealObject(encodeObject(this.shard, sources, draft), key, secret), AbortSignal.timeout(60_000));
       } catch (error) {
         this.orphaned = true;
         throw error;

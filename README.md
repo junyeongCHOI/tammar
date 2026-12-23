@@ -15,7 +15,7 @@ Tammar is a background job queue for Valkey. Publish a job once from Node.js, th
 Use Node.js 22.15+ on 22.x or 23.8+. Set `VALKEY_URL` to a Valkey 9 endpoint or [start Valkey locally](docs/guide.md#run-locally).
 
 ```sh
-npm install git+https://github.com/junyeongCHOI/tammar.git#main
+npm install git+https://github.com/junyeongCHOI/tammar.git#v1.9.0
 ```
 
 Save this as `demo.mjs` and run `node demo.mjs`. It subscribes the `workers` group to queue 1, publishes a job and prints `HELLO`.

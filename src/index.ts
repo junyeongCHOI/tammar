@@ -15,7 +15,7 @@ import { ackTotal, Engine, UnknownOutcomeError, type SharedClaim } from './engin
 import { compactSchedule, scheduleWord } from './schedule.js';
 import { isSharedArrayBuffer } from 'node:util/types';
 import { randomInt, randomUUID } from 'node:crypto';
-import { SHA256_SIZE, signFrames } from './signatures.js';
+import { SHA256_SIZE, signedType, signFrames } from './signatures.js';
 import { idleReporter, type QueueOptions } from './base.js';
 import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type EventBlock } from './event-block.js';
 import { BulkBatcher } from './bulk.js';
@@ -636,7 +636,7 @@ export class Queue extends LegacyQueue {
     const item = (i: number, ix: number, pos: number | false, enc: boolean) => [
       normalizedUuid(b.ids[i]),
       // Vector signing takes short ASCII prefixes only.
-      keyed ? eventSignature(lane + '|' + typeAt(i) + '|' + timestamp(i) + '|', bodies()[i])
+      keyed ? eventSignature(lane + '|' + signedType(typeAt(i)) + '|' + timestamp(i) + '|', bodies()[i])
         : signatures().toString('base64url', SHA256_SIZE * i, SHA256_SIZE * (i + 1)),
       typeAt(i),
       timestamp(i),
@@ -852,7 +852,7 @@ export class Queue extends LegacyQueue {
     }
     const frames: Buffer[] = [], sizes: [string, number][] = [], fair: FairEntry[] = [], order: number[] = [];
     const lone: [number, FairEntry][] = [];
-    const sign = (i: number) => eventSignature(lane + '|' + typeAt(i) + '|' + timeAt(i) + '|', bodies[i]);
+    const sign = (i: number) => eventSignature(lane + '|' + signedType(typeAt(i)) + '|' + timeAt(i) + '|', bodies[i]);
     for (const { type, key, at, rows, costs, names } of groups.values()) {
       const needs = names ? [...names] : false;
       let start = 0;

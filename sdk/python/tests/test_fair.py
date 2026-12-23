@@ -49,6 +49,16 @@ class Fair(unittest.IsolatedAsyncioTestCase):
                 plain = await q.consume_events(1, "g", 100)
                 self.assertEqual([row.fair_key for row in plain], [None] * len(plain))
 
+    async def test_a_separator_in_a_key_does_not_hide_a_conflict(self):
+        for q in self.queues():
+            async with q:
+                await q.create_consumer_group(1, "g")
+                event = Event(str(uuid4()), "job.run", b"x", fair_key="a|false")
+                self.assertTrue(await q.publish_event(1, event))
+                self.assertFalse(await q.publish_event(1, event))
+                with self.assertRaisesRegex(Exception, "conflict"):
+                    await q.publish_event(1, replace(event, fair_key="a", payload=b"false|x"))
+
     async def test_release_gives_the_cost_back_without_an_attempt(self):
         for q in self.queues():
             async with q:

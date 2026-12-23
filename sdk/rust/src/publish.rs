@@ -6,11 +6,17 @@ use std::collections::HashMap;
 pub(super) fn sign(lane: &str, e: &Event) -> [u8; 32] {
     sign_body(&sign_header(lane, &e.stored_kind()), e)
 }
+// Fields are joined by |, so a | in a fair key becomes a control character, which no key can contain.
 fn sign_header(lane: &str, kind: &str) -> Sha256 {
     let mut h = Sha256::new();
     h.update(lane);
     h.update(b"|");
-    h.update(kind);
+    for (i, part) in kind.split('|').enumerate() {
+        if i > 0 {
+            h.update(b"\x1f");
+        }
+        h.update(part);
+    }
     h.update(b"|");
     h
 }

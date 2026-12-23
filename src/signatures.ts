@@ -3,6 +3,9 @@ import { native } from './native.js';
 
 export const SHA256_SIZE = 32;
 
+/** Fields are joined by |, so a | in a fair key becomes a control character, which no key can contain. */
+export const signedType = (type: string) => type.replaceAll('|', '\x1f');
+
 export function signFrames(
   frames: Buffer[],
   count: number,

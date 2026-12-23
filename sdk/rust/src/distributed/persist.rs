@@ -1,5 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use std::cell::RefCell;
 use std::collections::{hash_map::Entry, BTreeMap};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -68,6 +70,8 @@ const MIB: usize = 1 << 20;
 const OBJECT_BYTES: usize = 8 * MIB;
 const CACHE_BYTES: usize = 16 * MIB;
 const MAGIC: &[u8] = b"TAMMAR-PERSIST/1\n";
+// A signed object is this prefix, an HMAC-SHA256 of its key and content, and then the content.
+const SIGNED: &[u8] = b"TAMMAR-PERSIST/2\n";
 const PROGRESS: &str = "persist:restoring";
 const NONE: u32 = u32::MAX;
 const DAY: i64 = 86_400_000;
@@ -91,6 +95,38 @@ pub(super) struct Settings {
     pub(super) interval: u64,
     sweep: i64,
     ttl: i64,
+    secret: Option<Vec<u8>>,
+}
+impl Settings {
+    fn mac(secret: &[u8], key: &str, content: &[u8]) -> Hmac<Sha256> {
+        let mut h = Hmac::<Sha256>::new_from_slice(secret).unwrap();
+        h.update(key.as_bytes());
+        h.update(b"\0");
+        h.update(content);
+        h
+    }
+    fn seal(&self, key: &str, content: Vec<u8>) -> Vec<u8> {
+        let Some(secret) = &self.secret else {
+            return content;
+        };
+        let mac = Self::mac(secret, key, &content).finalize().into_bytes();
+        [SIGNED, &mac[..], &content].concat()
+    }
+    // Without a secret, signed objects are read unverified, so workers can receive the secret one by one.
+    fn open<'a>(&self, key: &str, data: &'a [u8]) -> Result<Object<'a>> {
+        let signed = data
+            .strip_prefix(SIGNED)
+            .and_then(|rest| rest.split_at_checked(32));
+        let content = signed.map_or(data, |(_, content)| content);
+        if let Some(secret) = &self.secret {
+            let valid = signed
+                .is_some_and(|(mac, _)| Self::mac(secret, key, content).verify_slice(mac).is_ok());
+            if !valid {
+                return Err("Persistence object has no valid signature".into());
+            }
+        }
+        decode(content)
+    }
 }
 pub(super) struct Worker {
     pub(super) settings: Settings,
@@ -155,6 +191,11 @@ pub(super) fn worker(
         interval: interval as u64,
         sweep: num("sweepMs", 30_000, interval, DAY)?,
         ttl: 30_000.max(5 * interval),
+        secret: match v.get("secret") {
+            None => None,
+            Some(Value::String(secret)) if secret.len() >= 32 => Some(secret.clone().into_bytes()),
+            Some(_) => return Err("Expected a persistence secret of at least 32 bytes".into()),
+        },
     };
     Ok(Some(Worker {
         settings,
@@ -972,7 +1013,10 @@ impl Shard {
             let Some(data) = s.store.get(key)? else {
                 continue;
             };
-            let (o, items) = match decode(&data).and_then(|o| object_items(&o).map(|i| (o, i))) {
+            let (o, items) = match s
+                .open(key, &data)
+                .and_then(|o| object_items(&o).map(|i| (o, i)))
+            {
                 Ok(object) => object,
                 // Retrying cannot repair a damaged object. Report it and restore the rest.
                 Err(e) => {
@@ -1027,7 +1071,7 @@ impl Shard {
                     }
                 },
             };
-            let items = object_items(&decode(data)?)?;
+            let items = object_items(&s.open(key, data)?)?;
             let page = Page {
                 index: PROGRESS,
                 key,
@@ -1202,7 +1246,10 @@ impl Shard {
             let sources = self.resolve(q, &draft.gids)?;
             self.seq += 1;
             let key = format!("{}{}/{:010}", self.prefix, self.epoch, self.seq);
-            if let Err(e) = s.store.put(&key, &encode(self.shard, &sources, &draft)) {
+            if let Err(e) = s
+                .store
+                .put(&key, &s.seal(&key, encode(self.shard, &sources, &draft)))
+            {
                 self.orphaned = true;
                 return Err(e);
             }

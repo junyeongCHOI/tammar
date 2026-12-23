@@ -2254,3 +2254,53 @@ func TestPersistencePlansAgainWithoutAGoneObject(t *testing.T) {
 	}
 	same(t, ids(drainWithLimit(t, peer, 1, "a", 512)), ids(batch))
 }
+
+func TestPersistenceSecret(t *testing.T) {
+	container(t)
+	name, store, c := namespace(), NewMemoryPersistenceStore(), raw(t)
+	secret := func(o *DistributedOptions) { o.Persistence.Secret = bytes.Repeat([]byte("s"), 32) }
+	q := open(t, name, store, secret)
+	persist(t, q, false)
+	_, e := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{})
+	check(t, e)
+	var jobs []Event
+	for range 4 {
+		x := job(time.Time{})
+		_, e = q.PublishEvent(bg, 1, x, 0)
+		check(t, e)
+		jobs = append(jobs, x)
+		time.Sleep(40 * time.Millisecond)
+		persist(t, q, false)
+	}
+	keys, _ := store.List(bg, "")
+	if len(keys) != 4 {
+		t.Fatal("expected four objects, got", len(keys))
+	}
+	get := func(i int) []byte {
+		body, e := store.Get(bg, keys[i])
+		check(t, e)
+		return bytes.Clone(body)
+	}
+	forged := get(0)
+	forged[len(forged)-1] ^= 1
+	check(t, store.Put(bg, keys[0], forged))
+	check(t, store.Put(bg, keys[1], get(1)[17+32:]))
+	check(t, store.Put(bg, keys[2], get(3)))
+	wipe(t, c, name)
+	var mu sync.Mutex
+	var errs []error
+	peer := open(t, name, store, func(o *DistributedOptions) {
+		secret(o)
+		o.OnIdleError = func(e error) { mu.Lock(); errs = append(errs, e); mu.Unlock() }
+	})
+	persist(t, peer, false)
+	same(t, ids(drain(t, peer, 1, "a")), []string{jobs[3].ID})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(errs) != 3 || !strings.Contains(errs[0].Error(), "no valid signature") {
+		t.Fatal(errs)
+	}
+	if _, e := persistenceSettings(&PersistenceOptions{Store: store, Secret: []byte("short")}); e == nil {
+		t.Fatal("a short secret was accepted")
+	}
+}

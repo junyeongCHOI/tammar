@@ -112,5 +112,6 @@ let q = DistributedQueue::open(json!({
 ```
 
 - One client per shard holds a lease and writes at most one object per scan below 8 MiB, under `tammar/persist/v1/<namespace>/<shard>/` unless `s3.prefix` is set. The S3 options match the archive's, including `endpoint` and `forcePathStyle`. A sweep, at most every `sweepMs`, deletes objects whose jobs are gone. `maintain_persistence(sweep)` runs a pass now and `close` releases the leases.
+- Set `persistence.secret`, a string of at least 32 bytes, to [sign objects](../../docs/guide.md#saving-waiting-jobs-to-s3) and restore only signed ones.
 - For other storage, implement `PersistenceStore` and pass it to `DistributedQueue::with_persistence`. `MemoryPersistenceStore` suits tests. `on_idle_error` reports skipped damaged objects.
 - [Restore on resume](../../docs/archive.md#restoring-on-resume): while a subscription is paused under an archive policy, `resume_consumer_group(lane, name, true)` puts the archived jobs back ahead of the waiting ones. Jobs still live for another subscription return on a later maintenance tick. `restore_consumer_group` reports the restored and pending counts. A plain resume, including `set_consumer_paused(lane, name, false)`, drops the receipts and leaves the pages in the archive. A custom `ArchiveSink` opts in with `readable` and `read_page`.

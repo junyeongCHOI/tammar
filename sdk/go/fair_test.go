@@ -251,3 +251,21 @@ func TestFairFrames(t *testing.T) {
 		t.Fatal("accepted strictFair of 1")
 	}
 }
+
+func TestFairKeySeparatorKeepsConflicts(t *testing.T) {
+	container(t)
+	q := open(t, "fair"+uuid.NewString(), nil, nil)
+	_, err := q.CreateConsumerGroup(bg, 1, "g", ConsumerOptions{})
+	check(t, err)
+	e := Event{ID: uuid.NewString(), Type: "job.run", Payload: []byte("x"), Fair: &Fair{"a|false", 1}}
+	for _, want := range []bool{true, false} {
+		added, err := q.PublishEvent(bg, 1, e, 0)
+		if check(t, err); added != want {
+			t.Fatal(added)
+		}
+	}
+	e.Payload, e.Fair = []byte("false|x"), &Fair{"a", 1}
+	if _, err := q.PublishEvent(bg, 1, e, 0); err == nil {
+		t.Fatal("a different event passed as a duplicate")
+	}
+}

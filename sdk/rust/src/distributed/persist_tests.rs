@@ -465,6 +465,48 @@ fn skips_damage(damage: fn(&[u8]) -> Vec<u8>) {
     peer.close().unwrap();
 }
 
+#[test]
+fn only_objects_signed_for_their_key_are_restored() {
+    if !enabled() {
+        return;
+    }
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let mut signed = options(&name, json!({}));
+    signed["persistence"]["secret"] = json!("s".repeat(32));
+    let q = open_with_options(signed.clone(), store.clone());
+    group(&q, 1, "a", Default::default());
+    let jobs: Vec<_> = (0..4).map(|_| job(None)).collect();
+    for event in &jobs {
+        publish(&q, 1, std::slice::from_ref(event));
+        sleep(40);
+        q.maintain_persistence(false).unwrap();
+    }
+    {
+        let mut objects = store.objects.lock().unwrap();
+        let keys: Vec<_> = objects.keys().cloned().collect();
+        assert_eq!(keys.len(), 4);
+        *objects.get_mut(&keys[0]).unwrap().last_mut().unwrap() ^= 1;
+        objects.get_mut(&keys[1]).unwrap().drain(..17 + 32);
+        let other = objects[&keys[3]].clone();
+        objects.insert(keys[2].clone(), other);
+    }
+    wipe(&name);
+    let peer = open_with_options(signed.clone(), store.clone());
+    peer.maintain_persistence(false).unwrap();
+    assert_eq!(ids(&drain(&peer, 1, "a")), want([&jobs[3]]));
+    signed["persistence"]["secret"] = json!("short");
+    let short = DistributedQueue::with_persistence(
+        signed,
+        Duration::from_secs(10),
+        Default::default(),
+        store.clone(),
+    );
+    assert!(short.is_err());
+    q.close().unwrap();
+    peer.close().unwrap();
+}
+
 #[derive(Default)]
 struct MemorySink {
     pages: Mutex<HashMap<String, Vec<u8>>>,

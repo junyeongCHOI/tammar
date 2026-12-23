@@ -8,6 +8,7 @@ import io
 import os
 import time
 import unittest
+from types import SimpleNamespace
 from uuid import uuid4
 
 import orjson
@@ -605,6 +606,41 @@ class PersistenceTest(unittest.IsolatedAsyncioTestCase):
         await peer.maintain_persistence()
         self.assertEqual(ids(await self.drain(peer, 1, "a")), [second.event_id])
         self.assertRegex(str(errors[0]), "damaged")
+
+    async def test_only_objects_signed_for_their_key_are_restored(self):
+        name, store = namespace(), MemoryPersistenceStore()
+
+        def signed(**options):
+            settings = dict(store=store, age_ms=AGE_MS, interval_ms=3600000, sweep_ms=3600000, secret="s" * 32)
+            q = DistributedQueue([URL], namespace=name, maintenance_interval_ms=0, persistence=settings, **options)
+            self.addAsyncCleanup(q.aclose)
+            return q
+        q = signed()
+        await q.maintain_persistence()
+        await q.create_consumer_group(1, "a")
+        jobs = [job() for _ in range(4)]
+        for event in jobs:
+            await q.publish_event(1, event)
+            await wait_until(now() + AGE_MS)
+            await q.maintain_persistence()
+        objects = store.objects
+        keys = sorted(objects)
+        self.assertEqual(len(keys), 4)
+        objects[keys[0]] = objects[keys[0]][:-1] + bytes([objects[keys[0]][-1] ^ 1])
+        objects[keys[1]] = objects[keys[1]][17 + 32:]
+        objects[keys[2]] = objects[keys[3]]
+        await self.wipe(name)
+        errors = []
+        await signed(on_idle_error=errors.append).maintain_persistence()
+        self.assertEqual(ids(await self.drain(q, 1, "a")), [jobs[3].event_id])
+        self.assertEqual(["no valid signature" in str(e.__cause__) for e in errors], [True] * 3)
+        with self.assertRaises(ValueError):
+            persistence_options(dict(store=store, secret="short"))
+
+    async def test_s3_store_refuses_an_oversized_object(self):
+        client = SimpleNamespace(get_object=lambda **_: dict(Body=io.BytesIO(), ContentLength=(1 << 30) + 1))
+        with self.assertRaisesRegex(ValueError, "exceeds 1 GiB"):
+            await S3PersistenceStore("bucket", client=client).get("key")
 
     async def test_restore_waits_for_resume_and_plain_resume_drops_receipts(self):
         name = namespace()

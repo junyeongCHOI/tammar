@@ -58,6 +58,45 @@ pub(super) fn tokens<T>(messages: &[T], receipt: impl Fn(&T) -> Uuid) -> Result<
     Ok(ids)
 }
 
+pub(super) fn fair_params(args: &mut Value, max_cost: Option<u64>) -> Result<()> {
+    if max_cost == Some(0) {
+        return Err("Expected a positive max_cost".into());
+    }
+    args["fair"] = json!(true);
+    args["scheduled"] = json!(false);
+    if let Some(cost) = max_cost {
+        args["maxCost"] = json!(cost);
+    }
+    Ok(())
+}
+pub(super) fn dead_params(
+    lane: i64,
+    name: &str,
+    count: usize,
+    before: Option<(i64, Uuid)>,
+) -> Result<Value> {
+    check_name(name)?;
+    limit(count)?;
+    let mut p = json!({"lane":lane.to_string(),"name":name,"limit":count});
+    if let Some(last) = before {
+        p["before"] = json!(last);
+    }
+    Ok(p)
+}
+/// Split a stored type into the type, fair key and cost.
+fn split_fair(stored: &str) -> Result<(Arc<str>, Option<Arc<str>>, u32)> {
+    let mut parts = stored.splitn(3, '#');
+    let kind = parts.next().ok_or(INVALID)?.into();
+    Ok(match (parts.next(), parts.next()) {
+        (Some(cost), Some(key)) => (
+            kind,
+            (!key.is_empty()).then(|| key.into()),
+            cost.parse()?,
+        ),
+        _ => (kind, None, 0),
+    })
+}
+
 pub(super) enum Claim {
     Events(Vec<Delivery>, i64),
     /// The shard holds this subscription in the compact layout.
@@ -128,6 +167,25 @@ impl Queue {
         scheduled: bool,
     ) -> Result<Vec<Delivery>> {
         Ok(self.turn_events(lane, name, &[], count, scheduled)?.1)
+    }
+    /// Read only events with a fair key, the least served key first. `max_cost` bounds their total
+    /// cost, but a larger event is still delivered, alone.
+    pub fn consume_fair(
+        &mut self,
+        lane: i64,
+        name: &str,
+        count: usize,
+        max_cost: Option<u64>,
+    ) -> Result<Vec<Delivery>> {
+        check_name(name)?;
+        limit(count)?;
+        let mut args = json!({"lane":lane.to_string(),"name":name,"limit":count,"decode":true,"seed":Uuid::new_v4()});
+        fair_params(&mut args, max_cost)?;
+        if let Some(worker) = &self.options.worker {
+            args["worker"] = json!(worker);
+        }
+        let reply = self.call("e:claim", args, &[])?;
+        Ok(self.decode(reply, false)?.live)
     }
     /// A short ACK never advances the subscription.
     pub fn turn_events(
@@ -207,10 +265,31 @@ impl Queue {
             &[],
         )?)
     }
-    pub fn dead_letters(&mut self, lane: i64, name: &str, count: usize) -> Result<Vec<DeadLetter>> {
+    /// Give back deliveries that were not processed. They become ready at once and use no attempt.
+    pub fn release_events(
+        &mut self,
+        lane: i64,
+        name: &str,
+        messages: &[Delivery],
+    ) -> Result<usize> {
         check_name(name)?;
-        limit(count)?;
-        self.dead_page(json!({"lane":lane.to_string(),"name":name,"limit":count}))
+        let ids = tokens(messages, |x| x.receipt)?;
+        let p = json!({"lane":lane.to_string(),"name":name,"ids":ids,"reason":false});
+        number(self.call("e:fail", p, &[])?)
+    }
+    pub fn dead_letters(&mut self, lane: i64, name: &str, count: usize) -> Result<Vec<DeadLetter>> {
+        self.dead_page(dead_params(lane, name, count, None)?)
+    }
+    /// The page after `last`, the final letter of the previous page. An empty page is the end.
+    pub fn dead_letters_after(
+        &mut self,
+        lane: i64,
+        name: &str,
+        count: usize,
+        last: &DeadLetter,
+    ) -> Result<Vec<DeadLetter>> {
+        let before = Some((last.failed_at_ms, last.id));
+        self.dead_page(dead_params(lane, name, count, before)?)
     }
     pub(super) fn dead_page(&mut self, params: Value) -> Result<Vec<DeadLetter>> {
         let reply = self.call("e:dead", params, &[])?;
@@ -254,7 +333,9 @@ impl Queue {
         timed: bool,
         count: usize,
     ) -> Result<Claim> {
-        self.advertise_cache(&mut params, count);
+        if params["fair"] != true {
+            self.advertise_cache(&mut params, count);
+        }
         let mut data = match self.call("e:claim", params, &[])? {
             Reply::Int(-1) => return Ok(Claim::Compact),
             Reply::Nil => return Ok(Claim::Rejected),
@@ -297,10 +378,13 @@ impl Queue {
             if m.is_array() && !dead {
                 let id = Uuid::try_parse_ascii(&bytes(take(&mut r, 2))?)?;
                 let payload = self.codec.decode(bytes(data)?, m[4] == true, false)?;
+                let (kind, fair_key, cost) = split_fair(text(&m[1])?)?;
                 let message = Message {
                     id,
                     payload,
-                    kind: text(&m[1])?.into(),
+                    kind,
+                    fair_key,
+                    cost,
                     attempt: 1,
                     scheduled_at_ms: timestamp(&m[2])?,
                     expires_at_ms: timestamp(&m[3])?,
@@ -333,9 +417,12 @@ impl Queue {
                     .ok_or(INVALID)?;
                 Bytes::copy_from_slice(body)
             };
+            let (kind, fair_key, cost) = split_fair(text(&m["kind"])?)?;
             let message = Message {
                 id: text(&m["id"])?.parse()?,
-                kind: text(&m["kind"])?.into(),
+                kind,
+                fair_key,
+                cost,
                 attempt: int(&m["attempt"])?.try_into()?,
                 scheduled_at_ms: timestamp(&m["at"])?,
                 expires_at_ms: timestamp(&m["ex"])?,
@@ -476,6 +563,12 @@ impl Queue {
             return Err(INVALID.into());
         }
         let kind: Arc<str> = text(&m["kind"])?.into();
+        // A frame of one customer carries its key once, and a list of costs only if they differ.
+        let customer: Option<Arc<str>> = match &m["fair"] {
+            Value::Object(fair) => Some(text(fair.get("k").ok_or(INVALID)?)?.into()),
+            _ => None,
+        };
+        let costs = &m["fair"]["c"];
         let timeout = m["timeout"].is_object();
         let mut token = if dead {
             [0; 16]
@@ -541,6 +634,12 @@ impl Queue {
             let message = Message {
                 id,
                 kind: kind.clone(),
+                fair_key: customer.clone(),
+                cost: match costs {
+                    _ if customer.is_none() => 0,
+                    Value::Array(costs) => int(costs.get(pos).ok_or(INVALID)?)?.try_into()?,
+                    cost => int(cost)?.try_into()?,
+                },
                 scheduled_at_ms: at,
                 expires_at_ms,
                 payload,

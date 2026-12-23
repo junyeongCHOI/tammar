@@ -12,7 +12,6 @@ interface Policy {
   start?: number;
   used: string;
   hold?: number;
-  fair?: string;
 }
 
 interface Change {
@@ -97,7 +96,7 @@ function plan(change: Change, snapshots: Snapshot[], now: number, offsets: reado
     const params = q.index === undefined ? change.params : change.params.items[q.index].params;
     const rows = snapshots.map((s) => s.policies[i]);
     if (rows.some((r) => !r || r.index !== q.index || r.key !== q.key || r.consumer !== q.consumer ||
-        r.seconds !== q.seconds || r.capacity !== q.capacity || r.fair !== q.fair))
+        r.seconds !== q.seconds || r.capacity !== q.capacity))
       throw new Error('Inconsistent quota configuration');
     const width = params.seconds * 1000;
     const changed = width !== q.seconds * 1000;
@@ -112,8 +111,6 @@ function plan(change: Change, snapshots: Snapshot[], now: number, offsets: reado
     let hold = Math.max(...rows.map((r) => r.hold ?? 0));
     const started = rows.some((r) => r.start !== undefined);
     if (changed && (hold > now || started))
-      hold = Math.max(hold, start + width);
-    if (q.fair && total !== q.capacity && used.some(value => value > 0n))
       hold = Math.max(hold, start + width);
     // An edit sees the global unspent balance before any shard can claim.
     const jointMax = started && capacity !== undefined && !q.consumer && left < MAX_FANOUT
@@ -347,7 +344,7 @@ export class ShardBudget {
       (v.op === 'g:state' && (v.params.state === 'ACTIVE' || v.params.state === 'PAUSED')));
     const states = parallel && hasState ? changes.filter(v => v.op === 'g:state').map(v => 'q' + v.params.key) : undefined;
     const hold = { rev, op, rates, lanes, timers, parallel: parallel || undefined, states,
-      lane: params.lane, key: params.key, name: params.name, children: params.children ?? undefined,
+      lane: params.lane, key: params.key, name: params.name,
       policy: op === 'g:retention' ? params.policy : undefined };
     const holds = await Promise.all(all.map(engine => engine.run('m:hold', hold)));
     // Only a fully released revision has discarded its recovery snapshot.
@@ -363,19 +360,10 @@ export class ShardBudget {
     });
     const instant = Math.max(...snapshots.map((s) => s.now));
     const removal = snapshots[0].removal;
-    const firstFair = op === 'g:fair' ? snapshots[0].policies[0] : undefined;
-    const inconsistentFair = op === 'g:fair' && snapshots.some((s) => {
-      const q = s.policies[0];
-      return q?.capacity !== firstFair?.capacity || q?.seconds !== firstFair?.seconds || q?.fair !== firstFair?.fair;
-    });
     const blocked = snapshots.find((s) => s.blocked)?.blocked ??
-      (inconsistentFair ? 'Inconsistent fair quota configuration' : undefined) ??
       (snapshots.some((s) => s.removal !== removal) ? 'Inconsistent deletion target' : undefined) ??
       (op === 'g:retention' && snapshots.some((s) => s.retention !== snapshots[0].retention)
         ? 'Inconsistent retention subscription' : undefined);
-    const latestCharge = firstFair ? Math.max(0, ...snapshots.map(({ policies: [q] }) =>
-      q && q.start !== undefined && q.used !== '0' ? q.start + q.seconds * 1000 : 0)) : 0;
-    const fairHold = snapshots.some(s => s.now < latestCharge) ? latestCharge : undefined;
     const concurrent = parallel && !blocked && snapshots.every(s => s.ready);
     const offsets = changes.map(({ params }) =>
       this.rotate && (params.capacity || params.config?.capacity)
@@ -389,7 +377,7 @@ export class ShardBudget {
       const payload = items
         ? { items: items.map((v, j) => ({ ...local(v.op, v.params, j), op: v.op })) }
         : local(op, params);
-      const value = await all[i].run(op, { ...payload, rev, instant, blocked, removal, fairHold, shards: all.length, adjust: adjustments[i],
+      const value = await all[i].run(op, { ...payload, rev, instant, blocked, removal, shards: all.length, adjust: adjustments[i],
         open: concurrent && i > 0 || undefined });
       return value === -9 ? undefined : value.toString();
     };

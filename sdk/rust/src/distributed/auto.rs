@@ -8,6 +8,7 @@ struct Route {
     scheduled: bool,
     ttl: Option<u64>,
     required: Vec<String>,
+    fair: Option<(Option<String>, u32)>,
 }
 struct Item {
     id: Uuid,
@@ -57,6 +58,8 @@ impl Single {
             kind: &self.route.kind,
             payload: &self.window.data,
             scheduled_at_ms: self.window.copied.and_then(|(_, at)| at),
+            fair_key: self.route.fair.as_ref().and_then(|(key, _)| key.as_deref()),
+            cost: self.route.fair.as_ref().map_or(1, |(_, cost)| *cost),
         }
     }
 }
@@ -280,6 +283,7 @@ impl Batcher {
             || ttl.is_some_and(|v| v == 0 || v > MAX_MS)
             || e.scheduled_at_ms.is_some_and(|v| v.unsigned_abs() > MAX_MS)
             || e.payload.len() > self.max_frame
+            || !e.check_fair()
         {
             return Err("Invalid event".into());
         }
@@ -294,6 +298,32 @@ impl Batcher {
         }
         let shard = owner(e.id, q.n());
         let scheduled = e.scheduled_at_ms.is_some();
+        if e.sized() {
+            // Events with a key or size never share a frame, so they only wait for the connection.
+            let ready = Arc::new(Completion::default());
+            let route = Arc::new(Route {
+                lane: l,
+                kind: e.kind.to_string(),
+                scheduled,
+                ttl,
+                required: required.iter().map(|name| name.to_string()).collect(),
+                fair: Some((e.fair_key.map(str::to_owned), e.cost)),
+            });
+            let window = Window {
+                first: e.id,
+                copied: Some((e.payload.len(), e.scheduled_at_ms)),
+                items: Vec::new(),
+                data: e.payload.to_vec(),
+                bytes: e.payload.len() + 24,
+                full: true,
+                completion: CompletionSender(ready.clone()),
+            };
+            let waiting = state.alone.entry((shard, l)).or_default();
+            waiting.push(Single { route, window });
+            drop(state);
+            self.send_alone(q, shard, l, &ready);
+            return ready.wait(0);
+        }
         let key = match &state.recent {
             Some(k)
                 if k.lane == l
@@ -311,6 +341,7 @@ impl Batcher {
                     scheduled,
                     ttl,
                     required: required.iter().map(|name| name.to_string()).collect(),
+                    fair: None,
                 });
                 state.recent = Some(key.clone());
                 key
@@ -502,6 +533,7 @@ impl Window {
                 kind: event.kind,
                 payload: &self.data[..end],
                 scheduled_at_ms: at,
+                ..event
             });
             start = end;
         } else {
@@ -513,6 +545,7 @@ impl Window {
                 kind: event.kind,
                 payload: &self.data[start..item.end],
                 scheduled_at_ms: item.at,
+                ..event
             });
             start = item.end;
         }

@@ -199,8 +199,9 @@ const (
 )
 
 var (
-	persistProgress  = []string{"persist:restoring"}
-	persistBase      = regexp.MustCompile(`^\d+\|[01]\|`)
+	persistProgress = []string{"persist:restoring"}
+	// Each fair key orders its own members, so it is part of their base.
+	persistBase      = regexp.MustCompile(`^\d+\|(?:[013]\||2\|[^\x01]*\x01)`)
 	persistSeed      = maphash.MakeSeed()
 	errNoReader      = errors.New("tammar: restoring requires an archive sink that can read pages")
 	errNoPersistence = errors.New("tammar: persistence is not configured")
@@ -263,6 +264,9 @@ func walkMembers(b []byte, visit func(member []byte, base int)) {
 		if first := bytes.IndexByte(m, '|'); first >= 0 {
 			if second := bytes.IndexByte(m[first+1:], '|'); second >= 0 {
 				base = first + second + 2
+				if m[first+1] == '2' {
+					base += bytes.IndexByte(m[base:], 1) + 1
+				}
 			}
 		}
 		visit(m, base)
@@ -1158,7 +1162,7 @@ func pageIndexes(id string) []string {
 func (q *DistributedClient) forgetPages(ctx context.Context, lane, name string) error {
 	id := "p:" + lane + ":" + name
 	for _, c := range q.nodes {
-		if _, e := c.run(ctx, "p:pages", params{"id": id, "forget": true}, pageIndexes(id)); e != nil {
+		if _, e := c.run(ctx, "p:pages", params{"id": id, "forget": true}, append(pageIndexes(id), fairIndexes...)); e != nil {
 			return e
 		}
 	}

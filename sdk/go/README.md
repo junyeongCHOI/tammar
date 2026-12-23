@@ -61,7 +61,8 @@ func main() {
 - Publish 1–1,000 events per call. Events of each type pack up to 64 bodies together, including the new events of a partial retry. Zstd runs from 512 bytes when it saves at least 32 bytes. Payload limits are 16 MiB per event and 64 MiB per publish.
 - `PublishStream` drains a channel in batches of up to 512 events by default, waiting up to 1 ms from the first item. Transfer ownership of payloads to the channel. Close it to flush. Keep a replayable source for failures.
 - Set `ScheduledAt` and read with `ReadOptions{Scheduled: true}` for due jobs. TTL is in milliseconds from eligibility. Zero disables TTL.
-- Configure each subscription with `ConsumerOptions`. Use `TurnEventBlocks` with a completed page to combine ACK and claim. `FailEvents` takes receipts. `RedriveEvents` and `DiscardEvents` take event IDs from `DeadLetters`.
+- Configure each subscription with `ConsumerOptions`. Use `TurnEventBlocks` with a completed page to combine ACK and claim. `FailEvents` takes receipts. `RedriveEvents` and `DiscardEvents` take event IDs from `DeadLetters`. Pass the last letter of a page to `DeadLetters` again to read the next one.
+- Set `Event.Fair` and read with `ReadOptions{Fair: true}` to let customers [take turns](../../docs/fairness.md). Rate limits count `Fair.Cost`, also without a key.
 - Preserve IDs across retries. Completed IDs remain protected for 60 seconds by default. On `ErrUnknownOutcome`, reconcile before repeating writes. Make external effects idempotent. An `OOM` error means that Valkey is over `maxmemory` and wrote nothing. Claims and settlements continue.
 - Run `MaintainConsumerEvents` periodically for idle queues and persistent history. Inspect counts with `StorageStats`.
 
@@ -107,7 +108,8 @@ return q.RunEventWorkers(ctx, 1, "work", handler, tammar.WorkerOptions{
 ```
 
 - Keep the same ordered endpoints and `NamespaceSlots` on every client. For cluster mode repeat the TLS writer URL and set `Cluster: true`. Use a new namespace when changing layouts.
-- When a shard loses its keys, the next call that needs it copies the groups, quotas, pauses and subscriptions from a surviving shard and then runs. Its jobs are gone unless `Persistence` saved them. If every shard is lost, the queue starts empty and publication fails until its subscriptions exist again. See [shard loss](../../docs/guide.md) for the limits.
+- When a shard loses its keys, the next call that needs it copies the groups, quotas, pauses and subscriptions from a surviving shard and then runs. Its jobs are gone unless `Persistence` saved them. If every shard is lost, the queue starts empty and each client recreates the consumer groups that it created itself. Create groups at startup in every publisher and worker. See [shard loss](../../docs/guide.md) for the limits.
+- `RunEventWorkers` keeps polling after handler, settlement and connection errors and reports them to `OnError`, or to `OnIdleError` without it. Return an error from `OnError` to stop. `MaxInFlight` bounds the deliveries that the pool holds.
 - Empty polls wait `Idle` (default 25 ms), doubling up to `MaxIdle` (default 1 second) until a poll finds work. A poll that finds its first shard empty asks the other shards together, so 32 empty shards take 6 round trips.
 - Check `AssignedShards` or await `RefreshAssignment`. A handler receives `(context.Context, tammar.Delivery)` and returns an error on failure. Cancel the worker context before closing the queue.
 - Use `PublishEvents`, `ConsumeEvents` and `AckEvents` for binary batches. Copy a payload with `bytes.Clone` if keeping it beyond the batch. Settle returned blocks or call `Release` on unused handles.

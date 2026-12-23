@@ -10,8 +10,8 @@ from uuid import uuid4
 
 import orjson
 
-from . import _packed_turn, _uuid, Event
-from ._protocol import Engine, ack_count, flag, lane_id, name, number, subscriber, _key, _rate, _route
+from . import _dead_page, _packed_turn, _uuid, Event
+from ._protocol import Engine, ack_count, fair_read, flag, lane_id, name, number, subscriber, _key, _rate, _route
 from ._archive import Archive
 from ._pages import Pages, event_dict
 from ._legacy import Legacy, milliseconds
@@ -20,7 +20,7 @@ from ._probes import rounds
 from ._repair import Repair
 from ._single import Single
 from ._router import Router, _seed, scatter
-from ._workers import _call, poll, process
+from ._workers import Seats, _call, poll, process
 
 _HANDLER = ContextVar("tammar_handler", default=None)
 
@@ -130,24 +130,29 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
 
     close = aclose
 
-    async def _claim(self, lane, group, limit, scheduled=False, worker=None, read_shard=None, timed=False):
+    async def _claim(self, lane, group, limit, scheduled=False, worker=None, read_shard=None, timed=False,
+                     fair=False, max_cost=None):
         _, rows, clock = await self._turn_claim(lane, group, limit, scheduled=scheduled, worker=worker,
-                                                read_shard=read_shard, timed=timed)
+                                                read_shard=read_shard, timed=timed, fair=fair, max_cost=max_cost)
         return rows, clock
 
     async def _turn_claim(self, lane, group, limit, tokens=(), expected=0, *, scheduled=False, worker=None,
-                          read_shard=None, timed=False, _probe=False):
+                          read_shard=None, timed=False, fair=False, max_cost=None, _probe=False):
         await self.start()
         route = subscriber(lane, group)
         args = dict(route, limit=number(limit, 1, 1000), scheduled=flag(scheduled), decode=True)
+        if flag(fair):
+            args.update(fair_read(max_cost))
+        elif max_cost is not None:
+            raise ValueError("max_cost requires a fair read")
         if timed:
             args["leaseClock"] = True
         if worker is not None:
             args["worker"] = name(worker)
-        cache = self._codec.snapshot(args["lane"], scheduled) if self._codec.partial else None
+        cache = self._codec.snapshot(args["lane"], scheduled) if self._codec.partial and not fair else None
         if cache:
             args["cache"] = list(cache)
-        preferred = self._hinted_shard(args["lane"], scheduled) if limit == 1 and read_shard is None else None
+        preferred = self._hinted_shard(args["lane"], scheduled) if limit == 1 and read_shard is None and not fair else None
         active = self._cycle(read_shard, preferred=preferred)
         if tokens:
             # Settle in the first claim only if it is already targeting the receipt owner.
@@ -165,7 +170,7 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
         if _probe:
             args["cold"] = "turn" if tokens else "probe"
         suffix = str(uuid4())[2:] if len(active) > 1 else None
-        target = f"{args['lane']}|{int(scheduled)}|{group}"
+        target = f"{args['lane']}|{2 if fair else int(scheduled)}|{group}"
         for part in rounds(active):
             for i in await self._due_shards(part, target):
                 args["seed"] = f"{i:02x}" + suffix if suffix else _seed(i)
@@ -200,34 +205,36 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
                     return expected, self._codec.rows(rows, cache=cache, limit=limit), clock
         return expected, [], None
 
-    async def consume_events(self, lane, group, limit=1, *, scheduled=False, worker=None, read_shard=None):
+    async def consume_events(self, lane, group, limit=1, *, scheduled=False, worker=None, read_shard=None,
+                             fair=False, max_cost=None):
         # Keep the same strict integer check as number(): True and 1.0 also compare equal to 1.
-        if self._fast and type(limit) is int and limit == 1 and read_shard is None:
+        if self._fast and type(limit) is int and limit == 1 and read_shard is None and not fair and max_cost is None:
             _, event, fallback = await self._single(lane, group, None, scheduled, worker)
             if not fallback:
                 return [event] if event is not None else []
-        return (await self._claim(lane, group, limit, scheduled, worker, read_shard))[0]
+        return (await self._claim(lane, group, limit, scheduled, worker, read_shard, fair=fair, max_cost=max_cost))[0]
 
     async def consume_event(self, lane, group, **options):
-        if set(options) - {"worker", "read_shard", "scheduled"}:
+        if set(options) - {"worker", "read_shard", "scheduled", "fair", "max_cost"}:
             raise TypeError("Unexpected event read option")
         rows = await self.consume_events(lane, group, 1, **options)
         return rows[0] if rows else None
 
-    async def dead_letters(self, lane, group, limit=100):
+    async def dead_letters(self, lane, group, limit=100, before=None):
         await self.start()
         if self._width == 1:
-            return await super().dead_letters(lane, group, limit)
-        p = dict(subscriber(lane, group), limit=number(limit, 1, 1000))
+            return await super().dead_letters(lane, group, limit, before)
+        p = _dead_page(lane, group, limit, before)
         headers = []
         for start in range(0, self._width, 16):
             heads = await scatter(self._local(i, "e:dead", dict(p, peek=True)) for i in self._all[start:start + 16])
             for offset, rows in enumerate(heads):
-                headers.extend((stamp, start + offset, key, size) for key, stamp, size in orjson.loads(rows))
-            headers.sort(key=lambda row: row[0], reverse=True)
+                headers.extend((key, start + offset, size) for key, _, size in orjson.loads(rows))
+            # The index order, so that the last letter of a page continues every shard.
+            headers.sort(reverse=True)
             del headers[limit:]
         remaining, pages = 64 << 20, {}
-        for _, i, key, size in headers:
+        for key, i, size in headers:
             if size > remaining and pages:
                 break
             page = pages.setdefault(i, dict(p, keys=[], budget=0))
@@ -236,7 +243,7 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
             remaining -= size
         batches = await scatter(self._local(i, "e:dead", page) for i, page in pages.items())
         return sorted((d for rows in batches for d in self._codec.rows(rows, dead=True)),
-                      key=lambda d: -d.failed_at_ms)
+                      key=lambda d: (d.failed_at_ms, d.event_id), reverse=True)
 
     async def redrive_event(self, lane, group, event_id):
         return await self.redrive_events(lane, group, [event_id]) == 1
@@ -298,6 +305,7 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
     async def delete_consumer_group(self, lane, group):
         sub = subscriber(lane, group)
         await self._run("g:deleteConsumer", sub)
+        self._declared.discard(sub)
         # A deleted subscription cannot restore its archived pages.
         for shard in range(self._width):
             await forget_pages(self, shard, sub["lane"], sub["name"])
@@ -322,12 +330,6 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
 
     async def configure_group_scale(self, key, quantum):
         await self._run("g:scale", dict(key=_key(key), quantum=number(quantum, 0, 65536)))
-
-    async def configure_fair_consume(self, parent, children):
-        keys = None if children is None else sorted(_distinct(children))
-        if keys is not None and (not 2 <= len(keys) <= 128 or parent in keys):
-            raise ValueError("Expected 2..128 distinct child groups")
-        await self._run("g:fair", dict(key=_key(parent, False), children=keys))
 
     async def set_lane_groups(self, lane, keys):
         await self._run("g:groups", dict(_route(lane), keys=_distinct(keys)))
@@ -439,17 +441,24 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
     async def run_event_workers(self, lane, group, handler, *, stop=None, interval_ms=1000, idle_ms=25,
                                 max_idle_ms=1000, min_workers=1, max_workers=16, initial=None, workers_per_unit=1,
                                 target_latency_ms=25, read_load=None, on_sample=None, limit=64,
-                                concurrency=1, **options):
+                                concurrency=1, max_in_flight=None, on_error=None, **options):
+        """Keep polling after handler, settlement and connection errors, which go to on_error (default on_idle_error).
+        The pool stops when on_error raises. max_in_flight bounds the deliveries held by the whole pool."""
+        number(limit, 1, 1000)
+        if on_error is not None and not callable(on_error):
+            raise TypeError("Expected worker callbacks")
+        report = on_error or self._report
+        seats = None if max_in_flight is None else Seats(number(max_in_flight, 1, 2**53 - 1))
         controller = dict(min=min_workers, max=max_workers, workersPerUnit=workers_per_unit,
                           targetLatencyMs=target_latency_ms)
         if initial is not None:
             controller["initial"] = initial
 
         def claim():
-            return process(self, lane, group, handler, limit, concurrency, options)
+            return process(self, lane, group, handler, limit, concurrency, options, report, seats)
 
-        await self._track(poll(self, claim, stop, controller, interval_ms, idle_ms, max_idle_ms, read_load, on_sample))
-
+        await self._track(poll(self, claim, stop, controller, interval_ms, idle_ms, max_idle_ms, read_load, on_sample,
+                               report, seats))
 
     async def workers_for_capacity(self, capacity, workers_per_unit=1, minimum=1, maximum=16):
         from ._workers import workers_for_capacity
@@ -492,7 +501,8 @@ class DistributedQueue(Single, Pages, Legacy, Archive, Repair, Router):
         if op == "dead_letters":
             return [dict(eventId=r.event_id, type=r.type, payload=r.payload, scheduledAt=r.scheduled_at_ms,
                          expiresAt=r.expires_at_ms, attempt=r.attempt, reason=r.reason, failedAt=r.failed_at_ms,
-                         worker=r.worker) for r in result]
+                         worker=r.worker, **{k: v for k, v in (("fairKey", r.fair_key), ("cost", r.cost)) if v is not None})
+                    for r in result]
         if op in ("turn_event_pages", "turn_event_blocks", "turn_ready_fanout_pages"):
             field = "blocks" if op.endswith("blocks") else "pages"
             return {"acknowledged": result[0], field: result[1]}
@@ -518,4 +528,4 @@ def _event(row):
         return row
     at = row.get("scheduledAt")
     return Event(row["eventId"], row["type"], bytes(row["payload"]), milliseconds(at) if at is not None else None,
-                 required_groups=row.get("requiredGroups"))
+                 required_groups=row.get("requiredGroups"), fair_key=row.get("fairKey"), cost=row.get("cost", 1))

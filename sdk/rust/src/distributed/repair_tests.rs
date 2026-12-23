@@ -180,11 +180,12 @@ fn losing_every_shard_starts_again_without_a_restart() -> Result<()> {
     let peer = s.open()?;
     group(&s.q, 1, "a")?;
     s.lose(&[0, 1, 2, 3])?;
-    let error = s.q.publish_events(1, &jobs(1), None).unwrap_err();
+    // Only the client that created the group can create it again.
+    let error = peer.publish_events(1, &jobs(1), None).unwrap_err();
     assert!(error.to_string().contains("no subscriber"), "{error}");
     thread::scope(|scope| {
         let other = scope.spawn(|| group(&peer, 2, "b"));
-        group(&s.q, 1, "a")?;
+        assert!(s.q.consume_events(1, "a", 1, false)?.is_empty());
         other.join().unwrap()
     })?;
     let added = jobs(64);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,15 @@ func runHandler(ctx context.Context, handle Handler, d Delivery) (err error) {
 }
 
 func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group string, handle Handler, o ProcessOptions) (int, error) {
+	n, err := q.process(ctx, lane, group, handle, o, func(int) {})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// process also returns the claimed count with errors of handlers and settlement. A failed claim returns zero.
+func (q *DistributedClient) process(ctx context.Context, lane int64, group string, handle Handler, o ProcessOptions, claimed func(int)) (int, error) {
 	if o.Limit == 0 {
 		o.Limit = 64
 	}
@@ -53,6 +63,7 @@ func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group
 	var clock int64
 	start := time.Now()
 	rows, err := q.consume(ctx, lane, group, o.Limit, readFields(o.ReadOptions), &clock)
+	claimed(len(rows))
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
@@ -143,10 +154,7 @@ func (q *DistributedClient) ProcessEvents(ctx context.Context, lane int64, group
 	if len(failed) > 0 {
 		faults = append(faults, q.failEach(settle, lane, group, failed, common, reasons))
 	}
-	if err = errors.Join(faults...); err != nil {
-		return 0, err
-	}
-	return len(rows), nil
+	return len(rows), errors.Join(faults...)
 }
 
 // failEach settles one claim, whose receipts belong to one shard.
@@ -171,9 +179,15 @@ type WorkerOptions struct {
 	Interval, Idle, MaxIdle time.Duration
 	ReadLoad                func() (Object, error)
 	OnSample                func(Object, int) error
+	// OnError receives handler, settlement and connection errors, and the pool keeps polling.
+	// Return an error to stop it. nil reports to OnIdleError.
+	OnError func(error) error
+	// MaxInFlight bounds the deliveries that the whole pool holds. Zero means no bound.
+	MaxInFlight int
 }
 
 // RunEventWorkers stops admitting new polls on cancellation and drains in-flight handlers.
+// Invalid arguments and a closed client stop the pool as well.
 func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, group string, handle Handler, o WorkerOptions) error {
 	if o.Interval == 0 {
 		o.Interval = time.Second
@@ -184,7 +198,13 @@ func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, gro
 	if o.MaxIdle == 0 {
 		o.MaxIdle = time.Second
 	}
-	if handle == nil || o.Interval < time.Millisecond || o.Idle < time.Millisecond || o.MaxIdle < 0 {
+	if o.Limit == 0 {
+		o.Limit = 64
+	}
+	if o.OnError == nil {
+		o.OnError = func(err error) error { q.report(err); return nil }
+	}
+	if handle == nil || !validCount(o.Limit) || o.MaxInFlight < 0 || o.Interval < time.Millisecond || o.Idle < time.Millisecond || o.MaxIdle < 0 {
 		return errInvalid
 	}
 	o.MaxIdle = max(o.MaxIdle, o.Idle)
@@ -212,13 +232,37 @@ func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, gro
 	var busy time.Duration
 	wait := o.Idle
 	var faults []error
+	var free atomic.Int64
+	freed := make(chan struct{}, 1)
+	if free.Store(int64(o.MaxInFlight)); o.MaxInFlight == 0 {
+		free.Store(math.MaxInt64)
+	}
+	give := func(n int) {
+		if n == 0 {
+			return
+		}
+		free.Add(int64(n))
+		select {
+		case freed <- struct{}{}:
+		default:
+		}
+	}
 	for ctx.Err() == nil && len(faults) == 0 {
-		for running < width {
+		for running < width && free.Load() > 0 {
 			running++
+			// Reserve before the claim, then keep only what it returned.
+			options := o.ProcessOptions
+			options.Limit = int(min(int64(o.Limit), free.Load()))
+			free.Add(-int64(options.Limit))
 			go func(wait time.Duration) {
 				t := time.Now()
-				n, e := q.ProcessEvents(steady, lane, group, handle, o.ProcessOptions)
+				held := options.Limit
+				n, e := q.process(steady, lane, group, handle, options, func(n int) { give(held - n); held = n })
+				give(held)
 				elapsed := time.Since(t)
+				if e != nil && (n > 0 || !errors.Is(e, errInvalid) && !errors.Is(e, errClosed)) {
+					e = o.OnError(e)
+				}
 				if n == 0 && e == nil {
 					select {
 					case <-ctx.Done():
@@ -230,6 +274,7 @@ func (q *DistributedClient) RunEventWorkers(ctx context.Context, lane int64, gro
 		}
 		select {
 		case <-ctx.Done():
+		case <-freed:
 		case p := <-done:
 			running--
 			polls++

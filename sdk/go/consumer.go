@@ -14,6 +14,19 @@ import (
 type ReadOptions struct {
 	Scheduled bool
 	Worker    string
+	// Fair returns only events with a Fair key, the least served key first. It ignores Scheduled.
+	Fair bool
+	// MaxCost bounds the total cost of a fair read. A larger event is still delivered, alone.
+	MaxCost int
+}
+
+func (o ReadOptions) validFair() bool { return o.MaxCost >= 0 && (o.Fair || o.MaxCost == 0) }
+
+func (p params) fair(maxCost int) {
+	p["fair"], p["scheduled"] = true, false
+	if maxCost > 0 {
+		p["maxCost"] = maxCost
+	}
 }
 
 var errInvalid = errors.New("tammar: invalid arguments")
@@ -30,7 +43,7 @@ func (q *Client) ConsumeEvents(ctx context.Context, lane int64, group string, li
 // TurnEventBlocks acknowledges the previous page and claims another when every ACK succeeds.
 // Partial ACK counts are returned without claiming more events.
 func (q *Client) TurnEventBlocks(ctx context.Context, lane int64, group string, previous []Delivery, limit int, o ReadOptions) (int, []Delivery, error) {
-	if !validCount(limit) || !validName(group) || o.Worker != "" && !validName(o.Worker) || len(previous) > 1000 {
+	if !validCount(limit) || !validName(group) || o.Worker != "" && !validName(o.Worker) || len(previous) > 1000 || !o.validFair() {
 		return 0, nil, errInvalid
 	}
 	route := decimal(lane)
@@ -38,7 +51,12 @@ func (q *Client) TurnEventBlocks(ctx context.Context, lane int64, group string, 
 	if o.Worker != "" {
 		p["worker"] = o.Worker
 	}
-	cache := q.offerFrame(p, limit)
+	var cache *partialFrames
+	if o.Fair {
+		p.fair(o.MaxCost)
+	} else {
+		cache = q.offerFrame(p, limit)
+	}
 	acked := 0
 	if len(previous) > 0 {
 		ids := leaseTokens(len(previous), func(i int) string { return previous[i].Receipt })
@@ -54,7 +72,7 @@ func (q *Client) TurnEventBlocks(ctx context.Context, lane int64, group string, 
 				return 0, nil, errInvalid
 			}
 		}
-		if packed && limit > 1 && len(ids) <= 96 {
+		if packed && limit > 1 && len(ids) <= 96 && !o.Fair {
 			p["ids"], p["expected"] = ids, len(previous)
 			m, err := q.call(ctx, "e:claim", p)
 			if err != nil {
@@ -170,7 +188,7 @@ func (q *Client) settle(ctx context.Context, lane int64, group, op string, ids [
 	if !validName(group) {
 		return 0, errInvalid
 	}
-	keys, err := tokens(ids, op == "e:ack" || op == "e:fail")
+	keys, err := tokens(ids, op == "e:ack" || op == "e:fail" || op == "release")
 	if err != nil {
 		return 0, err
 	}
@@ -179,7 +197,9 @@ func (q *Client) settle(ctx context.Context, lane int64, group, op string, ids [
 		// A replayed ACK may succeed during grace, but cannot advance a turn.
 		p["turn"] = true
 	}
-	if op == "e:fail" {
+	if op == "release" {
+		op, p["reason"] = "e:fail", false
+	} else if op == "e:fail" {
 		if len(reason) == 0 || len(reason) > 2048 || !utf8.ValidString(reason) || strings.ContainsRune(reason, 0) {
 			return 0, errInvalid
 		}
@@ -196,6 +216,11 @@ func (q *Client) FailEvents(ctx context.Context, lane int64, group string, recei
 	return q.settle(ctx, lane, group, "e:fail", receipts, reason, false)
 }
 
+// ReleaseEvents gives back deliveries that were not processed. They become ready at once and use no attempt.
+func (q *Client) ReleaseEvents(ctx context.Context, lane int64, group string, receipts []string) (int, error) {
+	return q.settle(ctx, lane, group, "release", receipts, "", false)
+}
+
 func (q *Client) RedriveEvents(ctx context.Context, lane int64, group string, ids []string) (int, error) {
 	return q.settle(ctx, lane, group, "e:redrive", ids, "", false)
 }
@@ -204,13 +229,30 @@ func (q *Client) DiscardEvents(ctx context.Context, lane int64, group string, id
 	return q.settle(ctx, lane, group, "e:discard", ids, "", false)
 }
 
-func (q *Client) DeadLetters(ctx context.Context, lane int64, group string, limit int) ([]Delivery, error) {
-	if !validCount(limit) || !validName(group) {
-		return nil, errInvalid
+// DeadLetters lists the newest first. Pass the last letter of a page as before to read the next one.
+// An empty page is the end.
+func (q *Client) DeadLetters(ctx context.Context, lane int64, group string, limit int, before ...Delivery) ([]Delivery, error) {
+	p, err := deadPage(lane, group, limit, before)
+	if err != nil {
+		return nil, err
 	}
-	m, err := q.call(ctx, "e:dead", params{"lane": decimal(lane), "name": group, "limit": limit})
+	m, err := q.call(ctx, "e:dead", p)
 	if err != nil {
 		return nil, err
 	}
 	return q.deliveries(m, limit, true, nil)
+}
+
+func deadPage(lane int64, group string, limit int, before []Delivery) (params, error) {
+	if !validCount(limit) || !validName(group) || len(before) > 1 {
+		return nil, errInvalid
+	}
+	p := params{"lane": decimal(lane), "name": group, "limit": limit}
+	if len(before) == 1 {
+		if len(before[0].ID) != 36 || uuid.Validate(before[0].ID) != nil || !validSchedule(before[0].FailedAt) {
+			return nil, errInvalid
+		}
+		p["before"] = []any{before[0].FailedAt.UnixMilli(), before[0].ID}
+	}
+	return p, nil
 }

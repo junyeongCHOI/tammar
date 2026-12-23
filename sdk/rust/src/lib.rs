@@ -4,6 +4,7 @@ use redis::{ConnectionLike, Value as Reply};
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     io::Write,
     sync::{Arc, OnceLock},
@@ -12,6 +13,7 @@ use std::{
 pub use uuid::Uuid;
 mod codec;
 mod control;
+mod declared;
 mod publish;
 mod read;
 pub use control::{ConsumerOptions, Rate};
@@ -29,6 +31,10 @@ pub struct Event<'a> {
     pub kind: &'a str,
     pub payload: &'a [u8],
     pub scheduled_at_ms: Option<i64>,
+    /// Customer that this event belongs to, 1..128 bytes. Only fair reads return it.
+    pub fair_key: Option<&'a str>,
+    /// Size charged to `fair_key` and to rate limits, 1..1000000.
+    pub cost: u32,
 }
 impl<'a> Event<'a> {
     pub fn new(id: Uuid, kind: &'a str, payload: &'a [u8]) -> Self {
@@ -37,7 +43,40 @@ impl<'a> Event<'a> {
             kind,
             payload,
             scheduled_at_ms: None,
+            fair_key: None,
+            cost: 1,
         }
+    }
+    /// Charge this event to a customer. Only fair reads return it.
+    pub fn fair(self, key: &'a str, cost: u32) -> Self {
+        Self {
+            fair_key: Some(key),
+            cost,
+            ..self
+        }
+    }
+    /// Set the size without a customer. Every read returns the event.
+    pub fn with_cost(self, cost: u32) -> Self {
+        Self { cost, ..self }
+    }
+    /// Whether the event needs a record of its own.
+    fn sized(&self) -> bool {
+        self.fair_key.is_some() || self.cost > 1
+    }
+    /// The stored type carries the key and cost. Event types cannot contain #.
+    fn stored_kind(&self) -> Cow<'a, str> {
+        if self.sized() {
+            let key = self.fair_key.unwrap_or_default();
+            format!("{}#{}#{key}", self.kind, self.cost).into()
+        } else {
+            self.kind.into()
+        }
+    }
+    fn check_fair(&self) -> bool {
+        self.cost <= 1_000_000
+            && self
+                .fair_key
+                .is_none_or(|key| check_name(key).is_ok() && self.cost > 0)
     }
 }
 
@@ -49,6 +88,9 @@ pub struct Message {
     pub scheduled_at_ms: Option<i64>,
     pub expires_at_ms: Option<i64>,
     pub attempt: u32,
+    /// Size given at publication. Zero for an event without a key and size.
+    pub cost: u32,
+    pub fair_key: Option<Arc<str>>,
 }
 #[derive(Clone)]
 pub struct Delivery {
@@ -101,6 +143,7 @@ pub struct Queue {
     placement: Option<distributed::Placement>,
     dispatch: bool,
     pack: bool,
+    strict_fair: bool,
     fanout: bool,
     conn: Option<Connection>,
     dial: Dial,
@@ -111,6 +154,7 @@ pub struct Queue {
     control_keys: Vec<u8>,
     request: Vec<u8>,
     metadata: Vec<u8>,
+    declared: declared::Declared,
 }
 
 fn decimal(mut n: u64, scratch: &mut [u8; 20]) -> &[u8] {
@@ -330,6 +374,7 @@ impl Queue {
             placement: None,
             dispatch: false,
             pack: true,
+            strict_fair: false,
             fanout: false,
             conn: Some(conn),
             dial,
@@ -340,6 +385,7 @@ impl Queue {
             control_keys: keys(namespace, true, false, &[]),
             request: Vec::new(),
             metadata: Vec::new(),
+            declared: Default::default(),
         })
     }
 
@@ -396,7 +442,40 @@ impl Queue {
         bodies: &[&[u8]],
         indexes: &[&str],
     ) -> Result<Reply> {
-        self.execute_with(op, &mut args, bodies, indexes)
+        let reply = self.execute_with(op, &mut args, bodies, indexes)?;
+        if self.placement.is_none() && declared::edits_group(op) {
+            self.with_declared(|declared, run| declared.note(op, &args, run));
+        }
+        Ok(reply)
+    }
+
+    /// A shard set keeps its declared groups in its topology instead.
+    fn with_declared<T>(
+        &mut self,
+        work: impl FnOnce(
+            &mut declared::Declared,
+            &mut dyn FnMut(&str, Value) -> Result<Option<String>>,
+        ) -> T,
+    ) -> T {
+        // A nested call finds nothing to recover.
+        let mut declared = std::mem::take(&mut self.declared);
+        let result = work(&mut declared, &mut |op, mut p| {
+            Ok(match self.execute_with(op, &mut p, &[], &[])? {
+                Reply::Nil => None,
+                reply => Some(String::from_utf8(bytes(reply)?)?),
+            })
+        });
+        self.declared = declared;
+        result
+    }
+
+    /// Whether to send a call again that was refused for a missing consumer group.
+    fn recover_groups(&mut self) -> bool {
+        let since = Instant::now();
+        match &self.placement {
+            Some(placement) => placement.recover_groups(since),
+            None => self.with_declared(|declared, run| declared.recover(since, run)),
+        }
     }
 
     fn execute_with(
@@ -430,10 +509,17 @@ impl Queue {
         if self.options.cluster || self.options.persistent_history {
             args["persist"] = json!(true);
         }
-        let mut transferred = false;
+        let (mut transferred, mut resent) = (false, false);
         let previous = args.get("previous").is_some() || args.get("prev").is_some();
         for _ in 0..32 {
             let result = match self.execute_once(op, args, bodies, indexes) {
+                Err(error) if !resent && declared::missing(&*error) => {
+                    if !self.recover_groups() {
+                        return Err(error);
+                    }
+                    resent = true;
+                    continue;
+                }
                 Err(error) if distributed::lost(&*error) => {
                     self.placement.as_ref().ok_or(error)?.repair()?;
                     continue;
@@ -515,6 +601,12 @@ impl Queue {
             include_str!("../../internal/protocol/sharded-legacy.lua"),
         ][mode];
         let hash = HASH[mode].get_or_init(|| format!("{:x}", Sha1::digest(script.as_bytes())));
+        // The customers with work, ordered by the cost served so far, and their positions.
+        let indexes = if args["fair"] == true || args["fair"].is_array() {
+            &["fair", "fairKeys"]
+        } else {
+            indexes
+        };
         let more;
         let (keys, n) = if !indexes.is_empty() {
             more = keys(
@@ -669,6 +761,6 @@ mod distributed;
 mod runtime;
 pub use distributed::{
     AdaptiveWorkers, ArchiveSink, DeliveryState, DistributedQueue, IdleErrorHandler,
-    MemoryPersistenceStore, PersistenceStore, QueueHooks, ReadOptions, RestoreResult, WorkerPool,
+    MemoryPersistenceStore, PersistenceStore, PoolErrorHandler, QueueHooks, ReadOptions, RestoreResult, WorkerPool,
 };
 pub use runtime::RuntimeReply;

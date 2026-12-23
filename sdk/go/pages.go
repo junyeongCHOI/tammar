@@ -229,6 +229,9 @@ func (q *DistributedClient) fanout(ctx context.Context, lane int64, n int, p Obj
 		return out, nil
 	}
 	if dispatch {
+		if err := q.nodes[0].declared.idle(ctx); err != nil {
+			return nil, err
+		}
 		return []Object{}, nil
 	}
 	return []Object{{"blocks": []Object{}, "fallback": fallback}}, nil
@@ -549,6 +552,9 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 			}
 			at, _ := row["scheduledAt"].(time.Time)
 			events[i] = Event{ID: str(row["eventId"]), Type: str(row["type"]), Payload: body, ScheduledAt: at}
+			if row["fairKey"] != nil || row["cost"] != nil {
+				events[i].Fair = &Fair{Key: str(row["fairKey"]), Cost: int(num(row["cost"], 1))}
+			}
 			names, err := requestedGroups(row)
 			if err != nil {
 				return nil, err
@@ -575,11 +581,16 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 		return q.AckEvents(ctx, lane, g, sliceOf[string](a[2]))
 	case "failEvents":
 		return q.FailEvents(ctx, lane, g, sliceOf[string](a[2]), str(a[3]))
+	case "releaseEvents":
+		return q.ReleaseEvents(ctx, lane, g, sliceOf[string](a[2]))
 	case "consumeEvent", "consumeEvents", "consumeEventBlocks":
 		limit, opts := int(num(a[2], 1)), obj(a[3])
 		if op == "consumeEvent" {
 			limit = 1
 			opts = obj(a[2])
+		}
+		if op == "consumeEventBlocks" && opts["fair"] == true {
+			return nil, errInvalid
 		}
 		rows, e := q.consume(ctx, lane, g, limit, opts, nil)
 		if e != nil {
@@ -613,6 +624,9 @@ func (q *DistributedClient) blockCall(ctx context.Context, op string, a [8]any) 
 	case "ackEventBlocks", "turnEventBlocks", "ackFanoutBlocks":
 		joint := op == "ackFanoutBlocks"
 		blocks := sliceOf[Object](a[2])
+		if obj(a[4])["fair"] == true {
+			return nil, errInvalid
+		}
 		if joint {
 			blocks = sliceOf[Object](a[1])
 			g = ""

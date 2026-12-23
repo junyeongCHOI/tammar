@@ -199,8 +199,16 @@ fn walk<'a>(
     let mut last: Option<(&[u8], &[u8])> = None;
     for m in members.split(|&c| c == b'\n').filter(|m| !m.is_empty()) {
         visit(m);
-        let bars = m.iter().enumerate().filter(|p| *p.1 == b'|');
-        let base = &m[..bars.map(|p| p.0 + 1).nth(1).unwrap_or(m.len())];
+        let mut bars = m.iter().enumerate().filter(|p| *p.1 == b'|').map(|p| p.0);
+        let base = match (bars.next(), bars.next()) {
+            // Each fair key orders its own members, so it is part of their base.
+            (Some(first), Some(_)) if m[first + 1] == b'2' => {
+                let key = m.iter().position(|&c| c == 1);
+                &m[..key.map_or(m.len(), |i| i + 1)]
+            }
+            (_, Some(second)) => &m[..=second],
+            _ => m,
+        };
         if let Some((b, prev)) = last.filter(|l| l.0 != base) {
             cursors.insert(latin(b), latin(prev));
         }
@@ -1408,11 +1416,14 @@ pub(super) fn delete_individually<S: PersistenceStore + ?Sized>(
 fn base(member: &str) -> Option<&str> {
     let (gid, rest) = member.split_once('|')?;
     let class = rest.as_bytes().first()?;
-    (!gid.is_empty()
+    let valid = !gid.is_empty()
         && gid.bytes().all(|c| c.is_ascii_digit())
-        && matches!(class, b'0' | b'1')
-        && rest.as_bytes().get(1) == Some(&b'|'))
-    .then(|| &member[..gid.len() + 3])
+        && rest.as_bytes().get(1) == Some(&b'|');
+    match class {
+        b'0' | b'1' | b'3' if valid => Some(&member[..gid.len() + 3]),
+        b'2' if valid => member.find('\x01').map(|i| &member[..=i]),
+        _ => None,
+    }
 }
 fn base36(mut n: u64) -> String {
     let mut s = Vec::new();
@@ -1565,7 +1576,7 @@ impl DistributedQueue {
     fn pages(&self, i: usize, id: &str, p: Value) -> Result<Reply> {
         let (archived, restoring) = (format!("archived:{id}"), format!("restoring:{id}"));
         self.node(i)?
-            .execute("p:pages", p, &[], &[&archived, &restoring, "restores"])
+            .execute("p:pages", p, &[], &[&archived, &restoring, "restores", "fair", "fairKeys"])
     }
     // Restore archived pages of one resumed subscription in commit order.
     fn restore_pages(
@@ -1825,6 +1836,8 @@ impl DistributedQueue {
                     kind: &p.kind,
                     payload: &p.parts[pos],
                     scheduled_at_ms: p.at,
+                    fair_key: None,
+                    cost: 1,
                 })
                 .collect();
             // A partly read packet gets a new frame holding only its unread payloads.
@@ -1948,6 +1961,8 @@ impl DistributedQueue {
                         kind: &it.kind,
                         payload: &it.payload,
                         scheduled_at_ms: it.at,
+                        fair_key: None,
+                        cost: 1,
                     };
                     let sig = URL_SAFE_NO_PAD.encode(crate::publish::sign(lane, &e));
                     let slot = local.and(it.slot).map_or(json!(false), |s| json!(s));

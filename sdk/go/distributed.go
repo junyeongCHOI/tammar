@@ -131,9 +131,11 @@ func OpenDistributed(ctx context.Context, o DistributedOptions) (*DistributedCli
 			return nil, errInvalid
 		}
 	}
-	if v, ok := o.Extra["requireAof"]; ok {
-		if _, ok = v.(bool); !ok {
-			return nil, errInvalid
+	for _, key := range []string{"requireAof", "strictFair"} {
+		if v, ok := o.Extra[key]; ok {
+			if _, ok = v.(bool); !ok {
+				return nil, errInvalid
+			}
 		}
 	}
 	ms := 500
@@ -292,8 +294,12 @@ func OpenDistributed(ctx context.Context, o DistributedOptions) (*DistributedCli
 				return nil, errInvalid
 			}
 		}
+		if i == 0 {
+			client.declared = &declaredGroups{call: client.send, configs: map[groupID]params{}}
+		}
 		client.setKeys("{"+tags[i]+"}:", o.Extra["readyFanout"] == true)
 		q.nodes = append(q.nodes, client)
+		client.declared = q.nodes[0].declared
 	}
 	if sharded {
 		if err := q.initialize(ctx); err != nil {

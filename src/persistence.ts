@@ -58,7 +58,10 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAGIC = Buffer.from('TAMMAR-PERSIST/1\n');
 const PROGRESS = ['persist:restoring'];
 const NONE = 0xffffffff;
-const BASE = /^\d+\|[01]\|/;
+// Each fair key orders its own members, so it is part of their base.
+const BASE = /^\d+\|(?:[013]\||2\|[^\x01]*\x01)/;
+// Cursors hold member bytes as latin1, which keeps the server's order. Parameters are UTF-8.
+const wire = (key: string) => /[^\0-\x7f]/.test(key) ? Buffer.from(key, 'latin1').toString() : key;
 
 function bounded(n: number, name: string, min: number, max: number) {
   if (!Number.isSafeInteger(n) || n < min || n > max) throw new RangeError('Invalid persistence ' + name);
@@ -276,7 +279,9 @@ function walk(bytes: Buffer, visit: (start: number, end: number, base: number) =
     if (end < 0) end = bytes.length;
     const first = bytes.indexOf(124, start);
     const second = first < 0 || first >= end ? -1 : bytes.indexOf(124, first + 1);
-    visit(start, end, second < 0 || second >= end ? end : second + 1);
+    let base = second < 0 || second >= end ? end : second + 1;
+    if (base < end && bytes[first + 1] === 50) base = bytes.indexOf(1, base) + 1;
+    visit(start, end, base);
     start = end + 1;
   }
 }
@@ -984,7 +989,7 @@ async function restorePacks(ctx: RestoreContext, shard: number, page: RestorePag
 /** Drop the receipts of archived pages. The pages stay in the archive. */
 export async function forgetPages(ctx: RestoreContext, shard: number, lane: string, name: string) {
   const id = 'p:' + lane + ':' + name;
-  await ctx.run('p:pages', { shard, id, forget: true }, [], ['archived:' + id, 'restoring:' + id, 'restores']);
+  await ctx.run('p:pages', { shard, id, forget: true }, [], ['archived:' + id, 'restoring:' + id, 'restores', 'fair', 'fairKeys']);
 }
 
 // Only the built-in S3 sink opts into concurrent reads. Restore still commits
@@ -1284,7 +1289,10 @@ class ShardPersister {
     }
     let draft = new Draft();
     for (let i = 0; i < bases.length;) {
-      const batch = bases.slice(i, i + 256).map(b => [b, draft.cursors.get(b) ?? this.cursors.get(b) ?? false]);
+      const batch = bases.slice(i, i + 256).map(b => {
+        const cursor = draft.cursors.get(b) ?? this.cursors.get(b);
+        return [wire(b), cursor === undefined ? false : wire(cursor)];
+      });
       const done = await this.page({ bases: batch, read: true, limit: 4096 }, draft);
       if (done === false) return;
       i += done as number;
@@ -1309,12 +1317,12 @@ class ShardPersister {
     for (;;) {
       const cursors: Record<string, string> = {};
       const stop = Math.min(sorted.length, at + 512);
-      for (let i = at; i < stop; i++) cursors[sorted[i]] = this.cursors.get(sorted[i])!;
+      for (let i = at; i < stop; i++) cursors[wire(sorted[i])] = wire(this.cursors.get(sorted[i])!);
       const reply = await this.page({
-        from, cursors, upto: stop < sorted.length ? sorted[stop - 1] : undefined, read: true, limit: 4096, steps: 1024,
+        from: wire(from), cursors, upto: stop < sorted.length ? wire(sorted[stop - 1]) : undefined, read: true, limit: 4096, steps: 1024,
       }, draft);
       if (reply === false) return;
-      const after = reply ? reply.toString() : null;
+      const after = reply ? (reply as Buffer).toString('latin1') : null;
       if (draft.bytes >= OBJECT_BYTES) {
         await this.flush(draft, this.table);
         draft = new Draft();
@@ -1403,7 +1411,7 @@ class ShardPersister {
     for (;;) {
       const reply = await this.ctx.run('p:scan', {
         shard: this.shard, token: this.token, epoch: this.epoch, age: this.settings.age,
-        ttl: this.settings.ttl, from, limit: 8192, steps: 2048, entries: 1,
+        ttl: this.settings.ttl, from: wire(from), limit: 8192, steps: 2048, entries: 1,
       });
       if (reply[0] === -1) return this.reset();
       const [after, members, , , dues] = reply as [Buffer | null, Buffer, Buffer, Buffer[], Buffer[]];
@@ -1427,7 +1435,7 @@ class ShardPersister {
         // Strays share objects up to the size limit.
         while (stray.length) {
           const read = draft.marks.length;
-          if (await this.page({ members: stray.slice(0, 4096) }, draft) === false) return;
+          if (await this.page({ members: stray.slice(0, 4096).map(wire) }, draft) === false) return;
           stray = stray.slice((draft.marks.length - read) / 2);
           if (draft.bytes >= OBJECT_BYTES) {
             await this.flush(draft, table, live);
@@ -1436,7 +1444,7 @@ class ShardPersister {
         }
       }
       if (!after) break;
-      from = after.toString();
+      from = after.toString('latin1');
     }
     await this.flush(draft, table, live);
     this.table = table;

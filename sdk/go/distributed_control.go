@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 )
@@ -145,9 +146,6 @@ func (q *DistributedClient) SetQuota(ctx context.Context, key string, window int
 func (q *DistributedClient) DeleteQuota(ctx context.Context, key string) error {
 	return q.discard(ctx, "deleteQuota", key)
 }
-func (q *DistributedClient) ConfigureFairConsume(ctx context.Context, key string, children []string) error {
-	return q.discard(ctx, "configureFairConsume", key, children)
-}
 func (q *DistributedClient) SetConsumerFilters(ctx context.Context, lane int64, group string, filters []string) error {
 	if filters == nil {
 		filters = []string{}
@@ -210,8 +208,11 @@ func (q *DistributedClient) RedriveEvents(ctx context.Context, lane int64, group
 func (q *DistributedClient) DiscardEvents(ctx context.Context, lane int64, group string, ids []string) (int, error) {
 	return callJSON[int](q, ctx, "discardEvents", decimal(lane), group, ids)
 }
-func (q *DistributedClient) DeadLetters(ctx context.Context, lane int64, group string, limit int) ([]Delivery, error) {
-	rows, err := q.objects(ctx, "deadLetters", decimal(lane), group, limit)
+
+// DeadLetters lists the newest first. Pass the last letter of a page as before to read the next one.
+// An empty page is the end.
+func (q *DistributedClient) DeadLetters(ctx context.Context, lane int64, group string, limit int, before ...Delivery) ([]Delivery, error) {
+	rows, err := q.objects(ctx, "deadLetters", decimal(lane), group, limit, before)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +229,9 @@ func (q *DistributedClient) DeadLetters(ctx context.Context, lane int64, group s
 		d.FailedAt, _ = fields["failedAt"].(time.Time)
 		attempt, _ := fields["attempt"].(float64)
 		d.Attempt = int(attempt)
+		if cost := int(num(fields["cost"], 0)); cost > 0 {
+			d.Fair = &Fair{str(fields["fairKey"]), cost}
+		}
 		if d.ID == "" || d.Type == "" || d.Reason == "" {
 			return nil, errReply
 		}
@@ -247,19 +251,21 @@ func (h *deadHead) UnmarshalJSON(b []byte) error {
 }
 
 // Each shard lists its newest letters first. Only the merged page is worth its payloads.
-func (q *DistributedClient) deadLetters(ctx context.Context, lane int64, group string, limit int) ([]Delivery, error) {
+func (q *DistributedClient) deadLetters(ctx context.Context, lane int64, group string, limit int, before ...Delivery) ([]Delivery, error) {
 	if len(q.nodes) == 1 {
-		return q.nodes[0].DeadLetters(ctx, lane, group, limit)
+		return q.nodes[0].DeadLetters(ctx, lane, group, limit, before...)
 	}
-	if !validCount(limit) || !validName(group) {
-		return nil, errInvalid
+	head, err := deadPage(lane, group, limit, before)
+	if err != nil {
+		return nil, err
 	}
+	head["peek"] = true
 	var newest []deadHead
 	for start := 0; start < len(q.nodes); start += 16 {
 		nodes := q.nodes[start:min(start+16, len(q.nodes))]
 		heads := make([][]deadHead, len(nodes))
 		_, err := scatter(len(nodes), func(i int) (int, error) {
-			m, err := nodes[i].call(ctx, "e:dead", params{"lane": decimal(lane), "name": group, "limit": limit, "peek": true})
+			m, err := nodes[i].call(ctx, "e:dead", maps.Clone(head))
 			if err != nil {
 				return 0, err
 			}
@@ -275,7 +281,8 @@ func (q *DistributedClient) deadLetters(ctx context.Context, lane int64, group s
 			return nil, err
 		}
 		newest = append(newest, slices.Concat(heads...)...)
-		slices.SortStableFunc(newest, func(x, y deadHead) int { return cmp.Compare(y.at, x.at) })
+		// The index order, so that the last letter of a page continues every shard.
+		slices.SortFunc(newest, func(x, y deadHead) int { return cmp.Compare(y.key, x.key) })
 		newest = newest[:min(limit, len(newest))]
 	}
 	type page struct {
@@ -298,7 +305,7 @@ func (q *DistributedClient) deadLetters(ctx context.Context, lane int64, group s
 		remaining -= h.bytes
 	}
 	found := make([][]Delivery, len(shards))
-	_, err := scatter(len(shards), func(i int) (int, error) {
+	_, err = scatter(len(shards), func(i int) (int, error) {
 		node, p := q.nodes[shards[i]], pages[shards[i]]
 		m, err := node.call(ctx, "e:dead", params{"lane": decimal(lane), "name": group, "limit": limit, "keys": p.keys, "budget": p.budget})
 		if err != nil {
@@ -311,6 +318,6 @@ func (q *DistributedClient) deadLetters(ctx context.Context, lane int64, group s
 		return nil, err
 	}
 	rows := slices.Concat(found...)
-	slices.SortStableFunc(rows, func(x, y Delivery) int { return y.FailedAt.Compare(x.FailedAt) })
+	slices.SortFunc(rows, func(x, y Delivery) int { return cmp.Or(y.FailedAt.Compare(x.FailedAt), cmp.Compare(y.ID, x.ID)) })
 	return rows, nil
 }

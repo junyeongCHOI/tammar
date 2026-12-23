@@ -14,6 +14,11 @@ import { ShardRouter } from './shard-router.js';
 export interface QueueOptions extends ConnectionOptions, PublishLimits {
   compression?: boolean | 'decode' | 'pack' | (CompressionOptions & { mode?: 'individual' | 'pack' });
   autoBatch?: boolean | AutoBatchOptions;
+  /**
+   * Store every event with a fairKey on its own, so that customers alternate event by event. By default up to 64
+   * events of one customer in a publish command share a frame, which takes its turn as a whole.
+   */
+  strictFair?: boolean;
   /** Optimize one event route per shard with autoBatch off. Also sets legacy scheduled reads to one by default. */
   fastSingle?: boolean;
   /** Ordered subscriptions co-located on one worker. Uses automatic packing by default. */
@@ -49,6 +54,7 @@ export abstract class BaseQueue {
   protected bulk?: BulkBatcher;
   protected readonly auto?: AutoBatcher;
   protected readonly pack: boolean;
+  protected readonly packFair: boolean;
   protected readonly compressionSettings: CompressionOptions;
   protected readonly fastSingle: boolean;
   protected readonly fanoutCoalesceMs?: number;
@@ -57,6 +63,7 @@ export abstract class BaseQueue {
   protected retentionEnabled: boolean;
   protected readonly retentionIdle: Backoff;
   protected readonly channels = new Set<BufferedLane>();
+  protected readonly report: (error: Error) => void;
   private readonly publications = new Set<Promise<unknown>>();
   protected readonly processing = new Set<Promise<unknown>>();
   protected closing?: Promise<void>;
@@ -101,6 +108,8 @@ export abstract class BaseQueue {
       !['pack', 'individual'].includes(compression.mode)
     )
       throw new TypeError('Invalid compression mode');
+    if (options.strictFair !== undefined && typeof options.strictFair !== 'boolean') throw new TypeError('Expected boolean strictFair');
+    this.packFair = this.pack && !options.strictFair;
     if (this.readyFanout && !this.pack) throw new TypeError('readyFanout requires packed compression');
     this.compressionSettings =
       compression === 'pack' || compression === 'decode' || typeof compression === 'boolean' ? {} : compression;
@@ -118,7 +127,7 @@ export abstract class BaseQueue {
       this.auto = new AutoBatcher(
         autoBatch === true ? {} : autoBatch, (b) => this.commitBatch(b), this.pack, this.shardCount, this.admission, this.decoder, !!groups, window
       );
-    const onIdleError = idleReporter(options.onIdleError);
+    const onIdleError = this.report = idleReporter(options.onIdleError);
     const connection = { ...options, onIdleError };
     this.engine = options.shards === undefined ? new Engine(connection) : new ShardRouter(connection);
     this.retentionIdle = new Backoff(maintenanceIntervalMs);

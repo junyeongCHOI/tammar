@@ -88,46 +88,9 @@ end
 
 -- During a simple edit, dispatch can still serve unrelated lanes.
 local editing
-local fairEnabled
 local function bindings(lane)
     local value=call('HGET',G,'l'..lane)
     return value and decode(value) or {}
-end
--- Synthetic budget fields are inaccessible through public group and quota keys.
-local function fairField(parent,child)
-    return parent..'\000'..child
-end
--- Each fair parent on a lane needs exactly one child on that lane. Probe the lane's other
--- keys for child budgets so the cost follows the lane's keys, not the parent's child count.
-local function fairFields(names,rows,indexed)
-    local parents,probes={},{}
-    for i,key in ipairs(names) do
-        local raw=rows[indexed and key or i]
-        if raw and string.find(raw,'"fair":',1,true) then
-            parents[#parents+1]=key
-            for _,other in ipairs(names) do
-                if other~=key then probes[#probes+1]=fairField(key,string.sub(other,2)) end
-            end
-        end
-    end
-    local extra,values,per={},{},#names-1
-    if #probes>0 then
-        local found={}
-        for i=1,#probes,512 do
-            local page=call('HMGET',G,unpack(probes,i,math.min(#probes,i+511)))
-            for j=1,#page do found[i+j-1]=page[j] end
-        end
-        for j=1,#parents do
-            for i=(j-1)*per+1,j*per do
-                if found[i] then
-                    if extra[j] then return {'\000'},{false} end
-                    extra[j],values[j]=probes[i],found[i]
-                end
-            end
-            if not extra[j] then return {'\000'},{false} end
-        end
-    elseif #parents>0 then return {'\000'},{false} end
-    return extra,values
 end
 -- Within one script, identical balances stay identical when every lane charges
 -- the same keys. Keep one calculation and write the result to every key.
@@ -135,15 +98,14 @@ local function coalesce(names,rows,indexed)
     local first,copies,n={},nil,0
     for i,key in ipairs(names) do
         local raw=rows[indexed and key or i]
-        local distinct=fairEnabled and (string.find(key,'\000',1,true) or (raw and string.find(raw,'"fair":',1,true)))
-        local source=not distinct and raw and first[raw]
+        local source=raw and first[raw]
         if source then
             copies=copies or {}
             local keys=copies[source] or {}
             keys[#keys+1]=key
             copies[source]=keys
         else
-            if raw and not distinct then first[raw]=key end
+            if raw then first[raw]=key end
             n=n+1
             names[n]=key
             if not indexed then rows[n]=raw end
@@ -165,10 +127,7 @@ local function loadBudgets(hints,plain,linksOnly)
             fields[#fields+1]='l'..lane
         end
     end
-    local marker=fairEnabled==nil and not linksOnly and op~='g:maintain' and #fields+1
-    if marker then fields[marker]='#fair' end
     local links=call('HMGET',G,unpack(fields))
-    if marker then fairEnabled=not not links[marker] end
     local lists={}
     fields={}
     for lane,index in pairs(lanes) do
@@ -191,29 +150,15 @@ local function loadBudgets(hints,plain,linksOnly)
     if linksOnly then return lanes end
     local paused=editing and rows[editing] and {[editing]=true}
     local budgetCount=#fields
-    local hasFair
     if #fields>0 then
         local raw=call('HMGET',G,unpack(fields))
         for i,key in ipairs(fields) do
             local value=raw[i]
             rows[key]=value
-            if fairEnabled and not hasFair and value and string.find(value,'"fair":',1,true) then hasFair=true end
             if (op=='e:dispatch' or p.scan) and value and string.find(value,'"state":"PAUSED"',1,true) then
                 paused=paused or {}
                 paused[key]=true
             end
-        end
-    end
-    if hasFair and op~='g:maintain' then
-        local count=0
-        for _,names in pairs(lists) do
-            local extra,values=fairFields(names,rows,true)
-            for i,key in ipairs(extra) do
-                names[#names+1]=key
-                rows[key]=values[i]
-            end
-            count=count+#extra
-            if count>1024 then return end
         end
     end
     if not plain and budgetCount>=8 and not paused then
@@ -232,13 +177,11 @@ local function loadBudgets(hints,plain,linksOnly)
         return skip
     end
 end
-local function policies(lane,admission)
+local function policies(lane)
     local names=bindings(lane)
     local n=#names
     if n==0 then return names end
     for i=1,n do names[i]='q'..names[i] end
-    local marker=admission and fairEnabled==nil and n+1
-    if marker then names[marker]='#fair' end
     local rows
     if #names<=512 then rows=call('HMGET',G,unpack(names))
     else
@@ -248,14 +191,6 @@ local function policies(lane,admission)
             local page=call('HMGET',G,unpack(names,i,math.min(#names,i+511)))
             for j=1,#page do rows[i+j-1]=page[j] end
         end
-    end
-    if marker then
-        fairEnabled=not not rows[marker]
-        names[marker],rows[marker]=nil,nil
-    end
-    if admission and fairEnabled then
-        local extra,values=fairFields(names,rows,false)
-        for i,key in ipairs(extra) do names[n+i],rows[n+i]=key,values[i] end
     end
     return names,rows
 end
@@ -318,28 +253,9 @@ local function window(q)
     local width=q.seconds*1000
     return now-now%width
 end
-local function divide(v,n)
-    local hi,lo=parts(v)
-    local head=math.floor(hi/n)
-    local tail=(hi-head*n)*1000000000+lo
-    local part=math.floor(tail/n)
-    local share=head==0 and tostring(part) or string.format('%.0f%09d',head,part)
-    return share,tail-part*n
-end
-local function fairCapacity(q,start)
-    local first=math.floor(start/(q.seconds*1000))%q.fairCount*q.fairExtra
-    return (q.fairRank-first)%q.fairCount<q.fairExtra and plus(q.fairBase,1) or q.fairBase
-end
 local function roll(q,start)
     q.start=start; q.used='0'; q.reserve=0
-    q.credit=nil; q.exhausted=nil; q.growth=nil; q.jointMax=nil
-    if q.fairBase then
-        q.capacity=fairCapacity(q,start)
-        if q.fairShards then
-            local share,extra=divide(q.capacity,q.fairShards)
-            q.slice=q.fairShard<extra and plus(share,1) or share
-        end
-    end
+    q.credit=nil; q.exhausted=nil; q.drained=nil; q.growth=nil; q.jointMax=nil
 end
 
 local needsCredit=false
@@ -357,8 +273,7 @@ local function eligible(q,spent)
     if not q.capacity then return true end
     local current=start==q.start
     if current and q.jointMax==0 then return false end
-    local cap=current and q.exhausted and (q.credit or q.slice)
-        or (not current and q.fairBase and fairCapacity(q,start)) or q.capacity
+    local cap=current and q.exhausted and (q.credit or q.slice) or q.capacity
     return spare(cap,current and q.used or '0',spent+1)>spent
 end
 -- Only a short joint claim needs the global bound. Independent readers can spend the remainder.
@@ -366,7 +281,7 @@ local function canBorrow(lane,width,subscriber,pending)
     if subscriber and not eligible(subscriber,pending or 0) then return false end
     local names,rows
     if p.scan and budgetRows then names,rows=budgetLanes[lane],budgetRows
-    else names,rows=policies(lane,true) end
+    else names,rows=policies(lane) end
     for i,key in ipairs(names) do
         local raw=rows[rows==budgetRows and key or i]
         local q
@@ -379,8 +294,7 @@ local function canBorrow(lane,width,subscriber,pending)
             local start=window(q)
             local current=q.start==start
             if current and (q.exhausted or (q.jointMax and q.jointMax<width)) then return false end
-            local cap=not current and q.fairBase and fairCapacity(q,start) or q.capacity
-            if spare(cap,current and q.used or '0',width)<width then return false end
+            if spare(q.capacity,current and q.used or '0',width)<width then return false end
         end
     end
     return true
@@ -413,8 +327,8 @@ local function readBudget(value)
     start=window(q)
     if q.start and q.start>start then return end
     if q.start~=start then roll(q,start) end
-    if not q.credit and not q.exhausted and not q.jointMax and q.state=='ACTIVE' and q.capacity and q.delay and q.reserve==0 and
-        not (q.quantum or q.hold or q.cursor or q.waking or q.paused or q.fair) then
+    if not q.credit and not q.exhausted and not q.drained and not q.jointMax and q.state=='ACTIVE' and q.capacity and q.delay and q.reserve==0 and
+        not (q.quantum or q.hold or q.cursor or q.waking or q.paused) then
         local slice=q.slice and ',"slice":"'..q.slice..'"' or ''
         q.prefix='{"capacity":"'..q.capacity..'"'..slice..',"state":"ACTIVE","seconds":'..q.seconds..
             ',"delay":'..q.delay..',"start":'..start..',"used":"'
@@ -429,7 +343,7 @@ local function allowance(lane,requested)
     local names,rows
     if budgetRows then names,rows=budgetLanes[lane],budgetRows
     else
-        names,rows=policies(lane,true)
+        names,rows=policies(lane)
         -- A single hint or an oversized preload falls back to a direct read.
         if editing then
             for _,key in ipairs(names) do
@@ -437,8 +351,7 @@ local function allowance(lane,requested)
             end
         end
         if #names>=8 then coalesce(names,rows,false)
-        elseif requested>0 and op=='e:claim' and #names>1 and rows[1] and rows[1]==rows[2]
-            and (not fairEnabled or not string.find(rows[1],'"fair":',1,true)) then
+        elseif requested>0 and op=='e:claim' and #names>1 and rows[1] and rows[1]==rows[2] then
             -- Small identical policies need one check. Each key still receives its own charge.
             local same=true
             for i=3,#names do if rows[i]~=rows[1] then same=false; break end end
@@ -1053,10 +966,6 @@ end
         if op=='g:create' or op=='g:quota' then
             return not rate and '!ERR Conflicting quota policy' or (op=='g:quota' or q.state) and 'true'
         end
-        if op=='g:fair' then
-            local digest=a.children~=cjson.null and redis.sha1hex(encode(a.children))
-            return same(type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair,digest) and 'true'
-        end
         return (op=='g:rate' and rate and (not a.resume or q.state=='ACTIVE') or op=='g:state' and q.state==a.state
             or op=='g:delay' and same(q.delay,a.afterSeconds) or op=='g:scale' and same(q.quantum,a.quantum)) and 'true'
     end
@@ -1121,33 +1030,17 @@ local function window(q)
     local width=q.seconds*1000
     return now-now%width
 end
-local function divide(v,n)
-    local hi,lo=parts(v)
-    local head=math.floor(hi/n)
-    local tail=(hi-head*n)*1000000000+lo
-    local part=math.floor(tail/n)
-    local share=head==0 and tostring(part) or string.format('%.0f%09d',head,part)
-    return share,tail-part*n
-end
-local function fairCapacity(q,start)
-    local first=math.floor(start/(q.seconds*1000))%q.fairCount*q.fairExtra
-    return (q.fairRank-first)%q.fairCount<q.fairExtra and plus(q.fairBase,1) or q.fairBase
-end
 local function roll(q,start)
     q.start=start; q.used='0'; q.reserve=0
-    q.credit=nil; q.exhausted=nil; q.growth=nil; q.jointMax=nil
-    if q.fairBase then
-        q.capacity=fairCapacity(q,start)
-        if q.fairShards then
-            local share,extra=divide(q.capacity,q.fairShards)
-            q.slice=q.fairShard<extra and plus(share,1) or share
-        end
-    end
+    q.credit=nil; q.exhausted=nil; q.drained=nil; q.growth=nil; q.jointMax=nil
 end
 
     if op=='m:quote' then
         -- Persist a single plan so recovery follows exactly the same donor order.
         local empty=p.empty and decode(p.empty)
+        -- The next event on this lane costs more than the shard has left.
+        local at,lane,need=string.match(call('HGET',G,'#need') or '','^(%d+)|([^|]+)|(%d+)$')
+        need=lane==p.lane and now-at<5000 and tonumber(need) or 0
         local needs={}
         local donor=tonumber(call('HGET',G,'#donor'))
         -- Size a loan from due packed heads, never from future reservations.
@@ -1186,7 +1079,8 @@ end
             end
             -- Subscribers spend once per original. Shared limits count every delivery.
             local width=not consumer and p.groups and #p.groups or 1
-            local required=p.required*width
+            local cost=math.min(need,tonumber(q.capacity))
+            local required=math.max(p.required*width,cost)
             local left=spare(q.credit or q.slice,q.used,required)
             if left<required then
                 local limit=q.quantum and q.quantum>0 and q.quantum or p.chunk
@@ -1199,7 +1093,7 @@ end
                         initial=math.min(required*lanes,math.floor(spent/8))
                     end
                 end
-                local units=math.min(limit,math.max(required-left,q.growth or initial,burst()-left))
+                local units=math.max(cost-left,math.min(limit,math.max(required-left,q.growth or initial,burst()-left)))
                 needs[#needs+1]={key=key,consumer=consumer,start=start,units=units,more=left+units<width or nil}
                 if tonumber(q.capacity)<p.size then
                     if string.sub(p.layout,1,3)=='v2-' then
@@ -1243,14 +1137,16 @@ end
                     q.credit=plus(credit,item.units)
                     q.growth=math.min(65536,2*item.units)
                     q.exhausted=nil
+                    q.drained=nil
                 end
                 if item.empty then
                     local left=spare(q.credit or credit,q.used,16)
                     if left==0 then
                         q.exhausted=true
                         result.empty={key=item.key,consumer=item.consumer,start=item.start}
-                    elseif not item.consumer and left<16 then
-                        q.jointMax=left
+                    else
+                        q.drained=true
+                        if not item.consumer and left<16 then q.jointMax=left end
                     end
                 end
             else
@@ -1329,9 +1225,7 @@ if op=='m:hold' then
             local q=decode(value)
             if not q.state or q.state=='CANCELLED' then ready=false end
             if p.op=='g:rate' and (q.state=='ACTIVE' or q.state=='PAUSED') then scope=key end
-            -- Rows from before the digest format still hold the child list.
-            local fair=type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair
-            policies[#policies+1]={index=index,key=key,consumer=consumer,capacity=q.capacity,seconds=q.seconds,fair=fair,
+            policies[#policies+1]={index=index,key=key,consumer=consumer,capacity=q.capacity,seconds=q.seconds,
                 start=q.start,used=q.used,hold=q.hold}
         else ready=false end
     end
@@ -1340,14 +1234,8 @@ if op=='m:hold' then
             if item.key then add('q'..item.key,false,item.index)
             else add(consumerField(item),true,item.index) end
         end
-    elseif p.op=='g:rate' or p.op=='g:fair' then add('q'..p.key,false)
+    elseif p.op=='g:rate' then add('q'..p.key,false)
     elseif p.op=='e:rate' then add(consumerField(p),true) end
-    if p.op=='g:fair' and p.children and (not policies[1] or policies[1].fair~=redis.sha1hex(encode(p.children))) then
-        for _,child in ipairs(p.children) do
-            local value=call('HGET',G,'q'..child)
-            if not value or not decode(value).state then blocked='Unknown fair child group'; break end
-        end
-    end
     if p.op=='g:batch' or p.timers then
         local ok=redis.acl_check_cmd
         if p.timers and not (ok('ZADD',GT,0,'x') and ok('ZREM',GT,'x')) then
@@ -1502,6 +1390,7 @@ local function adjustPolicy(q,item)
     q.used=item.used
     q.credit=item.credit
     q.exhausted=nil
+    q.drained=nil
     q.jointMax=item.jointMax
 end
 
@@ -1856,43 +1745,6 @@ if string.sub(op,1,2)=='g:' then
         elseif p.change then call('HSET',G,'q'..key,encode(q),'#policy',p.change)
         else call('HSET',G,'q'..key,encode(q)) end
     end
-    local function clearFair(key,children,keep)
-        if not children then return end
-        local remove={}
-        for _,child in ipairs(children) do
-            if not keep or not keep[child] then remove[#remove+1]=fairField('q'..key,child) end
-        end
-        if #remove>0 then call('HDEL',G,unpack(remove)) end
-    end
-    -- Claims decode the parent row, so it keeps a digest and 'f'..key keeps the children.
-    -- Rows written before this change still hold the list itself.
-    local function fairChildren(key,q)
-        if type(q.fair)=='table' then return q.fair end
-        return q.fair and decode(call('HGET',G,'f'..key))
-    end
-    local function saveFair(key,q,children)
-        local base,extra=divide(q.capacity,#children)
-        local fields={}
-        for i,child in ipairs(children) do
-            local field=fairField('q'..key,child)
-            local rank=p.shardIndex
-            if p.layout and string.sub(p.layout,1,3)=='v2-' then
-                local origin=tonumber(string.sub(redis.sha1hex(field),1,8),16)%p.shards
-                rank=(rank-origin)%p.shards
-            end
-            local budget={fairBase=base,fairExtra=extra,fairRank=i-1,fairCount=#children,
-                fairShard=rank,fairShards=p.shards,capacity='0',seconds=q.seconds,used='0'}
-            fields[#fields+1]=field
-            fields[#fields+1]=encode(budget)
-        end
-        call('HSET',G,unpack(fields))
-    end
-    local function preserveFairWindow(q,previous)
-        local charged=q.start and q.used~='0' and q.start+q.seconds*1000
-        local hold=math.max(q.hold or 0,previous or 0,charged or 0)
-        -- A coordinator can observe the new window before the slowest shard does.
-        if previous or hold>now then q.hold=hold end
-    end
     local function sleepDue(q)
         if q.paused and q.delay then return q.paused+q.delay*1000 end
     end
@@ -2037,35 +1889,6 @@ if string.sub(op,1,2)=='g:' then
         local function invalid(message) return redis.error_reply('ERR '..message) end
         local function nullable(v) if v~=cjson.null then return v end end
         if op=='g:maintain' then return tickGroups(p.limit,p.background) end
-        if op=='g:fair' then
-            local q=policy(key)
-            local children=nullable(p.children)
-            if not q or not q.capacity then return invalid('Fair consumption requires a finite shared quota') end
-            if q.state=='CANCELLED' then return invalid('Group cancelled') end
-            local digest=children and redis.sha1hex(encode(children))
-            if digest==(type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair) then return 'true' end
-            local keep={}
-            for _,child in ipairs(children or {}) do
-                local row=policy(child)
-                if not row or not row.state then return invalid('Unknown fair child group') end
-                keep[child]=true
-            end
-            if q.fair and not redis.acl_check_cmd('HDEL',G,'x') then
-                return invalid('Fair consumption permissions required')
-            end
-            preserveFairWindow(q,p.fairHold)
-            local previous=fairChildren(key,q)
-            q.fair=digest
-            if children then
-                -- Piggyback this marker on existing reads to skip child checks in other namespaces.
-                call('HSET',G,'#fair','1','f'..key,encode(children))
-                saveFair(key,q,children)
-            else call('HDEL',G,'f'..key) end
-            clearFair(key,previous,keep)
-            q.reserve=0
-            savePolicy(key,q)
-            return 'true'
-        end
         if op=='g:delete' or op=='g:deleteQuota' or op=='g:deleteConsumer' then
             local identity=p.removal
             if not p.rev then
@@ -2185,10 +2008,9 @@ end
                 if #members==0 then call('HDEL',C,field) else call('HSET',C,field,encode(members)) end
                 call('HDEL',C,'n:'..lane..':'..p.name,'g:'..identity,'f:'..identity)
             else
-                clearFair(key,fairChildren(key,policy(key)))
                 if op=='g:delete' then clearRetention('g:'..key) end
                 call('ZREM',GT,key)
-                call('HDEL',G,'q'..key,'n'..key,'z'..key,'f'..key)
+                call('HDEL',G,'q'..key,'n'..key,'z'..key)
             end
             return 'true'
         end
@@ -2300,11 +2122,7 @@ end
         elseif op=='g:scale' then
             q.quantum=p.quantum
         elseif op=='g:rate' then
-            local capacity=nullable(p.capacity)
-            local resetFair=q.fair and (q.capacity~=capacity or q.seconds~=p.seconds)
-            if q.fair and not capacity then return invalid('Disable fair consumption before removing the parent limit') end
-            if resetFair then preserveFairWindow(q) end
-            q.capacity=capacity
+            q.capacity=nullable(p.capacity)
             if q.seconds~=p.seconds then
                 q.seconds=p.seconds
                 if q.start or (q.hold and q.hold>now) then
@@ -2312,7 +2130,6 @@ end
                 end
                 q.start=nil; q.used='0'
             end
-            if resetFair then saveFair(key,q,fairChildren(key,q)) end
         elseif op~='g:state' then return invalid('Unknown group operation') end
         if op=='g:state' or resume then
             q.state=resume and 'ACTIVE' or p.state

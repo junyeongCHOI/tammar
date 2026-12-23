@@ -134,7 +134,8 @@ def integration(cluster):
         # Start the large-response tests early. The Redis parser releases its
         # buffer pool gradually, while the remaining files run in other processes.
         report(check(cluster.sub[0], "node", "--test", "--test-concurrency=2",
-                     "./test/persistence.mjs", *common, "./test/groups.mjs"))
+                     "./test/persistence.mjs", *common,
+                     "./test/groups.mjs", "./test/fair.mjs", "./test/resilience.mjs"))
         report(check(cluster.sub[0], "bun", "test", *common))
         report(python.result())
         interop.result()

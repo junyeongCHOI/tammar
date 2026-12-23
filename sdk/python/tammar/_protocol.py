@@ -13,7 +13,9 @@ from redis.asyncio import Redis, RedisCluster
 from redis.asyncio.connection import Connection, SSLConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
-from redis.exceptions import NoScriptError, RedisError
+from redis.exceptions import NoScriptError, ReadOnlyError, RedisError, ResponseError
+
+from ._groups import DeclaredGroups
 
 try:
     from hiredis import pack_command as _pack_command
@@ -22,7 +24,7 @@ except ImportError:  # redis-py also runs without its optional native extension.
 
 _EVENT = "state bodies history timers groups subscriptions ready dead"
 _CONTROL = _EVENT + " groupTimers legacy legacyTimers legacyBodies legacyHistory members"
-_CHANGE = {"g:state", "g:rate", "g:detach", "g:groups", "g:quotas", "g:fair", "e:pause", "e:rate"}
+_CHANGE = {"g:state", "g:rate", "g:detach", "g:groups", "g:quotas", "e:pause", "e:rate"}
 _WEEK = 604800000
 KIND = re.compile(r"[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*")
 UUID = re.compile(r"[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}")
@@ -95,6 +97,20 @@ def name(value):
     return value
 
 
+def fair_type(event):
+    """The stored type carries the key and cost. Event types cannot contain #."""
+    if event.fair_key is None and event.cost == 1:
+        return event.type
+    return f"{event.type}#{event.cost}#{event.fair_key or ''}"
+
+
+def fair_read(max_cost):
+    params = dict(fair=True, scheduled=False)
+    if max_cost is not None:
+        params["maxCost"] = number(max_cost, 1, 2**53 - 1)
+    return params
+
+
 def subscriber(lane, group):
     return {"lane": lane_id(lane), "name": name(group)}
 
@@ -126,6 +142,12 @@ def _route(lane):
     return {"lane": lane_id(lane), "ordinal": f"{lane + 2**63:020d}"}
 
 
+async def leave_replica(client):
+    """A demoted primary keeps its connections but refuses every write. Connect again on the next call."""
+    if pool := getattr(client, "connection_pool", None):
+        await pool.disconnect(inuse_connections=False)
+
+
 async def _durable(connection):
     # Verify every new socket before a mutation can reach it.
     await connection.on_connect_check_health(check_health=True)
@@ -138,6 +160,10 @@ async def _durable(connection):
     stats = (await connection.read_response()).splitlines()
     if config != required or b"aof_enabled:1" not in stats or b"aof_last_write_status:ok" not in stats:
         raise RedisError("Expected synchronous AOF and noeviction")
+
+
+# The customers with work, ordered by the cost served so far, and their positions.
+FAIR = "fair", "fairKeys"
 
 
 class Engine:
@@ -188,22 +214,35 @@ class Engine:
         self._events, self._control = [
             tuple((prefix + k).encode() for k in (keys + " single fifo").split())
             for keys in (_EVENT, _CONTROL)]
+        self._fair = self._control[:14] + tuple((prefix + k).encode() for k in FAIR) + self._control[14:]
         self._closed = False
+        self._declared = DeclaredGroups(lambda op, p: self._run(op, dict(p)))
 
     async def _run(self, op, params, *bodies):
         if self._closed:
             raise RuntimeError("Queue closed")
         keys = self._control if op.startswith("g:") or op == "e:stats" else self._events
+        if params.get("fair"):
+            keys = self._fair
         if op in _CHANGE:
             params["change"] = str(uuid4())
         if self._persist:
             params["persist"] = True
         args = (*keys, op, orjson.dumps(params), *bodies)
-        async with self._inflight:
+        for resent in (False, True):
             try:
-                reply = await self.client.evalsha(self._sha, len(keys), *args)
-            except NoScriptError:
-                reply = await self.client.eval(self._lua, len(keys), *args)
+                async with self._inflight:
+                    try:
+                        reply = await self.client.evalsha(self._sha, len(keys), *args)
+                    except NoScriptError:
+                        reply = await self.client.eval(self._lua, len(keys), *args)
+                break
+            except ReadOnlyError:
+                await leave_replica(self.client)
+                raise
+            except ResponseError as error:
+                if resent or not await self._declared.recover(error):
+                    raise
         return orjson.loads(reply) if keys is self._control and isinstance(reply, bytes) else reply
 
     async def create_consumer_group(self, lane, group, *, filters=("*",), ack_timeout_ms=900000,
@@ -215,19 +254,27 @@ class Engine:
                       retryMaxMs=number(retry_max_ms, retry_delay_ms, _WEEK),
                       required=flag(required), paused=False, used="0",
                       **_rate(capacity, window_seconds, False))
-        return int(await self._run("e:create", dict(subscriber(lane, group), config=config)))
+        definition = dict(subscriber(lane, group), config=config)
+        gid = int(await self._run("e:create", definition))
+        await self._declared.add(definition)
+        return gid
+
+    async def _edit_group(self, op, lane, group, **edit):
+        sub = subscriber(lane, group)
+        await self._run(op, dict(sub, **edit))
+        self._declared.edit(sub, **edit)
 
     async def set_consumer_filters(self, lane, group, filters):
-        await self._run("e:filters", dict(subscriber(lane, group), filters=_filters(filters)))
+        await self._edit_group("e:filters", lane, group, filters=_filters(filters))
 
     async def set_consumer_rate(self, lane, group, capacity, window_seconds=1):
-        await self._run("e:rate", dict(subscriber(lane, group), **_rate(capacity, window_seconds, False)))
+        await self._edit_group("e:rate", lane, group, **_rate(capacity, window_seconds, False))
 
     async def pause_consumer_group(self, lane, group):
-        await self._run("e:pause", dict(subscriber(lane, group), paused=True))
+        await self._edit_group("e:pause", lane, group, paused=True)
 
     async def resume_consumer_group(self, lane, group):
-        await self._run("e:pause", dict(subscriber(lane, group), paused=False))
+        await self._edit_group("e:pause", lane, group, paused=False)
 
     async def create_group(self, key, capacity=None, window_seconds=1):
         await self._run("g:create", dict(key=_key(key), **_rate(capacity, window_seconds)))

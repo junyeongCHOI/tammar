@@ -17,17 +17,17 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import orjson
-from redis.exceptions import NoScriptError, OutOfMemoryError, ResponseError
+from redis.exceptions import NoScriptError, OutOfMemoryError, ReadOnlyError, ResponseError
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from . import Queue, _uuid
 from ._codec import _uuid as format_id, _uuids
 from ._probes import DEADLINE, DEADLINE_KEYS, DUE, DUE_KEYS, Backoff
-from ._protocol import _CONTROL, _EVENT, _CHANGE, Engine, number, script, flag
+from ._protocol import _CONTROL, _EVENT, _CHANGE, FAIR, Engine, leave_replica, number, script, flag
 from ._workers import _call
 
 _EDITS = set("""g:retention g:delete g:deleteQuota g:deleteConsumer g:lane g:quota g:quotas
-    g:create g:rate g:state g:scale g:delay g:fair g:groups g:attach g:detach
+    g:create g:rate g:state g:scale g:delay g:groups g:attach g:detach
     e:create e:pause e:rate e:filters""".split())
 # The server refused the call before any effect because the shard has no configuration.
 _LOST = "missing shard configuration"
@@ -146,6 +146,8 @@ async def _eval(client, source, keys, *args):
     except (RedisConnectionError, RedisTimeoutError, OSError) as exc:
         raise UnknownOutcomeError("Connection lost during execution. Reconcile before retrying.") from exc
     except ResponseError as exc:
+        if isinstance(exc, ReadOnlyError):
+            await leave_replica(client)
         # A script refused over maxmemory has written nothing. Any other script error can follow a write.
         if not isinstance(exc, OutOfMemoryError) and ("user_script:" in str(exc) or "Error running script" in str(exc)):
             raise UnknownOutcomeError("Script interrupted. Reconcile before retrying.") from exc
@@ -179,6 +181,8 @@ class _Node:
             file = self.file
         if op.startswith("r:") or op in ("l:retire", "e:retire"):
             keys = self.retention
+        if p.get("fair"):
+            indexes = FAIR
         if indexes:
             # Index keys follow the 14 fixed keys, as idx(i) expects.
             keys = self.control[:14] + tuple((self.prefix + k).encode() for k in indexes) + self.control[14:]
@@ -221,7 +225,8 @@ class Router(Queue):
         auto = c.get("autoBatch", True)
         super().__init__(urls[0], namespace=ns, cluster=self._cluster, persistent_history=persist,
                          timeout=timeout, max_connections=connections, completion_grace_ms=c.get("completionGraceMs", 60000),
-                         compression=compression not in (False, "decode"), packing=pack, auto_batch=auto is not False, **extras)
+                         compression=compression not in (False, "decode"), packing=pack, auto_batch=auto is not False,
+                         strict_fair=c.get("strictFair", False), **extras)
         self._width = width
         self._fanout = tuple(c.get("fanoutGroups", ()))
         if not isinstance(auto, (dict, bool)):
@@ -481,9 +486,14 @@ class Router(Queue):
         if not self._sharded:
             if op in _CHANGE:
                 p = dict(p, change=str(uuid4()))
-            async with self._inflight:
-                return await node.execute(op, p, *bodies, indexes=indexes)
-        moved = False
+            for resent in (False, True):
+                try:
+                    async with self._inflight:
+                        return await node.execute(op, p, *bodies, indexes=indexes)
+                except RuntimeFailure as error:
+                    if resent or not await self._declared.recover(error):
+                        raise
+        moved = resent = False
         previous = p.get("prev")
         while True:
             # A planner retry or repair needs its own connection, even with a pool size of one.
@@ -505,6 +515,9 @@ class Router(Queue):
                             return []
                     reply = await node.execute(op, p, *bodies, indexes=indexes)
             except RuntimeFailure as error:
+                if not resent and await self._declared.recover(error):
+                    resent = True
+                    continue
                 if str(error) != _LOST:
                     raise
                 await self._repair()
@@ -611,10 +624,10 @@ class Router(Queue):
             return await self._local(next(iter(parts)), op, p)
         return sum(await scatter(self._local(i, op, p | {field: rows}) for i, rows in parts.items()))
 
-    async def _publish(self, lane, events, ttl, *, grouped=False, required_groups=None):
+    async def _publish(self, lane, events, ttl, *, grouped=False, required_groups=None, keyed=False):
         publish = super()._publish
         if grouped or self._width == 1 or len(events) == 1:
-            return await publish(lane, events, ttl, grouped=grouped, required_groups=required_groups)
+            return await publish(lane, events, ttl, grouped=grouped, required_groups=required_groups, keyed=keyed)
         parts = defaultdict(list)
         mask = self._shard_mask
         if mask is None:
@@ -625,11 +638,13 @@ class Router(Queue):
             for event in events:
                 parts[event._binary[15] & mask].append(event)
         if len(parts) == 1:
-            return await publish(lane, events, ttl, required_groups=required_groups)
+            return await publish(lane, events, ttl, required_groups=required_groups, keyed=keyed)
         groups = list(parts.values())
-        checks = await scatter(publish(lane, part, ttl, check=True, required_groups=required_groups) for part in groups)
+        checks = await scatter(publish(lane, part, ttl, check=True, required_groups=required_groups, keyed=keyed)
+                                for part in groups)
         # The automatic batcher already groups by shard. Explicit batches only need the sum.
-        masks = await scatter(publish(lane, [e for e, new in zip(part, mask) if new], ttl, required_groups=required_groups)
+        masks = await scatter(publish(lane, [e for e, new in zip(part, mask) if new], ttl,
+                                      required_groups=required_groups, keyed=keyed)
                               for part, mask in zip(groups, checks) if any(mask))
         return [value for mask in masks for value in mask]
 
@@ -648,9 +663,15 @@ class Router(Queue):
         if op in ("e:redrive", "e:discard"):
             return await self._settle(op, p, self._owner)
         if self._sharded and op in _EDITS:
-            value = await self._change(op, p)
-            if isinstance(value, bytes) and value.startswith(b"!"):
-                raise RuntimeFailure("Error", value[1:].decode())
+            for resent in (False, True):
+                try:
+                    value = await self._change(op, p)
+                    if not isinstance(value, bytes) or not value.startswith(b"!"):
+                        break
+                    raise RuntimeFailure("Error", value[1:].decode())
+                except RuntimeFailure as error:
+                    if resent or not await self._declared.recover(error):
+                        raise
         elif op in {"e:stats", "g:maintain", "g:sleep", "e:sweep", "l:tick"}:
             rows = await scatter(self._local(i, op, p) for i in self._all)
             if op in ("e:sweep", "l:tick"):

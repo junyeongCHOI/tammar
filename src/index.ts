@@ -20,16 +20,16 @@ import { idleReporter, type QueueOptions } from './base.js';
 import { claimedBlock, scheduledBlock, ClaimedBlock, ordinals, receiptSpan, type EventBlock } from './event-block.js';
 import { BulkBatcher } from './bulk.js';
 import { selectRows, type Batch } from './auto-batch.js';
-import { linkSignals, pollWorkers, type WorkerPoolOptions } from './workers.js';
+import { linkSignals, pollWorkers } from './workers.js';
 import { eventSignature, PayloadCodec, pooledRawFrame, reservedRawFrame } from './codec.js';
 import { LegacyQueue } from './legacy.js';
-import { COMBINE_LIMIT, MAX_ROUTES, type Replay, type Route } from './packed-writes.js';
-import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, FRAME_LIMIT, copyRange, blockFrame, readFrame, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
+import { COMBINE_LIMIT, MAX_ROUTES, type FairEntry, type Replay, type Route } from './packed-writes.js';
+import { packIds, unpackIds, leaseIds, SCATTERED_ID_LIMIT, FRAME_LIMIT, copyRange, blockFrame, readFrame, bodyFrames, unpackBodies, selectBodies, normalizedUuid } from './arrays.js';
 import { finishMaintenance } from './shard-router.js';
 import { batchIds, scatter } from './shard-data.js';
 import { laneParam, type LaneId } from './lane.js';
 import { rateParams } from './groups.js';
-import { millis, ttl, type ProcessEventsOptions } from './types.js';
+import { millis, ttl, type EventWorkerOptions, type ProcessEventsOptions } from './types.js';
 import {
   consumerArgs,
   consumerName,
@@ -43,6 +43,8 @@ import {
   MAX_READY_PAGES,
   eventLimit,
   eventType,
+  fairType,
+  splitFair,
   eventFilters,
   eventUuids,
   failureReason,
@@ -50,6 +52,7 @@ import {
   type PublishOptions,
   type ConsumerGroupOptions,
   type ConsumeEventOptions,
+  type FairReadOptions,
   type DeliveredEvent,
   type DeadLetter,
 } from './events.js';
@@ -76,6 +79,7 @@ export type {
   PublishOptions,
   ConsumerGroupOptions,
   ConsumeEventOptions,
+  FairReadOptions,
   DeliveredEvent,
   DeadLetter,
 } from './events.js';
@@ -97,6 +101,7 @@ export {
   type ShardBlock,
   type ShardOptions,
   type ScheduledWaitOptions,
+  type EventWorkerOptions,
   type ProcessEventsOptions,
 } from './types.js';
 export {
@@ -113,12 +118,12 @@ export interface ReadyOptions {
   readShard?: number;
 }
 
-export interface EventReadOptions extends ConsumeEventOptions {
+export interface EventReadOptions extends ConsumeEventOptions, FairReadOptions {
   /** Restrict this read to one assigned shard returned by readyEventLanes. */
   readShard?: number;
 }
 
-export interface DiscoveryOptions extends Omit<EventReadOptions, 'worker'> {
+export interface DiscoveryOptions extends Omit<EventReadOptions, 'worker' | keyof FairReadOptions> {
   /** Skip routes known to be paused or out of credit. A different shard may still lend credit. */
   eligibleOnly?: boolean;
 }
@@ -153,6 +158,24 @@ type DeadPage = ([Buffer, Buffer | null] | [Buffer, Buffer, Buffer, Buffer | nul
 function publication<T extends object>(args: T & { requiredGroups?: string[] }, groups?: string[]) {
   if (groups) args.requiredGroups = groups;
   return args;
+}
+
+// The customers with work, ordered by the cost served so far, and their positions.
+const fairIndexes = ['fair', 'fairKeys'];
+const plainType = (kind: string) => {
+  const end = kind.indexOf('#');
+  return end < 0 ? kind : kind.slice(0, end);
+};
+
+// A frame of one customer carries its key once, and a list of costs only if they differ.
+function keyFrame(events: { fairKey?: string; cost?: number }[], base: number, count: number,
+  { k, c }: { k: string; c: number | number[] }, first: number) {
+  for (let i = 0; i < count; i++) {
+    const cost = typeof c === 'number' ? c : c[first + i];
+    if (typeof k !== 'string' || !Number.isInteger(cost)) throw new Error('Invalid customer frame');
+    events[base + i].fairKey = k;
+    events[base + i].cost = cost;
+  }
 }
 
 function subscriber(lane: LaneId, group: string) {
@@ -323,12 +346,14 @@ export class Queue extends LegacyQueue {
   }
 
   async createConsumerGroup(lane: LaneId, group: string, options: ConsumerGroupOptions = {}): Promise<bigint> {
-    const result = await this.engine.run('e:create', consumerArgs(lane, group, options));
+    const definition = consumerArgs(lane, group, options);
+    const result = await this.engine.run('e:create', definition);
+    await this.engine.declared.add(definition);
     return BigInt(result.toString());
   }
 
   async setConsumerFilters(lane: LaneId, group: string, filters: readonly string[]): Promise<void> {
-    await this.engine.run('e:filters', { ...subscriber(lane, group), filters: eventFilters(filters) });
+    await this.configureGroup('e:filters', lane, group, { filters: eventFilters(filters) });
   }
 
   async setConsumerRate(
@@ -338,15 +363,21 @@ export class Queue extends LegacyQueue {
     windowSeconds = 1
   ): Promise<void> {
     rateParams(capacity, windowSeconds);
-    await this.engine.run('e:rate', {
-      ...subscriber(lane, group),
+    await this.configureGroup('e:rate', lane, group, {
       capacity: capacity === null ? false : String(capacity),
       seconds: windowSeconds,
     });
   }
 
   async pauseConsumerGroup(lane: LaneId, group: string): Promise<void> {
-    await this.engine.run('e:pause', { ...subscriber(lane, group), paused: true });
+    await this.configureGroup('e:pause', lane, group, { paused: true });
+  }
+
+  private async configureGroup(op: string, lane: LaneId, group: string, edit: Record<string, unknown>) {
+    const key = subscriber(lane, group);
+    await this.engine.run(op, { ...key, ...edit });
+    const declared = this.engine.declared.get(key.lane, key.name);
+    if (declared) Object.assign(declared.config, edit);
   }
 
   /**
@@ -354,13 +385,15 @@ export class Queue extends LegacyQueue {
    * Without it, they stay only in the archive.
    */
   async resumeConsumerGroup(lane: LaneId, group: string, options: { restore?: boolean } = {}): Promise<void> {
-    await this.engine.run('e:pause', { ...subscriber(lane, group), paused: false });
+    await this.configureGroup('e:pause', lane, group, { paused: false });
     if (options.restore) await this.restoreConsumerGroup(lane, group);
     else await this.forgetPages(lane, group);
   }
 
   override async deleteConsumerGroup(lane: LaneId, group: string): Promise<void> {
     await super.deleteConsumerGroup(lane, group);
+    const { lane: key, name } = subscriber(lane, group);
+    this.engine.declared.delete(key, name);
     // A deleted subscription cannot restore its archived pages.
     await this.forgetPages(lane, group);
   }
@@ -396,10 +429,16 @@ export class Queue extends LegacyQueue {
       }
       const body = eventBuffer(event.payload);
       const life = ttl(ttlMs);
+      const type = this.checkedType(event.type);
+      const kind = event.fairKey === undefined && event.cost === undefined ? type.name
+        : fairType(type.name, event.fairKey, event.cost);
+      if (kind !== type.name) {
+        if (this.auto) return this.auto.push('keyed', lane, event.eventId, body, event.scheduledAt ?? null, life, kind, 0, requiredGroups);
+        return this.publishEvents(lane, [event], { ttlMs: life ?? undefined, requiredGroups }).then(n => n === 1);
+      }
       if (!this.auto) return this.submit(1, body.length, () => this.publishSingle(lane, event, body, life, requiredGroups));
       const id = event.eventId;
       const scheduled = event.scheduledAt ?? null;
-      const type = this.checkedType(event.type);
       return this.auto.push('event', lane, id, body, scheduled, life, type.name, type.hash, requiredGroups);
     } catch (error) {
       return Promise.reject(error);
@@ -496,7 +535,7 @@ export class Queue extends LegacyQueue {
   }
 
   protected override async commitBatch(b: Batch, validateOnly?: boolean, explicit = false): Promise<boolean[]> {
-    if (b.kind !== 'event') return super.commitBatch(b);
+    if (b.kind !== 'event' && b.kind !== 'keyed') return super.commitBatch(b);
     const lane = String(laneParam(b.lane));
     const count = b.ids.length;
     let views: Buffer[] | undefined;
@@ -512,7 +551,8 @@ export class Queue extends LegacyQueue {
     const timeAt = (i: number) => b.timestamps?.[i] ?? b.dates?.[i]?.getTime() ?? false;
     const at = timeAt(0);
     let uniform = true;
-    let packable = !b.each;
+    const keyed = b.keyed || b.kind === 'keyed';
+    let packable = !b.each && !keyed;
     // Immediate and scheduled streams each start at a frame boundary.
     if (b.commonType && ((!b.timestamps && !b.dates) || this.fanoutGroups)) {
       if (b.immediateFrames) uniform = false;
@@ -551,6 +591,10 @@ export class Queue extends LegacyQueue {
       if (names) route.push(names);
       return route;
     });
+    if (keyed && this.packFair) {
+      const packed = await this.commitFair(lane, b, bodies(), typeAt, timeAt, guard, validateOnly);
+      if (packed) return packed;
+    }
     let hashes: Buffer | undefined;
     const signatures = () => (hashes ??= signFrames(b.frames ?? [b.bodies], count,
       lane, b.commonType ?? typeAt, timestamp, uniform, bodies));
@@ -569,9 +613,9 @@ export class Queue extends LegacyQueue {
         }
       }
       const args = publication({ lane, items, packed, batch: packed ? randomUUID() : undefined,
-        ttl: b.ttl ?? false, validateOnly: checking }, requiredGroups);
+        ttl: b.ttl ?? false, validateOnly: checking, ...keyed && { fair: true } }, requiredGroups);
       for (let round = 0; round <= items.length; round++) {
-        const result = await this.engine.run('e:publish', args, wireBodies);
+        const result = await this.engine.run('e:publish', args, wireBodies, keyed ? fairIndexes : undefined);
         if (!Array.isArray(result) || result[0] !== -2) return result;
         // Verify immutable frames before accepting a mixed batch of retries and new events.
         const codec = this.frame ?? new PayloadCodec({ maxBytes: FRAME_LIMIT });
@@ -591,7 +635,9 @@ export class Queue extends LegacyQueue {
     };
     const item = (i: number, ix: number, pos: number | false, enc: boolean) => [
       normalizedUuid(b.ids[i]),
-      signatures().toString('base64url', SHA256_SIZE * i, SHA256_SIZE * (i + 1)),
+      // Vector signing takes short ASCII prefixes only.
+      keyed ? eventSignature(lane + '|' + typeAt(i) + '|' + timestamp(i) + '|', bodies()[i])
+        : signatures().toString('base64url', SHA256_SIZE * i, SHA256_SIZE * (i + 1)),
       typeAt(i),
       timestamp(i),
       ix,
@@ -778,6 +824,71 @@ export class Queue extends LegacyQueue {
     );
   }
 
+  /** Give each customer's events frames of their own. Resolves to nothing if they need individual handling. */
+  private async commitFair(
+    lane: string, b: Batch, bodies: Buffer[], typeAt: (i: number) => string, timeAt: (i: number) => number | false,
+    guard: (type: string) => string[] | undefined, validateOnly?: boolean
+  ): Promise<boolean[] | undefined> {
+    const count = b.ids.length;
+    const groups = new Map<string, { type: string; key: string; at: number | false; rows: number[]; costs: number[]; names?: Set<string> }>();
+    for (let i = 0; i < count; i++) {
+      const event: { type: string; fairKey?: string; cost?: number } = { type: typeAt(i) };
+      const names = b.requiredByType && guard(event.type);
+      splitFair(event);
+      if (event.fairKey === undefined) return;
+      const at = timeAt(i), id = at + '#' + event.type + '#' + event.fairKey;
+      let group = groups.get(id);
+      if (!group) groups.set(id, group = { type: event.type, key: event.fairKey, at, rows: [], costs: [] });
+      group.rows.push(i);
+      group.costs.push(event.cost!);
+      if (names) for (const name of names) (group.names ??= new Set()).add(name);
+    }
+    if (groups.size === count) return;
+    const required = b.requiredByType ? undefined : b.requiredGroups;
+    if (validateOnly) {
+      const fair = [...groups.values()].map((g): FairEntry => [g.type, g.key, 1, g.at, g.names ? [...g.names] : false]);
+      const ok = await this.engine.run('e:pack', publication({ lane, ids: b.ids, packedIds: b.packedIds, validateOnly, fair }, required), [], fairIndexes);
+      return ok === 1 ? [] : undefined;
+    }
+    const frames: Buffer[] = [], sizes: [string, number][] = [], fair: FairEntry[] = [], order: number[] = [];
+    const lone: [number, FairEntry][] = [];
+    const sign = (i: number) => eventSignature(lane + '|' + typeAt(i) + '|' + timeAt(i) + '|', bodies[i]);
+    for (const { type, key, at, rows, costs, names } of groups.values()) {
+      const needs = names ? [...names] : false;
+      let start = 0;
+      for (const plain of rows.length > 1 ? bodyFrames(rows.map(i => bodies[i])) : [undefined]) {
+        const n = plain ? plain.readInt32BE(12) : 1, first = start;
+        start += n;
+        if (plain && n > 1) {
+          const wire = this.frame!.encode(plain);
+          // Large raw frames would be read as a whole for a few events.
+          if (wire !== plain || plain.length <= 65536) {
+            const part = costs.slice(first, start);
+            frames.push(wire === plain ? this.frame!.rawFrame(plain) : wire);
+            sizes.push([randomUUID(), n]);
+            fair.push([type, key, part.every(cost => cost === part[0]) ? part[0] : part, at, needs]);
+            for (let i = first; i < start; i++) order.push(rows[i]);
+            continue;
+          }
+        }
+        for (let i = first; i < start; i++) lone.push([rows[i], [type, key, costs[i], at, needs]]);
+      }
+    }
+    if (!frames.length) return;
+    for (const [i, entry] of lone) {
+      const wire = this.encoder!.encode(bodies[i]);
+      entry.push(wire !== bodies[i], sign(i));
+      frames.push(wire);
+      fair.push(entry);
+      order.push(i);
+    }
+    const accepted = await this.engine.run('e:pack', publication({
+      lane, ids: order.map(i => b.ids[i]), ttl: b.ttl ?? false, frames: sizes, fair,
+      signatures: this.engine.grace ? Buffer.concat(order.map(i => Buffer.from(sign(i), 'base64url'))) : undefined,
+    }, required), frames, fairIndexes);
+    return accepted === 1 ? new Array<boolean>(count).fill(true) : undefined;
+  }
+
   // Only selectBodies may expose bytes from a cached frame.
   private partialFrame(wire: Buffer, last: boolean) {
     return this.closing ? this.frame!.decodeFrame(wire)
@@ -830,14 +941,18 @@ export class Queue extends LegacyQueue {
         if (m[4] && !this.decoder) throw new Error('Compressed events require a decoder');
         if (!m[4]) this.decoder?.checkSize(data);
         const payload = m[4] ? this.decoder!.decode(data) : data;
-        if (blocks) output[written++] = claimedBlock(id.toString(), payload, m[1], 1, m[2] === false ? null : m[2],
+        if (blocks) output[written++] = claimedBlock(id.toString(), payload, plainType(m[1]), 1, m[2] === false ? null : m[2],
           m[3] === false ? null : m[3], m[7], m[6]);
-        else output[written++] = {
-          eventId: id.toString(), type: m[1], payload,
-          scheduledAt: m[2] === false ? null : new Date(m[2]),
-          expiresAt: m[3] === false ? null : new Date(m[3]),
-          attempt: 1, receipt: m[6], ackDueAt: new Date(m[7]),
-        };
+        else {
+          const event = {
+            eventId: id.toString(), type: m[1], payload,
+            scheduledAt: m[2] === false ? null : new Date(m[2]),
+            expiresAt: m[3] === false ? null : new Date(m[3]),
+            attempt: 1, receipt: m[6], ackDueAt: new Date(m[7]),
+          };
+          splitFair(event);
+          output[written++] = event;
+        }
         continue;
       }
       const cached = !data && m.frame ? rows.cache?.get(m.frame) : undefined;
@@ -900,6 +1015,7 @@ export class Queue extends LegacyQueue {
                   receipt: m.root + ordinals[i], ackDueAt: new Date(m.due),
                 };
               });
+              if (m.fair) keyFrame(output as DeliveredEvent[], base, n, m.fair, 0);
               written += n;
               continue;
             }
@@ -940,6 +1056,8 @@ export class Queue extends LegacyQueue {
             m.ex === false ? null : m.ex, m.due, bodies.length === 1 ? m.root + '00' : m.root);
           continue;
         }
+        if (m.fair && m.map) throw new Error('Invalid packet range');
+        const base = written;
         for (let i = 0; i < bodies.length; i++) {
           output[written++] = {
             eventId: text.slice(36 * i, 36 * i + 36),
@@ -952,6 +1070,7 @@ export class Queue extends LegacyQueue {
             ackDueAt: new Date(m.due),
           };
         }
+        if (m.fair) keyFrame(output as DeliveredEvent[], base, bodies.length, m.fair, start);
         continue;
       }
       if (Array.isArray(data)) throw new Error('Unexpected body array');
@@ -979,7 +1098,7 @@ export class Queue extends LegacyQueue {
       }
       if (blocks) {
         const bodies = frame ? [payload] : payload;
-        output[written++] = claimedBlock(m.id, bodies, m.kind, Number(m.attempt), m.at === false ? null : m.at,
+        output[written++] = claimedBlock(m.id, bodies, plainType(m.kind), Number(m.attempt), m.at === false ? null : m.at,
           m.ex === false ? null : m.ex, m.due, m.receipt);
         if (Array.isArray(bodies)) frame!.used.push(bodies);
         continue;
@@ -992,6 +1111,7 @@ export class Queue extends LegacyQueue {
             reason: m.reason, failedAt: new Date(m.failed), worker: m.worker ?? null }
         : { eventId: m.id, type: m.kind, payload, attempt, scheduledAt, expiresAt,
             receipt: m.receipt, ackDueAt: new Date(m.due) };
+      splitFair(delivered);
       output[written++] = delivered;
       frame?.used.push(delivered);
     }
@@ -1060,7 +1180,7 @@ export class Queue extends LegacyQueue {
     group: string,
     options: EventReadOptions = {}
   ): Promise<DeliveredEvent | null> {
-    if (options.readShard === undefined && this.fastSingle && this.decoder)
+    if (options.readShard === undefined && this.fastSingle && this.decoder && !options.fair)
       return (await this.turnEvent(lane, group, null, options)).event;
     return (await this.claim(lane, group, 1, options))![0] ?? null;
   }
@@ -1072,7 +1192,7 @@ export class Queue extends LegacyQueue {
     options: EventReadOptions = {}
   ): Promise<DeliveredEvent[]> {
     // A general claim would expand the entire compact queue for one item.
-    if (limit === 1 && this.fastSingle && this.decoder && options.readShard === undefined) {
+    if (limit === 1 && this.fastSingle && this.decoder && options.readShard === undefined && !options.fair) {
       const { event } = await this.turnEvent(lane, group, null, options);
       return event ? [event] : [];
     }
@@ -1083,6 +1203,7 @@ export class Queue extends LegacyQueue {
   async consumeEventBlocks(
     lane: LaneId, group: string, limit: number, options: EventReadOptions = {}
   ): Promise<EventBlock[]> {
+    if (options.fair) throw new TypeError('Blocks cannot hold events of several customers');
     const rows = await this.claimRows(lane, group, limit, options);
     return this.eventBlocks(rows);
   }
@@ -1098,8 +1219,9 @@ export class Queue extends LegacyQueue {
   /** Settle a completed block batch before claiming the next one. A short ACK stops the turn. */
   async turnEventBlocks(
     lane: LaneId, group: string, previous: readonly EventBlock[], limit: number,
-    { scheduled = false, worker, readShard }: EventReadOptions = {}
+    { scheduled = false, worker, readShard, fair }: EventReadOptions = {}
   ): Promise<{ acknowledged: number; blocks: EventBlock[] }> {
+    if (fair) throw new TypeError('Blocks cannot hold events of several customers');
     if (this.closing) throw new Error('Queue closed');
     if (!Array.isArray(previous)) throw new TypeError('Expected previous blocks');
     if (typeof scheduled !== 'boolean') throw new TypeError('Expected boolean scheduled');
@@ -1396,6 +1518,7 @@ export class Queue extends LegacyQueue {
     } finally {
       probe?.resolve(rows === -11);
     }
+    if (rows === -11 || (Array.isArray(rows) && !rows.length)) await this.engine.declared.checkIdle();
     if (!expected && shard !== undefined && rows === -11) return { acknowledged: 0, pages: [] };
     if (shard !== undefined && Array.isArray(rows)) this.busy[shard] = !!expected || rows.length > 0;
     if (expected && Number.isInteger(rows) && rows >= 0 && rows <= expected)
@@ -1653,7 +1776,7 @@ export class Queue extends LegacyQueue {
 
   private claimRows(
     lane: LaneId, group: string, limit: number,
-    { scheduled = false, worker, readShard }: EventReadOptions, previous?: string, cold?: boolean | 'probe' | 'turn',
+    { scheduled = false, worker, readShard, fair, maxCost }: EventReadOptions, previous?: string, cold?: boolean | 'probe' | 'turn',
     leaseClock?: true, single?: true,
   ) {
     if (readShard !== undefined) {
@@ -1663,6 +1786,14 @@ export class Queue extends LegacyQueue {
     if (typeof scheduled !== 'boolean') throw new TypeError('Expected boolean scheduled');
     eventLimit(limit);
     const route = subscriber(lane, group);
+    if (fair !== undefined && typeof fair !== 'boolean') throw new TypeError('Expected boolean fair');
+    if (maxCost !== undefined && (!fair || !Number.isSafeInteger(maxCost) || maxCost < 1))
+      throw new RangeError('Expected a positive maxCost with fair');
+    if (fair) {
+      return this.engine.run('e:claim', { ...route, limit, fair, maxCost, decode: !!this.decoder,
+        worker: worker === undefined ? undefined : consumerName(worker), seed: randomUUID(), readShard, leaseClock,
+      }, [], fairIndexes);
+    }
     const window = scheduled && limit === 1 && this.decoder
       ? (this.#partial ??= new PartialFrames()).scheduledWindow() : undefined;
     const reference = window ? (rows: EventRows, key: string) => {
@@ -1739,6 +1870,7 @@ export class Queue extends LegacyQueue {
           scheduledAt: at === false ? null : new Date(at), expiresAt: ex === false ? null : new Date(ex),
           failedAt: new Date(timeout?.due ?? ex),
         };
+        if (m.fair) keyFrame(out, offset, 1, m.fair, pos);
         count++;
       }
     }
@@ -1752,26 +1884,52 @@ export class Queue extends LegacyQueue {
     return out;
   }
 
-  async deadLetters(lane: LaneId, group: string, limit = 100): Promise<DeadLetter[]> {
-    const rows = await this.engine.run('e:dead', { ...subscriber(lane, group), limit: eventLimit(limit) });
+  /** Newest first. Pass the last letter of a page as before to read the next one. An empty page is the end. */
+  async deadLetters(
+    lane: LaneId, group: string, limit = 100, before?: Pick<DeadLetter, 'eventId' | 'failedAt'>
+  ): Promise<DeadLetter[]> {
+    const rows = await this.engine.run('e:dead', { ...subscriber(lane, group), limit: eventLimit(limit),
+      before: before && [millis(before.failedAt), normalizedUuid(before.eventId)] });
     if (this.shardCount === 1) return this.deadPage(rows);
-    return (rows as DeadPage[]).flatMap(page => this.deadPage(page)).sort((a, b) => +b.failedAt - +a.failedAt);
+    return (rows as DeadPage[]).flatMap(page => this.deadPage(page)).sort((a, b) =>
+      +b.failedAt - +a.failedAt || (a.eventId < b.eventId ? 1 : -1));
   }
 
-  /** Drain handlers and measurements on abort. Await close() outside worker callbacks. */
+  /**
+   * Keep polling after handler, settlement and connection errors, which go to onError. Drain handlers and
+   * measurements on abort. Await close() outside worker callbacks.
+   */
   async runEventWorkers(
     lane: LaneId,
     group: string,
     handler: (event: DeliveredEvent) => void | PromiseLike<void>,
-    options: WorkerPoolOptions & ProcessEventsOptions = {}
+    options: EventWorkerOptions = {}
   ): Promise<void> {
     if (this.closing) throw new Error('Queue closed');
+    const { onError = this.report, maxInFlight } = options;
+    if (typeof handler !== 'function' || typeof onError !== 'function') throw new TypeError('Expected worker callbacks');
+    if (maxInFlight !== undefined && (!Number.isSafeInteger(maxInFlight) || maxInFlight < 1))
+      throw new RangeError('Expected a positive maxInFlight');
+    const limit = eventLimit(options.limit ?? 64);
+    let free = maxInFlight ?? Infinity;
     const stop = this.stopWorkers ??= new AbortController();
     const linked = options.signal ? linkSignals(stop.signal, options.signal) : null;
     const signal = linked?.signal ?? stop.signal;
-    const poll = () => this.processEvents(lane, group, handler, options);
+    const poll = async (_: number, wake: () => void) => {
+      // Reserve before the claim, then keep only what it returned.
+      let held = Math.min(limit, free);
+      free -= held;
+      try {
+        return await this.processBatch(lane, group, handler, { ...options, limit: held }, onError, count => {
+          if (count === held) return;
+          free += held - count;
+          held = count;
+          wake();
+        });
+      } finally { free += held; }
+    };
     try {
-      await this.track(pollWorkers(poll, { ...options, signal }, false));
+      await this.track(pollWorkers(poll, { ...options, signal }, false, { onError, ready: () => free > 0 }));
     } finally {
       linked?.dispose();
     }
@@ -1792,16 +1950,22 @@ export class Queue extends LegacyQueue {
     lane: LaneId,
     group: string,
     handler: (event: DeliveredEvent) => void | PromiseLike<void>,
-    options: ProcessEventsOptions
+    options: ProcessEventsOptions,
+    onError?: (error: Error) => unknown,
+    claimed?: (count: number) => void,
   ): Promise<number> {
     if (typeof handler !== 'function') throw new TypeError('Expected an event handler');
     const limit = eventLimit(options.limit ?? 64);
     const concurrency = eventLimit(options.concurrency ?? 1);
     const rows = await this.claimRows(lane, group, limit, options, undefined, undefined, true);
-    if (!rows.length) return 0;
+    if (!rows.length) {
+      claimed?.(0);
+      return 0;
+    }
     const leaseClock = rows.pop();
     if (typeof leaseClock !== 'number' || !Number.isFinite(leaseClock)) throw new Error('Invalid claim clock');
     const events = this.unpack(rows, false) as DeliveredEvent[];
+    claimed?.(events.length);
     // Snapshot before invoking handlers, which may mutate their event objects.
     const deadlines = new Array<number>(events.length);
     const tickets = new Array<string>(events.length);
@@ -1889,7 +2053,11 @@ export class Queue extends LegacyQueue {
         errors.push(error);
       }
     }
-    if (errors.length) throw new AggregateError(errors, 'Consumer group processing failed');
+    if (errors.length) {
+      const failure = new AggregateError(errors, 'Consumer group processing failed');
+      if (!onError) throw failure;
+      await onError(failure);
+    }
     return events.length;
   }
 
@@ -1913,6 +2081,11 @@ export class Queue extends LegacyQueue {
       ids: receipts(ids),
       reason: failureReason(reason),
     });
+  }
+
+  /** Give back deliveries that were not processed. They become ready at once and use no attempt. */
+  async releaseEvents(lane: LaneId, group: string, ids: readonly string[]): Promise<number> {
+    return this.engine.run('e:fail', { ...subscriber(lane, group), ids: receipts(ids), reason: false });
   }
 
   async redriveEvent(lane: LaneId, group: string, id: string): Promise<boolean> {

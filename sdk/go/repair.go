@@ -303,7 +303,7 @@ func sharedField(name string) bool {
 	if !strings.HasPrefix(name, "#") {
 		return true
 	}
-	return slices.ContainsFunc([]string{"#publishEpoch", "#policy", "#fair", "#retention:"}, func(p string) bool { return strings.HasPrefix(name, p) })
+	return slices.ContainsFunc([]string{"#publishEpoch", "#policy", "#retention:"}, func(p string) bool { return strings.HasPrefix(name, p) })
 }
 
 func (q *DistributedClient) copyShard(ctx context.Context, from, to int, token string, extra []string) (int64, error) {
@@ -415,6 +415,7 @@ func (q *DistributedClient) movePolicy(raw, name string, now int64, from, to int
 		return "", errReply
 	}
 	delete(p, "exhausted")
+	delete(p, "drained")
 	delete(p, "growth")
 	delete(p, "jointMax")
 	if p["used"] != nil {
@@ -429,13 +430,7 @@ func (q *DistributedClient) movePolicy(raw, name string, now int64, from, to int
 		}
 		p["start"], p["credit"] = now-now%(seconds*1000), "0"
 	}
-	if p["fairBase"] != nil {
-		shard, err := number("fairShard")
-		if err != nil {
-			return "", errReply
-		}
-		p["fairShard"] = (int(shard) + to - from + size) % size
-	} else if capacity != "" {
+	if capacity != "" {
 		total, err := strconv.ParseUint(capacity, 10, 64)
 		if err != nil {
 			return "", errReply

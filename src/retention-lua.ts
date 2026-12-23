@@ -490,7 +490,8 @@ if op=='e:retire' then
                 local k=row(gid,id)
                 local d,e
                 if dead then d,e=deadDelivery(id) else d,e=delivery(k,id) end
-                if not d or not e or d.key~=key or d.state~=(dead and 'x' or 'r') then
+                if not d or not e or d.state~=(dead and 'x' or 'r')
+                    or not (d.key==key or (not dead and eventState.queuedAs(d,e,key))) then
                     return err('Invalid retention delivery')
                 end
                 if dead and d.failed+job.afterMs>now then break end
@@ -525,7 +526,7 @@ if op=='e:retire' then
             local k=row(gid,id)
             local d,e
             if dead then d,e=deadDelivery(id) else d,e=delivery(k,id) end
-            call('ZREM',dead and D or R,d.key)
+            if dead then call('ZREM',D,d.key) else call('ZREM',R,eventState.readyKeys(d,e)) end
             finish(k,d,e)
         end
     end

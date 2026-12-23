@@ -78,7 +78,6 @@ const edits = {
   detachGroup: [async q => { await attached(q); await q.attachGroup(1, 'customer:g') }, q => q.detachGroup(1, 'customer:g')],
   setLaneQuotas: [q => q.setQuota('customer:q', 60, 10n), q => q.setLaneQuotas(1, ['customer:q'])],
   configureGroupScale: [attached, q => q.configureGroupScale('customer:g', 5)],
-  configureFairConsume: [attached, q => q.configureFairConsume('customer:g', ['customer:h', 'customer:i'])],
   setLaneGroups: [attached, q => q.setLaneGroups(1, ['customer:h'])],
   setRetention: [subscribed, q => q.setRetention({ kind: 'consumer', lane: 1, group: 'a' }, { action: 'discard', afterMs: 60_000 })],
 }

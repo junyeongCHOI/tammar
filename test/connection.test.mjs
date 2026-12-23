@@ -81,6 +81,23 @@ test('a cluster client reconnects to its primary instead of running scripts on a
   assert.equal(misrouted, 0)
 })
 
+test('a client leaves a demoted primary', async t => {
+  let demoted = true
+  const server = await serve(t, args => {
+    if (args[0] === 'script') return scripts(args)
+    if (args[0] !== 'evalsha' || !demoted) return ':0\r\n'
+    return "-READONLY You can't write against a read only replica. script: 1, on @user_script:1.\r\n"
+  })
+  const engine = open(t, server.port)
+  await engine.warmup()
+  const [socket] = server.sockets
+  const closed = once(socket, 'close')
+  await assert.rejects(engine.run('m:due', {}), { code: 'TAMMAR_UNKNOWN_OUTCOME' })
+  await closed
+  demoted = false
+  assert.equal(await engine.run('m:due', {}), 0)
+})
+
 test('a cluster client starts again from its endpoint when no other node answers', async t => {
   let port
   const primary = await serve(t, args => {

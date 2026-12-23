@@ -333,9 +333,10 @@ class ShardLoss(unittest.IsolatedAsyncioTestCase):
         await q.create_consumer_group(1, "a")
         await peer.warmup()
         await self.lose(q, 0, 1, 2, 3)
+        # Only the client that created the group can create it again.
         with self.assertRaisesRegex(RuntimeError, "(?i)no subscriber"):
-            await q.publish_event(1, jobs(1)[0])
-        await asyncio.gather(q.create_consumer_group(1, "a"), peer.create_consumer_group(2, "b"))
+            await peer.publish_event(1, jobs(1)[0])
+        await asyncio.gather(q.consume_events(1, "a", 1), peer.create_consumer_group(2, "b"))
         added = jobs(64)
         self.assertEqual(await peer.publish_events(1, added), 64)
         self.assertEqual(await self.drain(q, 1, "a"), sorted(e.event_id for e in added))

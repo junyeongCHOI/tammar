@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,6 +51,7 @@ type Client struct {
 	persist, compress bool
 	partial           atomic.Pointer[partialFrames]
 	distributed       *DistributedClient
+	declared          *declaredGroups
 	index             int
 	prefix            string
 	dispatch          bool
@@ -111,24 +113,74 @@ func Open(o Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := &Client{db: pipeline{db}, grace: grace, persist: o.Cluster || o.PersistentHistory, compress: !o.DisableCompression}
+	link := &pipeline{Client: db}
+	if !o.Cluster {
+		link.open = func() (valkey.Client, error) { return valkey.NewClient(opts) }
+	}
+	q := &Client{db: link, grace: grace, persist: o.Cluster || o.PersistentHistory, compress: !o.DisableCompression}
 	q.setKeys("{tammar:"+o.Namespace+"}:", false)
+	q.declared = &declaredGroups{call: q.send, configs: map[groupID]params{}}
 	return q, nil
 }
 
 // pipeline hides deadlines from the driver, which closes the connection when one passes and so
 // fails the calls queued behind it. An expired call leaves its reply behind instead.
-type pipeline struct{ valkey.Client }
+// It also leaves a demoted primary, which keeps its connections but refuses every write.
+type pipeline struct {
+	valkey.Client
+	open   func() (valkey.Client, error) // nil for a cluster, whose driver follows redirections.
+	next   atomic.Pointer[valkey.Client] // Replaces Client once set.
+	mu     sync.Mutex
+	opened time.Time
+	closed bool
+}
 
 type endless struct{ context.Context }
 
 func (endless) Deadline() (time.Time, bool) { return time.Time{}, false }
 
-func (c pipeline) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
+func (c *pipeline) current() valkey.Client {
+	if next := c.next.Load(); next != nil {
+		return *next
+	}
+	return c.Client
+}
+
+func (c *pipeline) Do(ctx context.Context, cmd valkey.Completed) valkey.ValkeyResult {
 	if _, ok := ctx.Deadline(); ok {
 		ctx = endless{ctx}
 	}
-	return c.Client.Do(ctx, cmd)
+	db := c.current()
+	result := db.Do(ctx, cmd)
+	if err := result.Error(); err != nil && c.open != nil && strings.HasPrefix(err.Error(), "READONLY ") {
+		go c.reopen(db)
+	}
+	return result
+}
+
+func (c *pipeline) reopen(refused valkey.Client) {
+	if !c.mu.TryLock() {
+		return
+	}
+	defer c.mu.Unlock()
+	if c.closed || c.current() != refused || time.Since(c.opened) < time.Second {
+		return
+	}
+	c.opened = time.Now()
+	db, err := c.open()
+	if err != nil {
+		return // The next refused write tries again.
+	}
+	c.next.Store(&db)
+	// Calls that already chose the old connection still use it.
+	time.AfterFunc(time.Second, refused.Close)
+}
+
+func (c *pipeline) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.current().Close()
 }
 
 func (q *Client) setKeys(prefix string, dispatch bool) {
@@ -196,21 +248,39 @@ func (q *Client) exec(ctx context.Context, program *valkey.Lua, keys, args []str
 }
 
 func (q *Client) call(ctx context.Context, op string, p params, bodies ...string) (message, error) {
+	m, err := q.send(ctx, op, p, bodies...)
+	if err == nil {
+		switch op {
+		case "e:create", "e:filters", "e:rate", "e:pause", "g:deleteConsumer":
+			q.declared.note(ctx, op, p)
+		}
+	}
+	return m, err
+}
+
+func (q *Client) send(ctx context.Context, op string, p params, bodies ...string) (message, error) {
 	if err := ctx.Err(); err != nil {
 		return message{}, err
 	}
 	if q.distributed != nil && q.distributed.layout != "" {
 		switch op {
-		case "g:retention", "g:delete", "g:deleteQuota", "g:deleteConsumer", "g:lane", "g:quota", "g:quotas", "g:create", "g:rate", "g:state", "g:scale", "g:delay", "g:fair", "g:groups", "g:attach", "g:detach", "e:create", "e:pause", "e:rate", "e:filters":
+		case "g:retention", "g:delete", "g:deleteQuota", "g:deleteConsumer", "g:lane", "g:quota", "g:quotas", "g:create", "g:rate", "g:state", "g:scale", "g:delay", "g:groups", "g:attach", "g:detach", "e:create", "e:pause", "e:rate", "e:filters":
 			return q.distributed.change(ctx, op, p)
 		}
 	}
 	return q.run(ctx, op, p, nil, bodies...)
 }
+
+// The customers with work, ordered by the cost served so far, and their positions.
+var fairIndexes = []string{"fair", "fairKeys"}
+
 func (q *Client) run(ctx context.Context, op string, p params, indexes []string, bodies ...string) (message, error) {
 	keys := q.events
 	if op == "e:stats" || !strings.HasPrefix(op, "e:") {
 		keys = q.control
+	}
+	if p["fair"] != nil && p["fair"] != false {
+		indexes = fairIndexes
 	}
 	if len(indexes) > 0 {
 		keys = append([]string(nil), q.control[:14]...)
@@ -241,14 +311,14 @@ func (q *Client) run(ctx context.Context, op string, p params, indexes []string,
 	switch op {
 	case "e:publish", "e:pack", "l:put", "e:restore":
 		p["grace"] = q.grace
-	case "e:pause", "e:rate", "g:state", "g:rate", "g:detach", "g:groups", "g:quotas", "g:fair":
+	case "e:pause", "e:rate", "g:state", "g:rate", "g:detach", "g:groups", "g:quotas":
 		p["change"] = uuid.NewString()
 	}
 
 	args := make([]string, 2+len(bodies))
 	args[0] = op
 	copy(args[2:], bodies)
-	poll := false
+	poll, resent := false, false
 	if sharded && q.distributed.opts.WorkerGroup != "" {
 		switch op {
 		case "e:claim", "e:pages", "e:ready", "e:dispatch", "e:joint", "l:get":
@@ -264,6 +334,10 @@ func (q *Client) run(ctx context.Context, op string, p params, indexes []string,
 		m, err := q.exec(ctx, program, keys, args, poll)
 		if err == errAssignmentLost && (p["previous"] != nil || p["prev"] != nil) {
 			p["limit"], poll = 0, false
+			continue
+		}
+		if err != nil && !resent && q.declared.recover(ctx, err) {
+			resent = true
 			continue
 		}
 		if sharded && lostShard(err) {

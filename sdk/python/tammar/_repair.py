@@ -44,7 +44,7 @@ return 2
 
 # These fields let the copy continue the donor's unfinished revision.
 _REVISION = b"#gate", b"#done", b"#applied", b"#reply", b"#snapshot"
-_SHARED = re.compile(rb"[^#]|#(?:publishEpoch|policy|fair|retention:)|$")
+_SHARED = re.compile(rb"[^#]|#(?:publishEpoch|policy|retention:)|$")
 
 
 class _Revision(NamedTuple):
@@ -177,15 +177,13 @@ class Repair:
             q = orjson.loads(raw)
             # The lost shard may have spent its share of this window. Leave it nothing until it borrows
             # or a new window starts.
-            for field in ("exhausted", "growth", "jointMax"):
+            for field in ("exhausted", "drained", "growth", "jointMax"):
                 q.pop(field, None)
             if "used" in q:
                 q["used"] = "0"
             if q.get("capacity"):
                 q.update(start=now - now % (q["seconds"] * 1000), credit="0")
-            if "fairBase" in q:
-                q["fairShard"] = (q["fairShard"] + to - donor) % width
-            elif q.get("capacity"):
+            if q.get("capacity"):
                 digest = sha1(key, usedforsecurity=False).digest() if self._rotate and key else bytes(4)
                 start = int.from_bytes(digest[:4], "big") % width
                 q["slice"] = str(_share(int(q["capacity"]), width, to, start))

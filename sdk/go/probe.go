@@ -27,6 +27,11 @@ local lane,mode,names=string.match(ARGV[2],'^!?(.-)|(.)|(.*)$')
 for name in string.gmatch(names,'[^\n]+') do
     local gid=call('HGET',C,'n:'..lane..':'..name)
     if not gid then return 1 end
+    -- A fair poll reads the customer queues and the events due to enter them.
+    if mode=='2' then
+        if call('ZRANGEBYLEX',R,'['..gid..'|2|','('..gid..'|3|','LIMIT',0,1)[1] then return 1 end
+        mode='3'
+    end
     local base='['..gid..'|'..mode..'|'
     if call('ZRANGEBYLEX',R,base,base..string.format('%016.0f',now)..'~','LIMIT',0,1)[1] then return 1 end
 end

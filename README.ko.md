@@ -51,12 +51,13 @@ Node.js와 Bun에서 쓰는 `Queue`의 주요 메서드와 설정입니다. 예�
 | [단건·일괄 발행](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 한 번에 최대 1,000건을 발행합니다. 일괄 발행 시 새로 등록한 건수를 반환합니다. |
 | [필수 구독 그룹](docs/guide.md#required-consumer-groups) | `requiredGroups` | 지정한 그룹이 없거나 작업 유형이 필터와 맞지 않으면 단건·일괄 발행을 거부합니다. 워커는 나중에 시작해도 됩니다. |
 | [예약 발행](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 예약 시각을 `Date`로 지정하고 즉시 작업과 따로 조회합니다. 유효 시간은 예약 시각부터 계산합니다. |
-| [자동 처리](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents`는 한 묶음을, `runEventWorkers`는 새 작업을 계속 처리합니다. 성공한 작업은 자동으로 완료됩니다. |
+| [자동 처리](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents`는 한 묶음을, `runEventWorkers`는 새 작업을 계속 처리합니다. 처리 함수가 실패해도 멈추지 않으며 `maxInFlight`로 동시에 쥘 작업 수를 제한합니다. 성공한 작업은 자동으로 완료됩니다. |
 | [수동 처리](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 작업을 받을 때마다 발급되는 확인 번호(`receipt`)로 성공 또는 실패를 알립니다. |
 | [연속 처리](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | 이전 작업의 완료를 알리고 다음 작업이나 묶음을 한 번의 호출로 받습니다. |
 | [여러 구독 함께 처리](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | 한 워커가 여러 구독의 본문을 한 번만 읽고 완료 여부는 구독별로 관리합니다. |
 | [재시도](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | 자동 재시도는 기본 0회입니다. 최종 실패한 작업 중 만료되지 않은 작업을 ID로 다시 넣을 수 있습니다. |
-| [속도 제한](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 한 구독의 수신량을 제한하거나 여러 큐가 한도를 나눠 쓰게 합니다. |
+| [속도 제한](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 한 구독의 수신량을 제한하거나 여러 큐가 한도를 나눠 쓰게 합니다. 작업마다 정한 크기(`cost`)로도 셉니다. |
+| [공정 소비](docs/fairness.md) | `fairKey`, `cost`, `{ fair: true }` | 한 고객의 작업이 많이 쌓여도 고객마다 번갈아 처리합니다. 작업 크기를 기준으로 나누며 고객을 미리 등록할 필요가 없습니다. |
 | [일시 중지와 재개](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | 구독을 중지해도 이미 받은 작업은 완료할 수 있습니다. |
 | [작업 분산](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | 작업을 여러 저장 단위(샤드)에 나누고 현재 워커가 담당하는 샤드를 확인합니다. |
 | [S3 보관](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | `S3ArchiveSink`로 중지한 구독의 작업을 보관하고 재개할 때 `{ restore: true }`로 복원합니다. |

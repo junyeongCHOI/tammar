@@ -98,8 +98,9 @@ test('losing every shard starts again without a restart', async t => {
   await q.createConsumerGroup(1, 'a')
   await peer.warmup()
   await lose(0, 1, 2, 3)
-  await assert.rejects(q.publishEvent(1, jobs(1)[0]), /no subscriber/)
-  await Promise.all([q.createConsumerGroup(1, 'a'), peer.createConsumerGroup(2, 'b')])
+  // Only the client that created the group can create it again.
+  await assert.rejects(peer.publishEvent(1, jobs(1)[0]), /no subscriber/)
+  await Promise.all([q.consumeEvents(1, 'a', 1), peer.createConsumerGroup(2, 'b')])
   const added = jobs(64)
   assert.equal(await peer.publishEvents(1, added), 64)
   assert.deepEqual(await drain(q, 1, 'a'), added.map(row => row.eventId).sort())

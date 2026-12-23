@@ -199,9 +199,10 @@ export async function runWorkers(
 
 /** Event queues route internally. Only legacy queues need all 16 poll targets. */
 export async function pollWorkers(
-  handle: (slot: number) => Promise<number>,
+  handle: (slot: number, wake: () => void) => Promise<number>,
   options: WorkerPoolOptions,
-  striped: boolean
+  striped: boolean,
+  { onError, ready: admits }: { onError?: (error: Error) => unknown; ready?: () => boolean } = {},
 ): Promise<void> {
   const { signal, intervalMs = 1000, idleMs = 25, maxIdleMs = 1000, readLoad, onSample } = options;
   if (typeof handle !== 'function' || (readLoad !== undefined && typeof readLoad !== 'function') ||
@@ -274,7 +275,7 @@ export async function pollWorkers(
     }
     async function poll(shard: number, since: number) {
       try {
-        const n = await handle(shard);
+        const n = await handle(shard, wake);
         if (!Number.isSafeInteger(n) || n < 0) throw new RangeError('Expected a nonnegative completion count');
         const now = performance.now();
         polls++;
@@ -283,18 +284,29 @@ export async function pollWorkers(
           hits++;
           latency += now - since;
         }
-        ready[shard] = n ? 0 : now + waits[shard];
-        waits[shard] = n ? idleMs : Math.min(waits[shard] * 2, cap);
+        rest(shard, !n);
       } catch (error) {
-        fail(error);
+        // Invalid arguments fail every poll.
+        if (!onError || stopped || error instanceof TypeError || error instanceof RangeError) fail(error);
+        else {
+          try {
+            await onError(error as Error);
+            rest(shard, true);
+          } catch (cause) { fail(cause); }
+        }
       } finally {
         inFlight--;
-        if (!stopped && !queued) {
-          // Yield to timers, including when user code resolves synchronously.
-          queued = setImmediate(pump);
-        }
+        wake();
         finish();
       }
+    }
+    function rest(shard: number, idle: boolean) {
+      ready[shard] = idle ? performance.now() + waits[shard] : 0;
+      waits[shard] = idle ? Math.min(waits[shard] * 2, cap) : idleMs;
+    }
+    function wake() {
+      // Yield to timers, including when user code resolves synchronously.
+      if (!stopped && !queued) queued = setImmediate(pump);
     }
     function pump() {
       clearImmediate(queued);
@@ -305,7 +317,7 @@ export async function pollWorkers(
       let wake = Infinity;
       // Round robin over unlocked shards. A slow callback holds only its own shard.
       const slots = striped ? SHARDS : controller.concurrency;
-      for (let i = 0; i < slots && inFlight < controller.concurrency && !stopped; i++) {
+      for (let i = 0; i < slots && inFlight < controller.concurrency && !stopped && (!admits || admits()); i++) {
         const shard = cursor % slots;
         cursor = (shard + 1) % slots;
         if (ready[shard] > now) {

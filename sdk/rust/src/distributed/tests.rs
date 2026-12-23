@@ -1181,6 +1181,8 @@ fn mixed_types_share_frames_all_or_nothing_on_each_shard() -> Result<()> {
                 scheduled_at_ms: spread
                     .filter(|_| !i.is_multiple_of(5))
                     .map(|ms| start + (i as i64 * 7 % 97) * ms),
+                fair_key: None,
+                cost: 1,
             };
             let page: Vec<_> = (0..384).map(event).collect();
             let publish = |events: &[Event], extra: Option<usize>| -> Result<usize> {
@@ -1961,4 +1963,178 @@ fn clients_that_make_the_same_edits_together_all_succeed() -> Result<()> {
             .try_for_each(|edits| edits.join().unwrap())
     })?;
     clients.into_iter().try_for_each(DistributedQueue::close)
+}
+
+#[test]
+fn fair_reads_share_by_cost_and_return_unused_work() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    for shards in [1, 3] {
+        let q = DistributedQueue::open(json!({
+            "shards":vec![url.as_str(); shards], "maintenanceIntervalMs":0,
+            "namespace":format!("fair{}", Uuid::new_v4().simple()),
+        }))?;
+        q.create_consumer_group(1, "g", &ConsumerOptions::default())?;
+        let make = |n: usize, key, cost| -> Vec<Event> {
+            (0..n).map(|_| Event::new(Uuid::new_v4(), "job.run", b"body").fair(key, cost)).collect()
+        };
+        let mut big = make(300, "큰|2|고객", 2);
+        big.push(Event::new(Uuid::new_v4(), "job.run", b"plain"));
+        assert_eq!(q.publish_events(1, &big, None)?, 301);
+        let small = make(120, "b", 1);
+        thread::scope(|scope| {
+            let q = &q;
+            for part in small.chunks(15) {
+                scope.spawn(move || {
+                    for e in part {
+                        assert!(q.publish_event(1, *e, None).unwrap());
+                    }
+                });
+            }
+        });
+        let fair = ReadOptions {
+            fair: true,
+            ..Default::default()
+        };
+        let read = ReadOptions {
+            max_cost: Some(20),
+            ..fair
+        };
+        let (mut rows, mut costs) = (Vec::new(), HashMap::new());
+        for _ in 0..9 {
+            let page = q.consume_with(1, "g", 100, read)?;
+            assert!(page.iter().map(|d| d.cost).sum::<u32>() <= 20);
+            for d in &page {
+                assert_eq!(d.kind.as_ref(), "job.run");
+                *costs.entry(d.fair_key.clone().unwrap()).or_insert(0) += d.cost as i64;
+            }
+            rows.extend(page);
+        }
+        // A read of 20 can take one customer's turn on each shard.
+        let gap = (costs["b"] - costs["큰|2|고객"]).unsigned_abs() as usize;
+        assert!(gap <= 4 + 20 * shards, "{costs:?}");
+        assert_eq!(q.release_events(1, "g", &rows)?, rows.len());
+        let mut total = 0;
+        loop {
+            let page = q.consume_with(1, "g", 100, fair)?;
+            if page.is_empty() {
+                break;
+            }
+            assert!(page.iter().all(|d| d.attempt == 1));
+            total += page.len();
+        }
+        assert_eq!(total, 420);
+        let mut plain = Vec::new();
+        for _ in 0..shards {
+            plain.extend(q.consume_events(1, "g", 9, false)?);
+        }
+        assert_eq!(plain.len(), 1);
+        assert!(plain[0].fair_key.is_none());
+        for bad in [make(1, "a", 0), make(1, " a", 1), make(1, "", 1), make(1, "a", 1_000_001)] {
+            assert!(q.publish_event(1, bad[0], None).is_err());
+            assert!(q.publish_events(1, &bad, None).is_err());
+        }
+        let limited = ReadOptions {
+            fair: false,
+            ..read
+        };
+        assert!(q.consume_with(1, "g", 1, limited).is_err());
+        q.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn frames_of_one_customer() -> Result<()> {
+    let Ok(url) = std::env::var("TAMMAR_TEST_URL") else {
+        return Ok(());
+    };
+    let open = |extra: Value| {
+        let mut opts = json!({"maintenanceIntervalMs":0, "namespace":format!("fair{}", Uuid::new_v4().simple())});
+        opts.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        DistributedQueue::open(opts)
+    };
+    assert!(open(json!({"url":url, "strictFair":1})).is_err());
+    let fair = ReadOptions {
+        fair: true,
+        max_cost: Some(90),
+        ..Default::default()
+    };
+    for (shards, grace, strict) in [(1, 0, false), (1, 60000, false), (3, 60000, false), (1, 60000, true)] {
+        let q = open(json!({"shards":vec![url.as_str(); shards], "completionGraceMs":grace, "strictFair":strict}))?;
+        let options = ConsumerOptions {
+            max_retries: 1,
+            retry_delay_ms: 0,
+            required: true,
+            ..Default::default()
+        };
+        q.create_consumer_group(1, "g", &options)?;
+        let ids: Vec<_> = (0..251).map(|_| Uuid::new_v4()).collect();
+        let events: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let (key, cost) = if i < 150 { ("a", 1) } else if i < 250 { ("나", 3) } else { ("c", 1) };
+                let mut e = Event::new(*id, "job.run", id.as_bytes()).fair(key, cost + i as u32 % 3);
+                if (150..180).contains(&i) {
+                    e.scheduled_at_ms = Some(1_700_000_000_000);
+                }
+                e
+            })
+            .collect();
+        assert_eq!(q.publish_events(1, &events[..200], None)?, 200);
+        assert_eq!(q.publish_events(1, &events[..200], None)?, 0);
+        assert_eq!(q.publish_events(1, &events, None)?, 51);
+        let mut changed = events[..9].to_vec();
+        changed[3].cost = 99;
+        assert!(q.publish_events(1, &changed, None).is_err());
+        let fresh = Uuid::new_v4();
+        let one = [Event::new(fresh, "job.run", b"").fair("a", 1), Event::new(Uuid::new_v4(), "job.run", b"").fair("a", 1)];
+        assert!(q.publish_events_with_required_groups(1, &one, None, &["missing"]).is_err());
+        assert_eq!(q.call("storageStats", json!([]))?["bodies"].as_i64().unwrap() > 90, strict);
+        let (mut left, mut failed, mut idle) = (HashMap::new(), 0, 0);
+        for e in &events {
+            left.insert(e.id, *e);
+        }
+        while idle < 3 {
+            let rows = q.consume_with(1, "g", 50, fair)?;
+            assert!(rows.iter().map(|d| d.cost).sum::<u32>() <= 90);
+            idle = if rows.is_empty() { idle + 1 } else { 0 };
+            for d in &rows {
+                if failed < 5 {
+                    failed += 1;
+                    q.fail_events(1, "g", std::slice::from_ref(d), "no")?;
+                    continue;
+                }
+                let e = left.remove(&d.id).unwrap();
+                assert_eq!(
+                    (d.kind.as_ref(), d.payload.as_ref(), d.fair_key.as_deref(), d.cost, d.scheduled_at_ms),
+                    (e.kind, e.payload, e.fair_key, e.cost, e.scheduled_at_ms)
+                );
+                assert_eq!(q.ack_events(1, "g", std::slice::from_ref(d))?, 1);
+            }
+        }
+        assert!(left.is_empty());
+        // Expired members keep their key and cost.
+        let ids: Vec<_> = (0..20).map(|_| Uuid::new_v4()).collect();
+        let late: Vec<_> = ids
+            .iter()
+            .zip(1..)
+            .map(|(id, cost)| Event::new(*id, "job.run", b"late").fair("a", cost))
+            .collect();
+        assert_eq!(q.publish_events(1, &late, Some(20))?, 20);
+        thread::sleep(Duration::from_millis(50));
+        for _ in 0..3 {
+            assert!(q.consume_with(1, "g", 100, fair)?.is_empty());
+        }
+        let dead = q.dead_letters(1, "g", 100)?;
+        assert_eq!(dead.len(), 20);
+        for d in dead {
+            let e = late.iter().find(|e| e.id == d.id).unwrap();
+            assert_eq!((d.kind.as_ref(), d.fair_key.as_deref(), d.cost), (e.kind, e.fair_key, e.cost));
+        }
+        q.close()?;
+    }
+    Ok(())
 }

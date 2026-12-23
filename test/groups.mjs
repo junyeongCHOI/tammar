@@ -88,31 +88,6 @@ test('two clients share one exact claim limit across immediate and scheduled lan
   assert.equal(pending.size, 0)
 })
 
-test('fair consumption splits a shared limit and holds lanes without exactly one child', async t => {
-  const q = open(t)
-  const [alpha, beta, gamma] = ['customer:alpha', 'customer:beta', 'customer:gamma']
-  await q.setQuota(key, 2147483647, 101)
-  for (const child of [alpha, beta, gamma]) await q.createGroup(child)
-  const lanes = [[10, [alpha]], [20, [beta]], [30, []], [40, [alpha, beta]], [50, [gamma]]]
-  for (const [lane, children] of lanes) {
-    await q.setLaneQuotas(lane, [key])
-    await q.setLaneGroups(lane, children)
-    await q.createConsumerGroup(lane, group)
-    assert.equal(await q.publishEvents(lane, Array.from({ length: 120 }, () => job())), 120)
-  }
-  // Without charges, replacing a child applies at once.
-  await q.configureFairConsume(key, [alpha, gamma])
-  await q.configureFairConsume(key, [alpha, beta])
-  async function drain(lane) {
-    let n = 0
-    for (let rows; (rows = await q.consumeEvents(lane, group, 64)).length; n += rows.length)
-      assert.equal(await q.ackEvents(lane, group, rows.map(r => r.receipt)), rows.length)
-    return n
-  }
-  assert.deepEqual([await drain(30), await drain(40), await drain(50)], [0, 0, 0])
-  assert.deepEqual([await drain(10), await drain(20)].sort(), [50, 51])
-})
-
 test('an archive checkpoint survives a lost upload reply and prevents a second write', async t => {
   const name = namespace()
   const event = job()

@@ -47,12 +47,12 @@ class Single:
         self._bytes += size
         try:
             async with self._writers:
-                if not self._fast or self._grace or groups:
+                if not self._fast or self._grace or groups or event.fair_key is not None or event.cost != 1:
                     route = lane_id(lane)
                     accepted = await self._publish_one(route, event, _ttl(ttl_ms), groups)
                 else:
                     accepted = await self._offer(lane, event, ttl_ms)
-                if accepted and self._width > 1:
+                if accepted and self._width > 1 and event.fair_key is None:
                     self._claim_hint = (str(lane), event.scheduled_at_ms is not None, self._event_shard(event))
                 return accepted
         finally:

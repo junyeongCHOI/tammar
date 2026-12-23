@@ -1,4 +1,5 @@
 use super::*;
+use crate::declared::{self, Declared};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::Sha256;
 use std::sync::{Mutex, Weak};
@@ -124,6 +125,11 @@ pub(super) fn connect(url: &str, name: &str, opts: &Value, timeout: Duration) ->
     q.codec.configure(c)?;
     q.pack =
         c.is_null() || c == "pack" || c.is_object() && (c["mode"].is_null() || c["mode"] == "pack");
+    q.strict_fair = match &opts["strictFair"] {
+        Value::Null => false,
+        Value::Bool(strict) => *strict,
+        _ => return Err("Expected boolean strictFair".into()),
+    };
     q.fanout = opts.get("fanoutGroups").is_some();
     Ok(q)
 }
@@ -204,6 +210,9 @@ impl Placement {
         self.topology.upgrade().ok_or("Closed")?.plan(None)?;
         Ok(())
     }
+    pub(crate) fn recover_groups(&self, since: Instant) -> bool {
+        self.topology.upgrade().is_some_and(|t| t.recover_groups(since))
+    }
     pub(crate) fn repair(&self) -> Result<()> {
         let t = self.topology.upgrade().ok_or("Closed")?;
         let mut control = t.control.lock().unwrap();
@@ -250,6 +259,8 @@ pub(super) struct Topology {
     urls: Vec<String>,
     labels: Vec<String>,
     control: Mutex<Control>,
+    /// Locked before `control`.
+    declared: Mutex<Declared>,
     pub timeout: Duration,
     chunk: u64,
 }
@@ -315,6 +326,7 @@ impl Topology {
         }
         let t = Arc::new(Self {
             control: Mutex::new((0..urls.len()).map(|_| None).collect()),
+            declared: Mutex::default(),
             opts,
             name,
             layout,
@@ -376,6 +388,41 @@ impl Topology {
             *slot = Some(q);
         }
         Ok(slot.as_mut().unwrap())
+    }
+    fn recover_groups(&self, since: Instant) -> bool {
+        let mut declared = self.declared.lock().unwrap();
+        declared.recover(since, &mut |op, p| self.group_call(op, p))
+    }
+    pub fn check_groups(&self) -> Result<()> {
+        if self.layout.is_empty() {
+            let mut q = self.nodes[0].lock().unwrap();
+            return q.with_declared(|declared, run| declared.idle(run));
+        }
+        let mut declared = self.declared.lock().unwrap();
+        declared.idle(&mut |op, p| self.group_call(op, p))
+    }
+    fn group_call(&self, op: &str, mut p: Value) -> Result<Option<String>> {
+        if op != "e:born" {
+            return self.plan(Some((op, &p))).map(Some);
+        }
+        p["layout"] = json!(self.layout);
+        p["shardIndex"] = json!(0);
+        let args = serde_json::to_vec(&p)?;
+        for _ in 0..32 {
+            let mut control = self.control.lock().unwrap();
+            let q = self.controller(&mut control, 0)?;
+            match self.step(q, 0, op.into(), args.clone()) {
+                Err(error) if repair::lost(&*error) => self.repair(&mut control)?,
+                Ok(Reply::Int(_)) => {
+                    // Another client's edit is still pending.
+                    drop(control);
+                    self.plan(None)?;
+                }
+                Ok(Reply::Nil) => return Ok(None),
+                reply => return Ok(Some(String::from_utf8(bytes(reply?)?)?)),
+            }
+        }
+        Err(UNSETTLED.into())
     }
     pub fn plan(&self, request: Option<(&str, &Value)>) -> Result<String> {
         let request =
@@ -462,7 +509,18 @@ impl Topology {
     }
     pub fn edit(&self, op: &str, mut p: Value) -> Result<String> {
         if !self.layout.is_empty() {
-            return self.plan(Some((op, &p)));
+            let since = Instant::now();
+            let value = match self.plan(Some((op, &p))) {
+                Err(error) if declared::missing(&*error) && self.recover_groups(since) => {
+                    self.plan(Some((op, &p)))?
+                }
+                result => result?,
+            };
+            if declared::edits_group(op) {
+                let mut declared = self.declared.lock().unwrap();
+                declared.note(op, &p, &mut |op, p| self.group_call(op, p));
+            }
+            return Ok(value);
         }
         if matches!(
             op,
@@ -471,7 +529,6 @@ impl Topology {
                 | "g:detach"
                 | "g:groups"
                 | "g:quotas"
-                | "g:fair"
                 | "e:pause"
                 | "e:rate"
         ) {

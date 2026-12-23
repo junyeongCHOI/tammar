@@ -12,12 +12,23 @@ fn options(o: &Value) -> Result<ReadOptions<'_>> {
             .filter(|v| !v.is_null())
             .map(|v| -> Result<u8> { Ok(u8::try_from(index(v)?)?) })
             .transpose()?,
+        fair: o["fair"] == true,
+        max_cost: o
+            .get("maxCost")
+            .filter(|v| !v.is_null())
+            .map(|v| Ok::<_, Box<dyn std::error::Error + Send + Sync>>(index(v)? as u64))
+            .transpose()?,
     })
 }
 fn message(m: &Message, data: &mut Vec<u8>) -> Result<Value> {
-    Ok(
-        json!({"eventId":m.id,"payload":marker(data,&m.payload)?,"type":m.kind.as_ref(),"attempt":m.attempt,"scheduledAt":date(m.scheduled_at_ms),"expiresAt":date(m.expires_at_ms)}),
-    )
+    let mut v = json!({"eventId":m.id,"payload":marker(data,&m.payload)?,"type":m.kind.as_ref(),"attempt":m.attempt,"scheduledAt":date(m.scheduled_at_ms),"expiresAt":date(m.expires_at_ms)});
+    if let Some(key) = &m.fair_key {
+        v["fairKey"] = json!(key.as_ref());
+    }
+    if m.cost > 0 {
+        v["cost"] = json!(m.cost);
+    }
+    Ok(v)
 }
 fn delivery(row: &Delivery, data: &mut Vec<u8>) -> Result<Value> {
     let mut v = message(&row.message, data)?;
@@ -394,6 +405,9 @@ impl DistributedQueue {
                 Ok((!out.is_empty()).then_some(Value::Array(out)))
             }
         })?;
+        if found.is_none() && l.is_none() {
+            self.0.t.check_groups()?;
+        }
         Ok(if let Some(found) = found {
             found
         } else if l.is_some() {
@@ -500,10 +514,15 @@ impl DistributedQueue {
             "readyEventLanes" => self.discover(text(&a[1])?, &a[0], &a[2])?,
             "deadLetters" => {
                 let mut rows = Vec::new();
+                let before = match a.get(3).filter(|last| !last.is_null()) {
+                    Some(last) => Some((ms(&last["failedAt"])?, text(&last["eventId"])?.parse()?)),
+                    None => None,
+                };
                 for r in self.dead(
                     lane(&a[0])?,
                     text(&a[1])?,
                     a[2].as_u64().unwrap_or(100) as usize,
+                    before,
                 )? {
                     let mut m = message(&r.message, &mut data)?;
                     m["failedAt"] = date(Some(r.failed_at_ms));
@@ -551,6 +570,14 @@ impl DistributedQueue {
                             .filter(|x| !x.is_null())
                             .map(ms)
                             .transpose()?,
+                        fair_key: (!e["fairKey"].is_null())
+                            .then(|| text(&e["fairKey"]))
+                            .transpose()?,
+                        cost: if e["cost"].is_null() {
+                            1
+                        } else {
+                            u32::try_from(index(&e["cost"])?)?
+                        },
                     })
                 }
                 if op == "publishEvent" {
@@ -561,7 +588,7 @@ impl DistributedQueue {
                     json!(self.publish_batch(l, &batch, ttl, checks.as_ref())?)
                 }
             }
-            "ackEvent" | "failEvent" | "ackEvents" | "failEvents" => {
+            "ackEvent" | "failEvent" | "ackEvents" | "failEvents" | "releaseEvents" => {
                 let one = !op.ends_with('s');
                 let tokens = if one {
                     vec![text(&a[2])?.parse()?]
@@ -574,6 +601,8 @@ impl DistributedQueue {
                     tokens.into_iter(),
                     if op.starts_with("fail") {
                         Settlement::Fail(text(&a[3])?)
+                    } else if op == "releaseEvents" {
+                        Settlement::Release
                     } else {
                         Settlement::Ack
                     },
@@ -593,6 +622,9 @@ impl DistributedQueue {
                 let n = if one { 1 } else { index(&a[i])? };
                 limit(n)?;
                 let read = options(&a[if one { i } else { i + 1 }])?;
+                if read.fair && !matches!(op, "consumeEvent" | "consumeEvents") {
+                    return Err("Blocks and turns cannot be fair".into());
+                }
                 let (acked, rows) = if op == "turnEvent" && !a[2].is_null() {
                     self.turn_single(l, name, text(&a[2])?.parse()?, read)?
                 } else {

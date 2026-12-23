@@ -52,16 +52,6 @@ export abstract class GroupQueue extends BaseQueue {
     await this.engine.json('g:deleteQuota', { key: quotaKey(key) });
   }
 
-  /** Reserve equal fixed-window shares of a shared quota for the listed groups. */
-  async configureFairConsume(parent: string, children: readonly GroupKey[] | null): Promise<void> {
-    const key = quotaKey(parent);
-    const keys = children === null ? null : keysOf(children, groupKey).sort();
-    if (keys && (keys.length < 2 || keys.length > 128 || keys.some(child => child === key))) {
-      throw new RangeError('Expected 2..128 different child groups excluding the parent');
-    }
-    await this.engine.json('g:fair', { key, children: keys });
-  }
-
   async setLaneQuotas(lane: LaneId, keys: readonly string[]): Promise<void> {
     await this.engine.json('g:quotas', { ...route(lane), keys: keysOf(keys, quotaKey) });
   }

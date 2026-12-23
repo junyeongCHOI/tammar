@@ -280,7 +280,7 @@ export abstract class ShardData {
     if (settleOnly || (previous && (events ? rows === null : rows[0] !== 1))) return rows;
     if (events) {
       if (rows.length) return rows;
-      const route = p.lane + (p.scheduled ? '|1|' : '|0|') + p.name;
+      const route = p.lane + (p.fair ? '|2|' : p.scheduled ? '|1|' : '|0|') + p.name;
       for await (const shard of this.dueShards(active, offset, route, { empty, checked })) {
         const rows = await claim(shard, true);
         if (rows === -1 || rows.length) return rows;
@@ -337,11 +337,11 @@ export abstract class ShardData {
         const id = op === 'e:pack' ? p.ids[0] : p.items[0][0];
         const shard = owner(id, this.shardCount);
         if (this.writes) {
-          if (op === 'e:pack' && !p.restore) return this.writes.run(shard, p, bodies);
+          if (op === 'e:pack' && !p.restore && !p.fair) return this.writes.run(shard, p, bodies);
           this.writes.beforeDirect(shard, !!p.validateOnly);
         }
         const result = await this.local(shard, op, p, bodies, indexes);
-        if (!this.writes && op === 'e:publish' && !p.validateOnly && p.items.length === 1 &&
+        if (!this.writes && op === 'e:publish' && !p.validateOnly && p.items.length === 1 && !p.fair &&
             result[0] === 1 && this.active.length > 1) {
           this.recentWrite = { lane: p.lane, scheduled: p.items[0][3] !== false, shard };
         }
@@ -422,7 +422,7 @@ export abstract class ShardData {
         if (p.readShard !== undefined) {
           if (!this.active.includes(p.readShard)) return p.ids ? -4 : [];
           p.seed = this.tags[p.readShard] + p.seed.slice(2);
-          return this.local(p.readShard, op, p);
+          return this.local(p.readShard, op, p, [], indexes);
         }
         return this.read(op, p, indexes);
       case 'l:get':

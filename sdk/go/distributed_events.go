@@ -84,7 +84,7 @@ func (q *DistributedClient) PublishEvent(ctx context.Context, lane int64, e Even
 	if n < 0 && err == nil {
 		n, err = q.nodes[ix].PublishEvents(ctx, lane, []Event{e}, ttl)
 	}
-	if n > 0 && err == nil && len(q.nodes) > 1 {
+	if n > 0 && err == nil && len(q.nodes) > 1 && !e.sized() {
 		q.single.remember(lane, ix, !e.ScheduledAt.IsZero())
 	}
 	return n > 0, err
@@ -234,7 +234,13 @@ func (q *DistributedClient) publishEvents(ctx context.Context, lane int64, event
 	})
 }
 
-func readFields(o ReadOptions) Object { return Object{"scheduled": o.Scheduled, "worker": o.Worker} }
+func readFields(o ReadOptions) Object {
+	p := Object{"scheduled": o.Scheduled, "worker": o.Worker}
+	if o.Fair || o.MaxCost != 0 {
+		p["fair"], p["maxCost"] = o.Fair, o.MaxCost
+	}
+	return p
+}
 func (q *DistributedClient) ConsumeEvent(ctx context.Context, lane int64, g string, o ReadOptions) (*Delivery, error) {
 	rows, err := q.ConsumeEvents(ctx, lane, g, 1, o)
 	if len(rows) == 0 || err != nil {
@@ -281,7 +287,8 @@ func (q *DistributedClient) seed(ix int) string {
 }
 func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n int, p Object, clock *int64) ([]Delivery, error) {
 	w := str(p["worker"])
-	if !validCount(n) || !validName(g) || w != "" && !validName(w) {
+	fair, maxCost := p["fair"] == true, int(num(p["maxCost"], 0))
+	if !validCount(n) || !validName(g) || w != "" && !validName(w) || !(ReadOptions{Fair: fair, MaxCost: maxCost}).validFair() {
 		return nil, errInvalid
 	}
 	ids, start, err := q.poll(p)
@@ -289,15 +296,18 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 		return nil, err
 	}
 	scheduled := p["scheduled"] == true
-	if n == 1 && len(ids) > 1 && q.batch.maxItems <= 1 && p["readShard"] == nil {
+	if n == 1 && len(ids) > 1 && q.batch.maxItems <= 1 && p["readShard"] == nil && !fair {
 		start = q.single.start(lane, scheduled, ids, start)
 	}
 	route := decimal(lane)
+	read := singleReader(route, g, scheduled)
 	var who string
-	if n == 1 && clock == nil && q.fast() && len(q.opts.FanoutGroups) == 0 {
-		who = singleReader(route, g, scheduled)
+	if fair {
+		read = route + "|2|" + g
+	} else if n == 1 && clock == nil && q.fast() && len(q.opts.FanoutGroups) == 0 {
+		who = read
 	}
-	for ix := range q.dueShards(ctx, ids, start, singleReader(route, g, scheduled)) {
+	for ix := range q.dueShards(ctx, ids, start, read) {
 		c := q.nodes[ix]
 	retry:
 		seed := q.seed(ix)
@@ -333,7 +343,12 @@ func (q *DistributedClient) consume(ctx context.Context, lane int64, g string, n
 		if clock != nil {
 			a["leaseClock"] = true
 		}
-		cache := c.offerFrame(a, n)
+		var cache *partialFrames
+		if fair {
+			a.fair(maxCost)
+		} else {
+			cache = c.offerFrame(a, n)
+		}
 		m, e := c.call(ctx, "e:claim", a)
 		if e == errAssignmentLost {
 			continue
@@ -422,6 +437,11 @@ func (q *DistributedClient) AckEvents(ctx context.Context, lane int64, g string,
 func (q *DistributedClient) FailEvents(ctx context.Context, lane int64, g string, ids []string, reason string) (int, error) {
 	return q.settle(ctx, lane, g, "e:fail", ids, reason, false)
 }
+
+// ReleaseEvents gives back deliveries that were not processed. They become ready at once and use no attempt.
+func (q *DistributedClient) ReleaseEvents(ctx context.Context, lane int64, g string, ids []string) (int, error) {
+	return q.settle(ctx, lane, g, "release", ids, "", false)
+}
 func (q *DistributedClient) AckEvent(ctx context.Context, lane int64, g, id string) (bool, error) {
 	n, e := q.AckEvents(ctx, lane, g, []string{id})
 	return n == 1, e
@@ -496,10 +516,14 @@ func (p *publisher) add(ctx context.Context, lane int64, e Event, ttl int64, gro
 		return false, err
 	}
 	id, err := uuid.Parse(e.ID)
-	if len(e.ID) != 36 || err != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || !validEventType(e.Type) || !validSchedule(e.ScheduledAt) {
+	if len(e.ID) != 36 || err != nil || ttl < 0 || ttl > maxMS || len(e.Payload) > p.q.nodes[0].bodyLimit() || !validEventType(e.Type) || !validSchedule(e.ScheduledAt) || !e.Fair.valid() {
 		return false, errInvalid
 	}
 	k := channelKey{publishRoute{lane, ttl, e.Type, !e.ScheduledAt.IsZero(), strings.Join(groups, "\x00")}, owner(e.ID, len(p.q.nodes))}
+	if e.sized() {
+		// Events with a key or size never share a frame, so their types and schedules can mix.
+		k.kind, k.scheduled = "", false
+	}
 	p.mu.Lock()
 	select {
 	case <-p.q.done:

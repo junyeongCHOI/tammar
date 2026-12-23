@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"slices"
-	"sort"
 	"strconv"
 	"time"
 
@@ -127,18 +125,6 @@ func (q *DistributedClient) operation(ctx context.Context, op string, a [8]any) 
 			return nil, errInvalid
 		}
 		return call("g:delete", params{"key": k})
-	case "configureFairConsume":
-		children := slices.Clone(sliceOf[string](a[1]))
-		sort.Strings(children)
-		if !validKey(k, false) || children != nil && (len(children) < 2 || len(children) > 128) {
-			return nil, errInvalid
-		}
-		for i, id := range children {
-			if !validKey(id, true) || id == k || i > 0 && id == children[i-1] {
-				return nil, errInvalid
-			}
-		}
-		return call("g:fair", params{"key": k, "children": children})
 	case "configureGroupScale":
 		n := num(a[1], -1)
 		if !valid() || n < 0 || n > 65536 {

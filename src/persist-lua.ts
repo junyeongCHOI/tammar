@@ -1,3 +1,5 @@
+import { fairForget } from './fair-lua.js';
+
 // The unread suffix of a plain shared frame as raw IDs, so no item is expanded.
 export const persistPacket = String.raw`
 local function persistPacket(f,gid)
@@ -60,6 +62,7 @@ if op=='p:pages' then
     if p.forget then
         call('DEL',idx(1),idx(2))
         call('ZREM',idx(3),p.id)
+        ${fairForget}
         return {}
     end
     -- Restored jobs would only be archived again. A later resume continues.
@@ -174,7 +177,9 @@ if op=='p:lease' or op=='p:scan' then
             local f=get('P:'..string.sub(key,-37))
             local ops=packets()
             if f and ops.atHead(f,gid,key) then
-                local old,ids,w=ops.persistPacket(f,gid)
+                local old,ids,w
+                -- A saved frame has one type. Save a customer's events one by one.
+                if not f.fair then old,ids,w=ops.persistPacket(f,gid) end
                 if not ids then ops.retirePacket(f,gid,function(id,e) return add(id,e,nil,gid) end)
                 elseif #ids>0 and not (f.ex and f.ex<=now) then
                     items=items+1+#ids/w/64
@@ -187,7 +192,7 @@ if op=='p:lease' or op=='p:scan' then
         else
             local id=string.sub(key,-36)
             local d,e=delivery(row(gid,id),id)
-            if d and e and d.key==key and d.state=='r' then add(id,e,d,gid) end
+            if d and e and d.state=='r' and eventState.queuedAs(d,e,key) then add(id,e,d,gid) end
         end
     end
     -- Each finished subscription reports when its next member turns old, or '' when none is left.
@@ -237,7 +242,8 @@ if op=='p:lease' or op=='p:scan' then
             steps=steps+1
             local head=call('ZRANGEBYLEX',R,pos=='' and '-' or '('..pos,'+','LIMIT',0,1)[1]
             if not head then break end
-            local base=string.match(head,'^%d+|[01]|')
+            -- Each customer queue has its own due order.
+            local base=string.match(head,'^%d+|[013]|') or string.match(head,'^%d+|2|[^\001]*\001')
             if not base then pos=head
             elseif p.upto and base>p.upto then
                 after=pos

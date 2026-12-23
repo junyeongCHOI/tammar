@@ -1,47 +1,99 @@
-# Fair consumption under a shared quota
+# Fair consumption by key
 
-Call `configureFairConsume(parent, children)` to reserve a share of a finite
-shared limit for each of 2 to 128 child groups. A parent can be a quota created
-with `setQuota` or a rate-limited group created with `createGroup`. Attach each
-participating lane to the parent and exactly one of its configured child groups.
+Give each event a `fairKey`, such as a customer ID, and read with `fair: true`.
+Customers then take turns, however much one of them has queued. Keys need no
+registration, and their number has no limit.
 
 ```ts
-await queue.setQuota('shared', 60, 101);
-await queue.createGroup('customer:alpha');
-await queue.createGroup('customer:beta');
-await queue.setLaneQuotas(10, ['shared']);
-await queue.setLaneQuotas(20, ['shared']);
-await queue.setLaneGroups(10, ['customer:alpha']);
-await queue.setLaneGroups(20, ['customer:beta']);
-await queue.configureFairConsume('shared', ['customer:alpha', 'customer:beta']);
+await queue.createConsumerGroup(1, 'workers');
+await queue.publishEvents(1, [
+  { eventId: randomUUID(), type: 'mail.send', payload: big, fairKey: 'customer:a', cost: 500 },
+  { eventId: randomUUID(), type: 'mail.send', payload: small, fairKey: 'customer:b' }
+]);
+
+const events = await queue.consumeEvents(1, 'workers', 100, { fair: true, maxCost: 1_000 });
+await queue.ackEvents(1, 'workers', done.map(event => event.receipt));
+await queue.releaseEvents(1, 'workers', unprocessed.map(event => event.receipt));
 ```
 
-In each 60-second window, one child group can claim up to 51 deliveries and the
-other up to 50. The extra delivery rotates at window boundaries. If the parent
-capacity is smaller than the number of children, some children receive zero in
-a window and the available deliveries rotate among the children. Windows align
-to Unix time, and unused shares expire at each boundary. A child keeps its
-share when idle, paused, or temporarily without any lanes. That lets it start
-consuming later in the window without another child having spent its share.
+- **Cost.** `cost` is the size of an event, a whole number from 1 to 1,000,000. The default is 1. Shares follow the total cost, not the number of events. A customer with events of cost 10 gets one event for every ten that a customer with events of cost 1 gets.
+- **Idle customers.** The others use the share of a customer without waiting events. An idle customer does not save up credit for later.
+- **Cost without a key.** An event can have a `cost` and no `fairKey`. Every ordinary read then returns it like any other event.
+- **Rate limits.** Limits of consumer groups, shared groups and quotas count the cost, whether or not the event has a key. With a capacity of 1,000 per second, a subscription claims events with a total cost of 1,000 each second. An event larger than the whole limit waits for an unused window and then takes all of it. Releasing or retrying an event does not refund the limit.
+- **Limiting a read.** `maxCost` bounds the total cost of one read, next to the limit on the number of events. An event larger than `maxCost` is delivered alone, so it cannot block its customer.
+- **Unused work.** `releaseEvents` gives back deliveries that you did not process. They become ready at once, use no attempt, and their cost returns to their customer. Failed deliveries that will be retried and deliveries that passed their ACK deadline return their cost too. A dead letter returns its cost when it is redriven. The cost of an event returns as a whole. Released events join the back of their customer's queue.
+- **Scope.** Each subscription has its own shares. Events of one customer keep their order of publication or schedule within a shard, except for returned ones.
 
-A share covers all lanes, workers, and subscriptions in that child. A delivery
-to several subscribers charges one permit per recipient. Claims also satisfy
-the parent limit and every other applicable quota and policy. A lane attached
-to a fair parent with zero or multiple matching children can still accept
-publications, but its claims wait until the lane matches exactly one child.
-Changing a lane's group affects future claims. Earlier charges stay with the
-child that incurred them.
+## Reading keyed events
 
-With shards, each child's permits are divided among the shards. A busy shard
-can borrow unspent permits for that same child from other shards. This uses the
-existing quota transfer protocol and can require another poll after a short
-claim, as with any shared quota.
+Only fair reads return events with a `fairKey`, and fair reads return nothing
+else. Run a separate reader if a subscription also receives events without a key.
+A fair read covers immediate and due scheduled events together and ignores
+`scheduled`. Each delivery and dead letter carries `fairKey` and `cost`.
 
-Pass `null` to remove the fair allocation. A new allocation, including adding
-or removing children, takes effect immediately when the current parent window
-has no charges. After a parent has been charged, a change holds further parent
-claims until the next window. This also applies when removing the allocation
-or changing the limit of a rate-limited fair parent. A change to window width
-uses the existing rate-change hold. Publishing and acknowledging remain
-available during a hold. Calling `configureFairConsume` again with the same
-children preserves the allocation and current balances.
+`consumeEvent`, `consumeEvents`, `processEvents` and `runEventWorkers` accept
+`fair` and `maxCost`. Block, page and fanout reads do not, and
+`readyEventLanes` does not report lanes that hold only keyed events. Rate
+limits, pauses, filters, retries, archives and persistence work as usual.
+
+With several shards, each shard shares its own events fairly. Event IDs spread
+every customer over all shards, so the shares even out for customers with many
+events.
+
+Upgrade every client and worker of a namespace before you publish events with a
+`fairKey`. Earlier versions cannot read them.
+
+## Frames and precision
+
+With packing on, which is the default, up to 64 events of one customer in a
+publish command share a frame. They must have the same type and schedule. Single
+`publishEvent` calls that run at the same time share commands too. A frame takes its
+turn as a whole, so shares can be off by one frame, up to 64 events of one customer.
+The difference counts against that customer's next turns and does not add up.
+
+Limits stay exact. `limit`, `maxCost` and rate limits take only a part of a frame if
+the rest does not fit, and the other events keep their place.
+
+Set `strictFair: true` on the queue that publishes to store every keyed event on its
+own. Customers then alternate event by event. Readers need no setting, and one
+namespace can hold both kinds.
+
+| Server time per event | Publish | Read | ACK | Memory |
+| --- | --- | --- | --- | --- |
+| No key, packed | 0.6 µs | 0.4 µs | 0.3 µs | 304 B |
+| `strictFair`, or one event per customer and command | 4.3–6.0 µs | 7.6–11.5 µs | 4.2–4.4 µs | 700–860 B |
+| 4 events per customer and command | 3.0 µs | 3.2 µs | 2.1 µs | 526 B |
+| 8 events per customer and command | 1.9 µs | 1.9 µs | 1.2 µs | 410 B |
+| 64 events per customer and command | 0.7 µs | 0.6 µs | 0.3 µs | 314 B |
+
+Measured with commands of 1,000 events, random 200-byte payloads and Valkey 9.2 on one
+machine. Smaller reads cost more: with a limit of 10, a read costs 12 µs per event with
+frames of 64 and 18 µs with `strictFair`.
+
+Frames help when customers publish several events per command. Prefer
+`publishEvents` and `consumeEvents` over single calls. With several shards, event
+IDs decide the shard, so `newEventIds` keeps the events of one call together. Events
+with a `cost` and no `fairKey` always have records of their own.
+
+## Other SDKs
+
+| SDK | Publish | Read | Return |
+| --- | --- | --- | --- |
+| Python | `Event(..., fair_key="a", cost=5)` | `consume_events(lane, group, 100, fair=True, max_cost=1000)` | `release_events` |
+| Go | `Event{Fair: &tammar.Fair{Key: "a", Cost: 5}}` | `ReadOptions{Fair: true, MaxCost: 1000}` | `ReleaseEvents` |
+| Rust | `Event::new(id, kind, payload).fair("a", 5)` | `ReadOptions { fair: true, max_cost: Some(1000), ..Default::default() }`, or `consume_fair` on `Queue` | `release_events` |
+
+For a cost without a key, use `Event(..., cost=5)` in Python, `&tammar.Fair{Cost: 5}`
+in Go and `Event::new(id, kind, payload).with_cost(5)` in Rust. Upgrade every worker
+before you publish the first event with a key or a cost.
+
+To keep every keyed event on its own, pass `strict_fair=True` in Python,
+`Extra: tammar.Object{"strictFair": true}` in Go and `"strictFair": true` in the options
+of a Rust `DistributedQueue`.
+
+## Replacing `configureFairConsume`
+
+Earlier versions split a shared quota among 2 to 128 registered groups with
+`configureFairConsume`. That method is gone. Before upgrading, call
+`configureFairConsume(parent, null)` for each parent that used it. Its rate limit
+then applies to all attached lanes together.

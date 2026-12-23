@@ -15,7 +15,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from ._codec import MAX_BYTES, SUFFIX, Codec, DeadLetter, Delivery, FanoutBlock, FanoutEvent
-from ._protocol import KIND, UUID, Engine, ack_count, flag, lane_id, name, number, subscriber
+from ._protocol import KIND, UUID, Engine, ack_count, fair_read, fair_type, flag, lane_id, name, number, subscriber
 
 __all__ = ["Queue", "Event", "Delivery", "DeadLetter", "FanoutBlock", "FanoutEvent"]
 _MAX_TIME = 49_999_999_999_999
@@ -56,6 +56,8 @@ class Event:
     payload: bytes
     scheduled_at_ms: int | None = None
     required_groups: Sequence[str] | None = None
+    fair_key: str | None = None
+    cost: int = 1
     _binary: bytes = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
@@ -68,6 +70,9 @@ class Event:
             raise ValueError("Expected up to 16 MiB of bytes")
         if self.scheduled_at_ms is not None:
             number(self.scheduled_at_ms, -_MAX_TIME, _MAX_TIME)
+        if self.fair_key is not None:
+            name(self.fair_key)
+        number(self.cost, 1, 1_000_000)
         if self.required_groups is not None:
             object.__setattr__(self, "required_groups", _required_groups(self.required_groups))
 
@@ -76,14 +81,14 @@ def _digest(lane, event):
     # Encode the complete single-event prefix once. Required groups are a
     # publication precondition and do not change the event's identity.
     at = event.scheduled_at_ms
-    h = sha256(f"{lane}|{event.type}|{'false' if at is None else at}|".encode())
+    h = sha256(f"{lane}|{fair_type(event)}|{'false' if at is None else at}|".encode())
     h.update(event.payload)
     return h.digest()
 
 
 def _item(event, signature, body, index):
     at = event.scheduled_at_ms
-    return [event.event_id, signature.decode(), event.type, False if at is None else at,
+    return [event.event_id, signature.decode(), fair_type(event), False if at is None else at,
             index, False, body is not event.payload]
 
 
@@ -114,6 +119,13 @@ def _digests(prefix, events, uniform):
             h.update(event.payload)
             digests.append(h.digest())
     return b"".join(digests)
+
+
+def _dead_page(lane, group, limit, before):
+    params = dict(subscriber(lane, group), limit=number(limit, 1, 1000))
+    if before is not None:
+        params["before"] = [number(before.failed_at_ms, -_MAX_TIME, _MAX_TIME), _uuid(before.event_id)]
+    return params
 
 
 def _tokens(ids, compact=False):
@@ -257,6 +269,7 @@ class _Batch:
     required_groups: tuple[str, ...] | None
     shard: int
     due: float
+    keyed: bool
     events: list[Event] = field(default_factory=list)
     futures: dict[str, asyncio.Future] = field(default_factory=dict)
     size: int = 0
@@ -280,12 +293,14 @@ class Queue(Engine):
     def __init__(self, url: str, *, namespace="default", completion_grace_ms=60000,
                  compression=True, packing=True, auto_batch=True, cluster=False,
                  persistent_history=False, max_connections=32, timeout=10, connect_timeout=None,
-                 require_aof=False, ca=None):
+                 require_aof=False, ca=None, strict_fair=False):
         super().__init__(url, namespace, cluster, persistent_history, max_connections, timeout,
                          connect_timeout=connect_timeout, require_aof=require_aof, ca=ca)
         self._grace = number(completion_grace_ms, 0, 31_536_000_000)
         self._codec = Codec(flag(compression))
         self._pack, self._auto = flag(packing), flag(auto_batch)
+        # Up to 64 events of one fair_key in a publish command share a frame, unless strict_fair keeps them apart.
+        self._share_frames = self._pack and not flag(strict_fair)
         self._writers = asyncio.Semaphore(max_connections)
         self._pending = {}
         self._timer = None
@@ -333,7 +348,9 @@ class Queue(Engine):
         if self._count >= self._max_pending or self._bytes + size > self._max_bytes:
             raise BufferError("Await outstanding publishes before adding more")
         loop = asyncio.get_running_loop()
-        key = (route, ttl, event.type, event.scheduled_at_ms is None)
+        keyed = event.fair_key is not None or event.cost != 1
+        # Frames of keyed events are cut by customer, so their types and schedules can mix.
+        key = (route, ttl, None, True) if keyed else (route, ttl, event.type, event.scheduled_at_ms is None)
         if groups:
             # A rejected publish must not also reject calls with different requirements.
             key += (groups,)
@@ -348,7 +365,7 @@ class Queue(Engine):
             batch = None
         if not batch:
             due = loop.time() + self._wait
-            self._pending[key] = batch = _Batch(route, ttl, groups, shard, due)
+            self._pending[key] = batch = _Batch(route, ttl, groups, shard, due, keyed)
             if self._timer is None:
                 self._timer = loop.call_at(due, self._expire) if self._wait else loop.call_soon(self._expire)
         future = loop.create_future()
@@ -402,7 +419,7 @@ class Queue(Engine):
         limit = _MAX_SHARED if self._adaptive else self._items
         for key in keys:
             batch = self._take(key)
-            framed = self._pack and (bool(self._fanout) or len(batch.events) > 1)
+            framed = self._pack and not batch.keyed and (bool(self._fanout) or len(batch.events) > 1)
             # Separate records also need the same lane.
             target = batch.shard, None if framed else batch.lane
             request = requests.get(target)
@@ -468,7 +485,8 @@ class Queue(Engine):
 
     async def _send_batch(self, batch):
         async def send(events):
-            mask = await self._publish(batch.lane, events, batch.ttl, grouped=True, required_groups=batch.required_groups)
+            mask = await self._publish(batch.lane, events, batch.ttl, grouped=True,
+                                       required_groups=batch.required_groups, keyed=batch.keyed)
             if not isinstance(mask, list) or len(mask) != len(events):
                 raise RuntimeError("Invalid publish reply length")
             return mask
@@ -508,7 +526,7 @@ class Queue(Engine):
             required_groups = _required_groups(required_groups)
         events = tuple(events)
         ids = set()
-        size, largest = 0, 0
+        size, largest, keyed = 0, 0, False
         for event in events:
             if type(event) is not Event:
                 raise TypeError("Expected Events")
@@ -517,6 +535,8 @@ class Queue(Engine):
             size += length
             if length > largest:
                 largest = length
+            if event.fair_key is not None or event.cost != 1:
+                keyed = True
         if len(ids) != len(events):
             raise ValueError("Duplicate ID in batch")
         del ids
@@ -527,13 +547,14 @@ class Queue(Engine):
         self._count += len(events)
         self._bytes += size
         try:
-            return sum(await self._publish(lane_id(lane), events, _ttl(ttl_ms), required_groups=required_groups))
+            return sum(await self._publish(lane_id(lane), events, _ttl(ttl_ms), required_groups=required_groups,
+                                           keyed=keyed))
         finally:
             self._count -= len(events)
             self._bytes -= size
 
     async def _publish_one(self, lane, event, ttl, required_groups=None, wire=None, signature=None):
-        if self._pack and self._fanout:
+        if self._pack and self._fanout and event.fair_key is None and event.cost == 1:
             return bool((await self._publish(lane, (event,), ttl, grouped=True, required_groups=required_groups))[0])
         if wire is None:
             wire = self._codec.encode(event.payload)
@@ -544,11 +565,24 @@ class Queue(Engine):
         result = await self._publish_items(params, (event,), [_item(event, signature, wire, 1)], (wire,))
         return bool(result[0])
 
-    async def _publish(self, lane, events, ttl, *, check=False, grouped=False, required_groups=None):
+    async def _publish(self, lane, events, ttl, *, check=False, grouped=False, required_groups=None, keyed=False):
         params = {"lane": lane, "ttl": ttl, "grace": self._grace}
         # The automatic batcher already separates types and required groups.
         sections = ([_Section(lane, events[0].type, ttl, required_groups, events)] if grouped
                     else _by_type(lane, events, ttl, required_groups))
+        if keyed:
+            stored = await self._bundled(params, events, required_groups, check) if self._share_frames else None
+            if stored:
+                return [1] * len(events)
+            if stored == 0 and not check:
+                fresh = await self._publish_each(dict(params), sections, events, required_groups, True)
+                if not any(fresh):
+                    return fresh
+                if not all(fresh):
+                    added = iter(await self._publish(lane, [e for e, new in zip(events, fresh) if new], ttl, keyed=True,
+                                                     grouped=grouped, required_groups=required_groups))
+                    return [next(added) if new else 0 for new in fresh]
+            return await self._publish_each(params, sections, events, required_groups, check)
         if check:
             if len(sections) <= _MAX_ROUTES and await self._unused(params, sections):
                 return [1] * len(events)
@@ -566,6 +600,55 @@ class Queue(Engine):
                                                      grouped=grouped, required_groups=required_groups))
                     return [next(added) if new else 0 for new in fresh]
         return await self._publish_each(params, sections, events, required_groups, check)
+
+    async def _bundled(self, params, events, required_groups, check):
+        """Store each customer's events in frames of their own. Return 1 if all are new, 0 if refused, None if not tried."""
+        customers = {}
+        for event in events:
+            if event.fair_key is None:
+                return None
+            customers.setdefault((event.type, event.fair_key, event.scheduled_at_ms), []).append(event)
+        if len(customers) == len(events):
+            return None
+        frames, wires, fair, ordered, lone = [], [], [], [], []
+        for (kind, key, at), rows in customers.items():
+            names = set(required_groups or ())
+            for event in rows:
+                names.update(event.required_groups or ())
+            due, names = False if at is None else at, sorted(names) or False
+            if check:
+                fair.append((kind, key, 1, due, names))
+                continue
+            for low, high in _cuts(0, len(rows)):
+                part = rows[low:high]
+                wire = self._codec.pack(part) if len(part) > 1 else None
+                # Large raw frames would be read as a whole for a few events.
+                if wire is None or wire[9] == 2 and len(wire) > 65536 + 18:
+                    lone += [(event, due, names) for event in part]
+                    continue
+                costs = [event.cost for event in part]
+                frames.append((str(uuid4()), len(part)))
+                wires.append(wire)
+                fair.append((kind, key, costs[0] if costs.count(costs[0]) == len(costs) else costs, due, names))
+                ordered += part
+        p = dict(params, vector=len(events), unique=True, fair=fair)
+        if check:
+            return await self._run("e:pack", dict(p, validateOnly=True), b"".join([e._binary for e in events]))
+        if not frames:
+            return None
+        lane = params["lane"]
+        for event, due, names in lone:
+            wire = self._codec.encode(event.payload)
+            wires.append(wire)
+            fair.append((event.type, event.fair_key, event.cost, due, names, wire is not event.payload,
+                         urlsafe_b64encode(_digest(lane, event))[:-1].decode()))
+            ordered.append(event)
+        p["frames"] = frames
+        bodies = [b"".join([e._binary for e in ordered]), *wires]
+        if self._grace:
+            p["digestVector"] = True
+            bodies.append(b"".join([_digest(lane, event) for event in ordered]))
+        return 1 if await self._run("e:pack", p, *bodies) == 1 else 0
 
     async def _publish_each(self, params, sections, events, required_groups, check):
         homogeneous = len(sections) == 1
@@ -589,6 +672,8 @@ class Queue(Engine):
 
     async def _publish_items(self, params, events, items, bodies):
         params["items"] = items
+        if any("#" in item[2] for item in items):
+            params["fair"] = True
         # A live packed ID can lack a digest. Verify its bytes, then recheck ownership in Lua.
         verified = 0
         while True:
@@ -665,12 +750,23 @@ class Queue(Engine):
             _schedule(p, times, bodies)
         return await self._run("e:pack", p, *bodies)
 
-    async def consume_event(self, lane: int, group: str, *, scheduled=False, worker=None) -> Delivery | None:
-        rows = await self.consume_events(lane, group, scheduled=scheduled, worker=worker)
+    async def consume_event(self, lane: int, group: str, *, scheduled=False, worker=None, fair=False,
+                            max_cost=None) -> Delivery | None:
+        rows = await self.consume_events(lane, group, scheduled=scheduled, worker=worker, fair=fair, max_cost=max_cost)
         return rows[0] if rows else None
 
     async def consume_events(self, lane: int, group: str, limit=1, *,
-                             scheduled=False, worker=None) -> list[Delivery]:
+                             scheduled=False, worker=None, fair=False, max_cost=None) -> list[Delivery]:
+        """A fair read returns only events with a fair_key, the least served key first. max_cost bounds their total
+        cost, but a larger event is still delivered, alone."""
+        if flag(fair) or max_cost is not None:
+            if not fair:
+                raise ValueError("max_cost requires a fair read")
+            claim = dict(subscriber(lane, group), limit=number(limit, 1, 1000), seed=str(uuid4()), decode=True,
+                         **fair_read(max_cost))
+            if worker is not None:
+                claim["worker"] = name(worker)
+            return self._codec.rows(await self._run("e:claim", claim), limit=limit)
         _, rows = await self.turn_event_blocks(lane, group, (), limit, scheduled=scheduled, worker=worker)
         return rows
 
@@ -740,8 +836,13 @@ class Queue(Engine):
         return await self._run("e:fail", dict(subscriber(lane, group),
                                              ids=_tokens(receipts, True), reason=reason))
 
-    async def dead_letters(self, lane: int, group: str, limit=100) -> list[DeadLetter]:
-        rows = await self._run("e:dead", dict(subscriber(lane, group), limit=number(limit, 1, 1000)))
+    async def release_events(self, lane: int, group: str, receipts: Sequence[str]) -> int:
+        """Give back deliveries that were not processed. They become ready at once and use no attempt."""
+        return await self._run("e:fail", dict(subscriber(lane, group), ids=_tokens(receipts, True), reason=False))
+
+    async def dead_letters(self, lane: int, group: str, limit=100, before: DeadLetter | None = None) -> list[DeadLetter]:
+        """Newest first. Pass the last letter of a page as before to read the next one. An empty page is the end."""
+        rows = await self._run("e:dead", _dead_page(lane, group, limit, before))
         return self._codec.rows(rows, dead=True)
 
     async def redrive_events(self, lane: int, group: str, event_ids: Sequence[str]) -> int:

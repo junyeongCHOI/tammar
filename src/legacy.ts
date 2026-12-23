@@ -110,7 +110,7 @@ export class LegacyQueue extends GroupQueue {
   }
 
   protected override async commitBatch(b: Batch): Promise<boolean[]> {
-    if (b.kind === 'event') throw new TypeError('Expected a non-event batch');
+    if (b.kind === 'event' || b.kind === 'keyed') throw new TypeError('Expected a non-event batch');
     return this.publishLegacy(
       b.lane,
       b.kind === 's1' ? 'o' : b.kind === 'text' ? 't' : 'u',

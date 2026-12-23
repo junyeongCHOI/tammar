@@ -39,6 +39,38 @@ type Event struct {
 	ID, Type    string
 	Payload     []byte
 	ScheduledAt time.Time // Zero means immediate.
+	Fair        *Fair     // Key and size. nil means no key and cost 1.
+}
+
+// Fair names the customer that an event belongs to and the size charged to it and to rate limits.
+type Fair struct {
+	Key  string // 1..128 bytes of UTF-8. Only fair reads return events with a key. Empty with a Cost sets just the size.
+	Cost int    // 1..1000000. Zero means 1.
+}
+
+func (f *Fair) valid() bool {
+	return f == nil || (validName(f.Key) || f.Key == "" && f.Cost > 0) && f.Cost >= 0 && f.Cost <= 1000000
+}
+
+// sized reports that the event needs a record of its own.
+func (e *Event) sized() bool { return e.Fair != nil && (e.Fair.Key != "" || e.Fair.Cost > 1) }
+
+// kind is the stored type. It carries the key and cost. Event types cannot contain #.
+func (e *Event) kind() string {
+	if !e.sized() {
+		return e.Type
+	}
+	return e.Type + "#" + strconv.Itoa(max(1, e.Fair.Cost)) + "#" + e.Fair.Key
+}
+
+func (e *Event) splitFair() {
+	kind, rest, keyed := strings.Cut(e.Type, "#")
+	if !keyed {
+		return
+	}
+	cost, key, _ := strings.Cut(rest, "#")
+	n, _ := strconv.Atoi(cost)
+	e.Type, e.Fair = kind, &Fair{key, n}
 }
 
 func validSchedule(t time.Time) bool {
@@ -63,7 +95,7 @@ func appendSignatures(digests []byte, lane string, events []Event) []byte {
 		e := &events[i]
 		head := append(prefix[:0], lane...)
 		head = append(head, '|')
-		head = append(head, e.Type...)
+		head = append(head, e.kind()...)
 		head = append(head, '|')
 		if e.ScheduledAt.IsZero() {
 			head = append(head, "false"...)
@@ -160,7 +192,8 @@ type publication struct {
 	ids         []byte
 	order       []row // Set when the events left their input order.
 	pack, mixed bool
-	types       int // Known when packed.
+	customers   [][]int // Positions of each customer's events, if they can share frames.
+	types       int     // Known when packed.
 	digests     []byte
 	fresh       []bool // Set by a check that found both new and known events.
 	each        []terms
@@ -289,6 +322,9 @@ func (q *Client) remaining(b *publication) (*publication, []int) {
 	if part.pack {
 		part.arrange(q.fanout())
 	}
+	if b.customers != nil {
+		part.customers = byCustomer(part.events)
+	}
 	return part, positions
 }
 
@@ -327,12 +363,13 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 	// Store one-based positions; compare all 128 bits on a collision.
 	var seen [2048]uint16
 	total := 0
-	pack, mixed := n >= 2 || q.fanout(), false
+	pack, mixed, fair := n >= 2 || q.fanout(), false, n >= 2
 	if q.distributed != nil {
 		x := q.distributed.opts.Extra["compression"]
 		if x == false || x == "decode" || x == true || obj(x)["mode"] == "individual" {
-			pack = false
+			pack, fair = false, false
 		}
+		fair = fair && q.distributed.opts.Extra["strictFair"] != true
 	}
 	parsed := ids != nil
 	if parsed && len(ids) != n*16 {
@@ -372,6 +409,13 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 		if (i == 0 || e.Type != first.Type) && !validEventType(e.Type) {
 			return publication{}, errors.New("tammar: invalid event type")
 		}
+		if !e.Fair.valid() {
+			return publication{}, errors.New("tammar: invalid fair key or cost")
+		}
+		if e.sized() {
+			pack = false
+		}
+		fair = fair && e.Fair != nil && e.Fair.Key != "" && len(e.Payload) <= maxBytes-24
 		if !validSchedule(e.ScheduledAt) {
 			return publication{}, errors.New("tammar: invalid scheduled time")
 		}
@@ -381,6 +425,9 @@ func (q *Client) prepareWithIDs(events []Event, ttlMS int64, ids []byte) (public
 	batch := publication{events: events, ids: ids, pack: pack, mixed: mixed}
 	if pack {
 		batch.arrange(q.fanout())
+	}
+	if fair {
+		batch.customers = byCustomer(events)
 	}
 	return batch, nil
 }
@@ -430,13 +477,24 @@ func (q *Client) checkPrepared(ctx context.Context, lane int64, batch *publicati
 			}
 		}
 	}
+	if batch.customers != nil {
+		if accepted, err := q.publishFair(ctx, route, batch, nil, groups, true); err != nil || accepted == n {
+			return accepted, err
+		}
+	}
 	return q.publishItems(ctx, route, batch, publicationTTL(ttlMS), true, nil, groups)
 }
 
 func (q *Client) publishPrepared(ctx context.Context, lane int64, batch *publication, ttlMS int64, mask []bool, groups *publicationGroups) (int, error) {
 	n, route, ttl := len(batch.events), decimal(lane), publicationTTL(ttlMS)
-	if batch.pack && batch.fresh == nil {
-		accepted, err := q.publishPacked(ctx, route, batch, ttl, groups)
+	if (batch.pack || batch.customers != nil) && batch.fresh == nil {
+		var accepted int
+		var err error
+		if batch.pack {
+			accepted, err = q.publishPacked(ctx, route, batch, ttl, groups)
+		} else {
+			accepted, err = q.publishFair(ctx, route, batch, ttl, groups, false)
+		}
 		if err == nil && accepted == n {
 			for i := range n {
 				batch.report(mask, i, true)
@@ -445,7 +503,7 @@ func (q *Client) publishPrepared(ctx context.Context, lane int64, batch *publica
 		if err != nil || accepted >= 0 {
 			return accepted, err
 		}
-		if n > 1 {
+		if n > 1 && (batch.pack || batch.customers != nil) {
 			if accepted, err = q.publishItems(ctx, route, batch, ttl, true, nil, groups); err != nil || accepted == 0 {
 				return 0, err
 			}
@@ -478,6 +536,7 @@ func (q *Client) publishItems(ctx context.Context, route string, batch *publicat
 	// Signatures are immutable and only used for this publication's metadata.
 	width := base64.RawURLEncoding.EncodedLen(sha256.Size)
 	encoded := make([]byte, n*width)
+	p := params{"lane": route, "items": items, "ttl": ttl}
 	var bodies []string
 	if !checking {
 		bodies = make([]string, n)
@@ -491,7 +550,10 @@ func (q *Client) publishItems(ctx context.Context, route string, batch *publicat
 		if !checking {
 			wire = q.envelope(e.Payload, nil)
 		}
-		items[i] = []any{strings.ToLower(e.ID), sig, e.Type, stamp(e.ScheduledAt), i + 1, false, wire != nil}
+		items[i] = []any{strings.ToLower(e.ID), sig, e.kind(), stamp(e.ScheduledAt), i + 1, false, wire != nil}
+		if e.sized() {
+			p["fair"] = true
+		}
 		if checking {
 			continue
 		}
@@ -501,7 +563,6 @@ func (q *Client) publishItems(ctx context.Context, route string, batch *publicat
 			bodies[i] = string(e.Payload)
 		}
 	}
-	p := params{"lane": route, "items": items, "ttl": ttl}
 	for i, own := range batch.each {
 		// Slot 8 is reserved for the verified frame ID on replay.
 		items[i] = append(items[i], false, false, publicationTTL(own.ttl))
@@ -669,6 +730,147 @@ func (q *Client) publishPacked(ctx context.Context, lane string, batch *publicat
 		}
 	}
 	return 0, errReply
+}
+
+// byCustomer groups events of one key, type and due time. It returns nil if no two events can share a frame.
+func byCustomer(events []Event) [][]int {
+	type customer struct {
+		kind, key string
+		at        int64
+	}
+	found := make(map[customer]int)
+	var groups [][]int
+	for i := range events {
+		e := &events[i]
+		c := customer{e.Type, e.Fair.Key, e.due()}
+		g, ok := found[c]
+		if !ok {
+			g = len(groups)
+			found[c] = g
+			groups = append(groups, nil)
+		}
+		groups[g] = append(groups[g], i)
+	}
+	if len(groups) == len(events) {
+		return nil
+	}
+	return groups
+}
+
+// publishFair gives each customer's events frames of their own. A frame takes its turn as a whole.
+// A negative result asks for individual handling.
+func (q *Client) publishFair(ctx context.Context, lane string, batch *publication, ttl any, groups *publicationGroups, checking bool) (int, error) {
+	n := len(batch.events)
+	p := params{"lane": lane, "vector": n, "unique": true}
+	entry := func(events []Event, cost any) []any {
+		var names any = false
+		if required := groups.packed(events); len(required) != 0 {
+			names = required
+		}
+		return []any{events[0].Type, events[0].Fair.Key, cost, stamp(events[0].ScheduledAt), names}
+	}
+	pick := func(rows []int) []Event {
+		events := make([]Event, len(rows))
+		for i, row := range rows {
+			events[i] = batch.events[row]
+		}
+		return events
+	}
+	var fair [][]any
+	if checking {
+		for _, rows := range batch.customers {
+			fair = append(fair, entry(pick(rows), 1))
+		}
+		p["validateOnly"], p["fair"] = true, fair
+		m, err := q.call(ctx, "e:pack", p, valkey.BinaryString(batch.ids))
+		if err != nil {
+			return 0, err
+		}
+		if status, _ := m.AsInt64(); status != 1 {
+			return -1, nil
+		}
+		return n, nil
+	}
+	var frames [][2]any
+	var order, lone []int
+	args := make([]string, 1, n/8+3)
+	for _, rows := range batch.customers {
+		events := pick(rows)
+		for start := 0; start < len(rows); {
+			size := min(len(rows)-start, 64)
+			if len(rows)-start == 65 {
+				size = 63
+			}
+			var wire []byte
+			if size > 1 {
+				wire, size = q.encodeFrame(events[start : start+size])
+			}
+			part := events[start : start+size]
+			// Large raw frames would be read as a whole for a few events.
+			if size == 1 || wire[9] == 2 && len(wire) > 65536+18 {
+				lone = append(lone, rows[start:start+size]...)
+				start += size
+				continue
+			}
+			list, same := make([]int, size), true
+			for i := range part {
+				list[i] = max(1, part[i].Fair.Cost)
+				same = same && list[i] == list[0]
+			}
+			var cost any = list
+			if same {
+				cost = list[0]
+			}
+			frames = append(frames, [2]any{uuid.NewString(), size})
+			fair = append(fair, entry(part, cost))
+			args = append(args, valkey.BinaryString(wire))
+			order = append(order, rows[start:start+size]...)
+			start += size
+		}
+	}
+	if len(frames) == 0 {
+		batch.customers = nil
+		return -1, nil
+	}
+	digests := batch.sign(lane)
+	for _, i := range lone {
+		e := batch.events[i : i+1]
+		wire := q.envelope(e[0].Payload, nil)
+		sig := base64.RawURLEncoding.EncodeToString(digests[i*sha256.Size : (i+1)*sha256.Size])
+		fair = append(fair, append(entry(e, max(1, e[0].Fair.Cost)), wire != nil, sig))
+		if wire == nil {
+			wire = e[0].Payload
+		}
+		args = append(args, string(wire))
+	}
+	order = append(order, lone...)
+	ids := make([]byte, 0, len(batch.ids))
+	for _, i := range order {
+		ids = append(ids, batch.ids[16*i:16*i+16]...)
+	}
+	args[0] = valkey.BinaryString(ids)
+	p["ttl"], p["frames"], p["fair"] = ttl, frames, fair
+	if q.grace > 0 {
+		p["digestVector"] = true
+		ordered := make([]byte, 0, len(digests))
+		for _, i := range order {
+			ordered = append(ordered, digests[i*sha256.Size:(i+1)*sha256.Size]...)
+		}
+		args = append(args, valkey.BinaryString(ordered))
+	}
+	m, err := q.call(ctx, "e:pack", p, args...)
+	if err != nil {
+		return 0, err
+	}
+	if m.IsArray() {
+		return -1, nil
+	}
+	if status, err := m.AsInt64(); err != nil || status != 0 && status != 1 {
+		return 0, errReply
+	} else if status == 0 {
+		return -1, nil
+	}
+	return n, nil
 }
 
 // Each word holds an 18-bit time delta and a 6-bit source index.

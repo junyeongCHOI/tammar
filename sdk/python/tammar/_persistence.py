@@ -17,7 +17,7 @@ import orjson
 
 from ._archive import _LIMIT, _bounded, _decode, _status
 from ._codec import _ARRAY, _U32, Codec, _uuids
-from ._protocol import UUID, number
+from ._protocol import FAIR, UUID, number
 
 _MIB = 1 << 20
 _OBJECT_BYTES = 8 * _MIB
@@ -27,7 +27,8 @@ _SIZE = Struct(">I")
 _PROGRESS = ("persist:restoring",)
 _NONE = -1
 _LOST = object()
-_BASE = re.compile(r"\d+\|[01]\|")
+# Each fair key orders its own members, so it is part of their base.
+_BASE = re.compile(r"\d+\|(?:[013]\||2\|[^\x01]*\x01)")
 _NON_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 _DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -47,7 +48,14 @@ def _base36(n):
 def _base(member):
     first = member.find(b"|")
     second = member.find(b"|", first + 1) if first >= 0 else -1
-    return member[:second + 1] if second >= 0 else member
+    if second < 0:
+        return member
+    return member[:(member.find(1, second) if member[first + 1] == 50 else second) + 1]
+
+
+def _wire(key):
+    """Cursors hold member bytes as latin-1, which keeps the server's order. Parameters are UTF-8."""
+    return key if key.isascii() else key.encode("latin-1").decode()
 
 
 def _params(**values):
@@ -574,7 +582,7 @@ async def forget_pages(q, shard, lane, name):
     """Drop the receipts of archived pages. The pages stay in the archive."""
     pid = f"p:{lane}:{name}"
     await q._local(shard, "p:pages", dict(shard=shard, id=pid, forget=True),
-                   indexes=("archived:" + pid, "restoring:" + pid, "restores"))
+                   indexes=("archived:" + pid, "restoring:" + pid, "restores", *FAIR))
 
 
 async def restore_pages(q, read, shard, lane, name, start):
@@ -804,7 +812,10 @@ class _Shard:
         bases = [base.decode("latin-1") for base, at in self.dues.items() if at <= now]
         draft, i = _Draft(), 0
         while i < len(bases):
-            batch = [[b, draft.cursors.get(b) or self.cursors.get(b) or False] for b in bases[i:i + 256]]
+            batch = []
+            for b in bases[i:i + 256]:
+                cursor = draft.cursors.get(b) or self.cursors.get(b)
+                batch.append([_wire(b), cursor and _wire(cursor) or False])
             done = await self._page(draft, bases=batch, read=True, limit=4096)
             if done is _LOST:
                 return
@@ -822,9 +833,10 @@ class _Shard:
         draft = _Draft()
         while True:
             stop = min(len(ordered), at + 512)
-            reply = await self._page(draft, cursors={b: self.cursors[b] for b in ordered[at:stop]}, read=True,
-                                     upto=ordered[stop - 1] if stop < len(ordered) else None, limit=4096, steps=1024,
-                                     **{"from": position})
+            reply = await self._page(draft, read=True,
+                                     cursors={_wire(b): _wire(self.cursors[b]) for b in ordered[at:stop]},
+                                     upto=_wire(ordered[stop - 1]) if stop < len(ordered) else None, limit=4096, steps=1024,
+                                     **{"from": _wire(position)})
             if reply is _LOST:
                 return
             if draft.bytes >= _OBJECT_BYTES:
@@ -902,7 +914,7 @@ class _Shard:
         table, cursors, live, stray, position, draft = {}, {}, set(), [], "", _Draft()
         while True:
             reply = await self._run("p:scan", token=self.token, epoch=self.epoch, age=self.s["age"], ttl=self.s["ttl"],
-                                    limit=8192, steps=2048, entries=1, **{"from": position})
+                                    limit=8192, steps=2048, entries=1, **{"from": _wire(position)})
             if reply[0] == -1:
                 return self._reset()
             after, members, _, _, dues = reply
@@ -914,7 +926,7 @@ class _Shard:
                     table[mark] = n
                     live.add(n)
                 else:
-                    stray.append(member.decode("latin-1"))
+                    stray.append(member.decode())
                 cursors[_base(member).decode("latin-1")] = member.decode("latin-1")
             if len(stray) >= 1024 or after is None:
                 # Strays share objects up to the size limit.

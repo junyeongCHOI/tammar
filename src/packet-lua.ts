@@ -10,7 +10,7 @@ local function newPacket(dest,seq,frame,ix,first,keys,batch)
     if ttl==nil then ttl=p.ttl end
     local id='@'..frame[1]
     local due=p.at or now
-    local f={n=n,lane=p.lane,bin=rawIds,kind=p.kind,body=id,at=p.at,
+    local f={n=n,lane=p.lane,bin=rawIds,kind=p.kind,body=id,at=p.at,fair=p.member,
         separate=p.separate,enc=not p.separate or p.enc,seq=seq,refs=#dest,groups=batch.groups,grace=p.grace}
     local scheduled=not p.immediateFrames or ix>p.immediateFrames
     -- A grouped write can include an immediate-only route alongside a schedule vector.
@@ -89,7 +89,7 @@ local function newPacket(dest,seq,frame,ix,first,keys,batch)
         end
         local offset=#ready
         for i,gid in ipairs(dest) do
-            ready[offset+2*i-1]=0; ready[offset+2*i]=packetReady(f,gid)
+            ready[offset+2*i-1]=0; ready[offset+2*i]=f.fair and eventState.queued(f,gid) or packetReady(f,gid)
             if f.ex and (i==1 or not f.clock) then
                 local j=#timers
                 timers[j+1]=f.ex; timers[j+2]=row(gid,id)
@@ -119,10 +119,52 @@ local function newPacket(dest,seq,frame,ix,first,keys,batch)
     fields[#fields+1]=packetBytes(f,batch.initial)
     return ready,f.ex
 end
+-- A keyed batch holds one frame per customer and type, then the lone events with records of their own.
+local function addFair(batch,serial,keys)
+    local first,extra,shared=1,0,{}
+    local function order() return serial..string.format('%04d',first) end
+    for i,x in ipairs(p.fair) do
+        local dest,frame=x.dest,p.frames[i]
+        if frame then
+            p.kind,p.member,p.at=x[1],{k=x[2],c=x[3]},x[4]
+            batch.groups=x.groups
+            batch.initial=rawIds and x.initial
+            if not x[4] then
+                for _,gid in ipairs(dest) do eventState.fair.note(gid,x[2]) end
+            end
+            local _,expiry=newPacket(dest,order(),frame,i,first,keys,batch)
+            local delta=(frame[2]-1)*#dest
+            extra=extra+delta
+            if expiry then batch.timerExtra=batch.timerExtra+delta end
+            first=first+frame[2]
+        else
+            local id=textId(string.sub(ARGV[3],16*first-15,16*first))
+            local due=x[4] or now
+            local ex=p.ttl and due+p.ttl or false
+            local kind=x[1]..'#'..x[3]..'#'..x[2]
+            if #dest>1 then
+                shared[#shared+1]={id,x[7],{kind=kind,at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[6]},dest,due,order()}
+            else
+                local fields,ready,timers=batch.fields,batch.ready,batch.timers
+                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},due,ex,order())
+                fields[#fields+1]=keys[first]; fields[#fields+1]=record
+                ready[#ready+1]=0; ready[#ready+1]=entry
+                if ex then timers[#timers+1]=ex; timers[#timers+1]=row(dest[1],id) end
+            end
+            batch.bodies[#batch.bodies+1]=id
+            batch.bodies[#batch.bodies+1]=body(i)
+            first=first+1
+        end
+    end
+    p.member=nil
+    return extra,shared
+end
 local function addPackets(dest,serial,keys,guard)
     local first,ix,extra=1,1,0
     local batch={fields={},ready={},timers={},bodies={},timerExtra=0}
-    for k=1,p.routes and #p.routes or 1 do
+    local shared
+    if p.fair then extra,shared=addFair(batch,serial,keys) end
+    for k=1,p.fair and 0 or p.routes and #p.routes or 1 do
         local finish,repeatRoute=#p.frames
         if p.routes then
             local r=p.routes[k]
@@ -155,7 +197,10 @@ local function addPackets(dest,serial,keys,guard)
     flushArgs('HSET',B,batch.bodies)
     flushArgs('ZADD',R,batch.ready)
     flushArgs('ZADD',T,batch.timers)
-    if A and p.routes then
+    if p.fair then
+        for _,x in ipairs(shared) do eventState.share(unpack(x)) end
+        eventState.fair.join()
+    elseif A and p.routes then
         local start,hints=0,{}
         for _,r in ipairs(p.routes) do
             if r[4]>start then
@@ -420,7 +465,7 @@ if op=='e:claim' or op=='e:joint' or op=='e:pages' or op=='e:dispatch' then
     end
     -- A whole due frame can reuse its immutable reply. Other records follow lease().
     local workerField
-    function packedLease(v,entry,key,ids,policies,index,remaining,limit,batch,receipt)
+    function packedLease(v,entry,key,ids,policies,index,remaining,limit,batch,receipt,order)
         local sub,byte,locate,match=string.sub,string.byte,string.find,string.match
         local solo=receipt or op=='e:pages' or (p.coalesced and #ids==1)
         local gid=receipt and ids or ids[1]
@@ -446,7 +491,7 @@ if op=='e:claim' or op=='e:joint' or op=='e:pages' or op=='e:dispatch' then
         local last=first and locate(v,',\t',first+2,true)
         local split=last and locate(v,groupStart,last+2,true)
         if not split then return end
-        local order=sub(entry,#gid+4,-39)
+        order=order or sub(entry,#gid+4,-39)
         local stamp='"body":"'..key..'","order":"'..order..'"'
         if sub(v,off,off+#stamp-1)~=stamp then return end
         if marker==33 then
@@ -525,6 +570,7 @@ local function packetId(f,i)
     return string.sub(f.ids,36*i-35,36*i)
 end
 local function packetReady(f,gid)
+    if f.fair then return eventState.frameEntry(f,gid,0) end
     return prefix(gid,f.at)..f.order..':'..f.body
 end
 if writing then
@@ -640,7 +686,7 @@ local function replay(old,keys)
                 if frames>64 then return 0 end
                 local key=call('HGET',S,parentPrefix..ref)
                 local f=key and get('P:'..key)
-                if not f or not f.bin or f.ref~=ref or f.lane~=route[1] or f.kind~=route[2] then return 0 end
+                if not f or not f.bin or f.ref~=ref or f.lane~=route[1] or f.kind~=route[2] or f.fair then return 0 end
                 local data=call('HGET',B,key)
                 if not data then return 0 end
                 bytes=bytes+bodySize(data,true)
@@ -703,12 +749,12 @@ end
 local function atHead(f,gid,key)
     local v=f.groups[gid]
     if f.sparse then return v and v.key==key end
-    return v=='r' and packetReady(f,gid)==key
+    return v=='r' and (packetReady(f,gid)==key or (f.fair and eventState.queued(f,gid)==key))
 end
 local bulkBodies
 local function packetRow(f,root,due,first,n,data)
     local source
-    local meta={bin=f.bin,kind=f.kind,at=f.at,ex=f.ex,root=root,due=due,
+    local meta={bin=f.bin,kind=f.kind,fair=f.fair,at=f.at,ex=f.ex,root=root,due=due,
         separate=f.separate,enc=f.enc,first=first,count=n,map=f.map,times=f.times,ttl=f.ttl}
     if op=='e:claim' and n and n<f.n and not f.separate and f.bytes then
         local frame=prefix(f.lane,f.at)..'r'..(p.shardIndex or 0)..f.body..f.seq
@@ -807,7 +853,7 @@ local function claimPacket(f,gid,g,root,out,batch)
 end
 local function retain(f)
     f.untilMs=now+f.grace
-    f.kind=nil; f.ex=nil; f.at=nil; f.order=nil; f.seq=nil; f.due=nil
+    f.kind=nil; f.fair=nil; f.ex=nil; f.at=nil; f.order=nil; f.seq=nil; f.due=nil
     f.schedule=nil; f.times=nil; f.map=nil; f.latest=nil; f.ttl=nil
 end
 -- Reuse the committed lease on this subscriber's next read within the same script.

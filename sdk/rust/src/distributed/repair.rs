@@ -36,7 +36,6 @@ fn shared(field: &[u8]) -> bool {
     field.strip_prefix(b"#").is_none_or(|name| {
         name.starts_with(b"publishEpoch")
             || name.starts_with(b"policy")
-            || name.starts_with(b"fair")
             || name.starts_with(b"retention:")
     })
 }
@@ -218,7 +217,7 @@ impl Links<'_> {
             let mut value: Value = serde_json::from_slice(raw)?;
             let q = value.as_object_mut().ok_or(INVALID)?;
             // The lost shard may have spent its share of this window. Leave it nothing until it borrows or a new window starts.
-            for key in ["exhausted", "growth", "jointMax"] {
+            for key in ["exhausted", "drained", "growth", "jointMax"] {
                 q.remove(key);
             }
             if q.contains_key("used") {
@@ -230,10 +229,7 @@ impl Links<'_> {
                 q.insert("start".into(), json!(now - now % width));
                 q.insert("credit".into(), json!("0"));
             }
-            if q.contains_key("fairBase") {
-                let shard = q["fairShard"].as_u64().ok_or(INVALID)? as usize;
-                q.insert("fairShard".into(), json!((shard + to + size - from) % size));
-            } else if let Some(capacity) = capacity {
+            if let Some(capacity) = capacity {
                 let offset = match name {
                     Some(name) if t.rotated() => {
                         let hash = Sha1::digest(name);

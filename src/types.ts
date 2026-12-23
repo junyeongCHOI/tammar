@@ -1,5 +1,6 @@
+import type { WorkerPoolOptions } from './workers.js';
 import type { Block, ScheduledBlock } from './arrays.js';
-import type { ConsumeEventOptions } from './events.js';
+import type { ConsumeEventOptions, FairReadOptions } from './events.js';
 export interface Ticket {
   readonly eventId: string;
   readonly receipt: string;
@@ -78,7 +79,14 @@ export function ttl(ms?: number): number | null {
   return ms;
 }
 
-export interface ProcessEventsOptions extends ConsumeEventOptions {
+export interface EventWorkerOptions extends WorkerPoolOptions, ProcessEventsOptions {
+  /** Most deliveries held by the whole pool. Unlimited by default. */
+  readonly maxInFlight?: number;
+  /** Receives every error of a poll. The pool goes on unless this throws. Defaults to onIdleError. */
+  readonly onError?: (error: Error) => void | PromiseLike<void>;
+}
+
+export interface ProcessEventsOptions extends ConsumeEventOptions, FairReadOptions {
   /** Maximum number of committed deliveries claimed by this call. */
   readonly limit?: number;
   /** Maximum handlers running in parallel within this batch. */

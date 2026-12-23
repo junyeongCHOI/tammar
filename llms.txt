@@ -4,7 +4,7 @@
 
 ## How delivery works
 
-Create subscriptions before publishing. Workers in the same group divide the work. Each matching group gets a separate delivery of one stored payload. Groups manage their own acknowledgments, retries and dead letters. Rate limits apply when a worker claims a job. Poll scheduled jobs separately from immediate jobs.
+Create subscriptions before publishing. Workers in the same group divide the work. Each matching group gets a separate delivery of one stored payload. Groups manage their own acknowledgments, retries and dead letters. Rate limits apply when a worker claims a job and count its `cost`, 1 by default. Poll scheduled jobs separately from immediate jobs.
 
 Use [requiredGroups](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md#required-consumer-groups) to reject publication if a named group is absent or its filters do not match. All five SDKs support the check for single events and batches. Workers can start later.
 
@@ -25,7 +25,7 @@ Use the original UUID and identical content for publish retries. By default, Tam
 - [Architecture](https://github.com/junyeongCHOI/tammar#architecture)
 - [Configuration, scheduling and workers](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md)
 - [Delivery guarantees and recovery](https://github.com/junyeongCHOI/tammar/blob/main/docs/reliability.md)
-- [Shared rate limits](https://github.com/junyeongCHOI/tammar/blob/main/docs/fairness.md)
+- [Fair consumption by customer key](https://github.com/junyeongCHOI/tammar/blob/main/docs/fairness.md)
 - [S3 archive policies](https://github.com/junyeongCHOI/tammar/blob/main/docs/archive.md)
 - [Saving waiting jobs to S3](https://github.com/junyeongCHOI/tammar/blob/main/docs/guide.md#saving-waiting-jobs-to-s3)
 - [Amazon ElastiCache Serverless for Valkey](https://github.com/junyeongCHOI/tammar/blob/main/docs/elasticache.md)

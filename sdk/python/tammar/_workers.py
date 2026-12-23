@@ -28,12 +28,44 @@ async def _settled(job):
         raise
 
 
-async def process(queue, lane, group, handler, limit, concurrency, options):
+class Seats:
+    """Deliveries that a pool may still claim."""
+    def __init__(self, free):
+        self.free = free
+        self.freed = asyncio.Event()
+
+    def give(self, count):
+        if count:
+            self.free += count
+            self.freed.set()
+
+
+async def process(queue, lane, group, handler, limit, concurrency, options, on_error=None, seats=None):
+    if seats is None:
+        return await _process(queue, lane, group, handler, limit, concurrency, options, on_error)
+    # Reserve before the claim, then keep only what it returned.
+    held = min(limit, seats.free)
+    seats.free -= held
+
+    def claimed(count):
+        nonlocal held
+        seats.give(held - count)
+        held = count
+
+    try:
+        return await _process(queue, lane, group, handler, held, concurrency, options, on_error, claimed)
+    finally:
+        seats.give(held)
+
+
+async def _process(queue, lane, group, handler, limit, concurrency, options, on_error=None, claimed=None):
     number(limit, 1, 1000)
     number(concurrency, 1, 1000)
     if not callable(handler):
         raise TypeError("Expected an event handler")
     rows, clock = await queue._claim(lane, group, limit, timed=True, **options)
+    if claimed:
+        claimed(len(rows))
     if not rows:
         return 0
     loop = asyncio.get_running_loop()
@@ -106,11 +138,16 @@ async def process(queue, lane, group, handler, limit, concurrency, options):
         timer.cancel()
         await _settled(finish())
     if errors:
-        raise RuntimeError(f"Batch processing failed with {len(errors)} error(s)") from errors[0]
+        failure = RuntimeError(f"Batch processing failed with {len(errors)} error(s)")
+        failure.__cause__ = errors[0]
+        if on_error is None:
+            raise failure
+        await _call(on_error, failure)
     return len(rows)
 
 
-async def poll(queue, callback, stop, controller, interval_ms, idle_ms, max_idle_ms, read_load, on_sample):
+async def poll(queue, callback, stop, controller, interval_ms, idle_ms, max_idle_ms, read_load, on_sample,
+               on_error=None, seats=None):
     for value in (interval_ms, idle_ms, max_idle_ms):
         number(value, 1, 2147483647)
     if any(fn is not None and not callable(fn) for fn in (read_load, on_sample)):
@@ -127,7 +164,15 @@ async def poll(queue, callback, stop, controller, interval_ms, idle_ms, max_idle
     async def once():
         nonlocal polls, hits, completed, latency, wait
         before = loop.time()
-        count = await callback()
+        try:
+            count = await callback()
+        except (TypeError, ValueError):
+            raise  # Invalid arguments fail every poll.
+        except Exception as error:
+            if on_error is None or queue._stop.is_set():
+                raise
+            await _call(on_error, error)
+            count = 0
         polls += 1
         if count:
             hits += 1
@@ -145,11 +190,24 @@ async def poll(queue, callback, stop, controller, interval_ms, idle_ms, max_idle
 
     try:
         while not queue._stop.is_set() and not (stop and stop.is_set()):
-            while len(running) < width:
+            while len(running) < width and (seats is None or seats.free > 0):
                 running.add(asyncio.create_task(once()))
+                if seats:
+                    # Let the poll reserve its deliveries.
+                    await asyncio.sleep(0)
+            waiting = running | signals
+            if seats:
+                seats.freed.clear()
+                waiting.add(freed := asyncio.create_task(seats.freed.wait()))
             delay = max(0, started + interval_ms / 1000 - loop.time())
-            done, _ = await asyncio.wait(running | signals, timeout=delay,
-                                         return_when=asyncio.FIRST_COMPLETED)
+            try:
+                done, _ = await asyncio.wait(waiting, timeout=delay,
+                                             return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if seats:
+                    freed.cancel()
+            if seats:
+                done.discard(freed)
             if done & signals:
                 break
             for task in done:

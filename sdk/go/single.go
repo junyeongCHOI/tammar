@@ -46,7 +46,7 @@ func (c *Client) compact(ctx context.Context, op, route, a, b, d string) (messag
 }
 
 func (q *DistributedClient) offer(ctx context.Context, l int64, e Event, ttl int64) (int, error) {
-	if !q.fast() || q.nodes[0].grace != 0 || ttl >= 1e12 {
+	if e.sized() || !q.fast() || q.nodes[0].grace != 0 || ttl >= 1e12 {
 		return -1, nil
 	}
 	if len(e.ID) != 36 || uuid.Validate(e.ID) != nil || !validEventType(e.Type) || len(e.Payload) > q.nodes[0].bodyLimit() || ttl < 0 {

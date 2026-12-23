@@ -38,7 +38,7 @@ type Revision = NonNullable<Awaited<ReturnType<Engine['revision']>>>;
 
 // These fields let the copy continue the donor's unfinished revision.
 const revision = ['#gate', '#done', '#applied', '#reply', '#snapshot'];
-const shared = /^(?:[^#]|#(?:publishEpoch|policy|fair|retention:)|$)/;
+const shared = /^(?:[^#]|#(?:publishEpoch|policy|retention:)|$)/;
 
 /** Give every lost shard the configuration of a surviving shard. A namespace without any starts empty. */
 export async function repairShards(nodes: Engine[], revisions: (Revision | undefined)[], layout: string, rotate: boolean) {
@@ -64,14 +64,14 @@ export async function repairShards(nodes: Engine[], revisions: (Revision | undef
     const token = randomUUID();
     for (;;) {
       const reply = donor < 0 ? await node.configuration('create', token, '#gate', layout)
-        : await copy(nodes[donor], node, donor, index, nodes.length, rotate, token, layout, index ? [] : primary);
+        : await copy(nodes[donor], node, index, nodes.length, rotate, token, layout, index ? [] : primary);
       if (reply === 1) return;
       await wait(50);
     }
   }));
 }
 
-async function copy(source: Engine, target: Engine, from: number, to: number, size: number, rotate: boolean,
+async function copy(source: Engine, target: Engine, to: number, size: number, rotate: boolean,
   token: string, layout: string, extra: string[]) {
   const locked = await target.configuration('lock', token);
   if (locked !== 2) return locked;
@@ -83,6 +83,7 @@ async function copy(source: Engine, target: Engine, from: number, to: number, si
     const q = JSON.parse(raw.toString());
     // The lost shard may have spent its share of this window. Leave it nothing until it borrows or a new window starts.
     delete q.exhausted;
+    delete q.drained;
     delete q.growth;
     delete q.jointMax;
     if (q.used !== undefined) q.used = '0';
@@ -90,8 +91,7 @@ async function copy(source: Engine, target: Engine, from: number, to: number, si
       q.start = now - now % (q.seconds * 1000);
       q.credit = '0';
     }
-    if (q.fairBase !== undefined) q.fairShard = (q.fairShard + to - from + size) % size;
-    else if (q.capacity) q.slice = String(share(BigInt(q.capacity), size, to, rotate && name ? origin(name, size) : 0));
+    if (q.capacity) q.slice = String(share(BigInt(q.capacity), size, to, rotate && name ? origin(name, size) : 0));
     return Buffer.from(JSON.stringify(q));
   };
   const state = new Map<string, string | Buffer>();

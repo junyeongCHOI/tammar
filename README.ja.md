@@ -51,12 +51,13 @@ Node.js と Bun の `Queue` で使う主なメソッドと設定です。例の 
 | [単件・一括登録](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 一度に最大1,000件を登録できます。一括登録では新規登録数を返します。 |
 | [必須の購読グループ](docs/guide.md#required-consumer-groups) | `requiredGroups` | 指定したグループが未登録の場合やフィルターが一致しない場合は、単件・一括ともに登録を拒否します。ワーカーは後から起動できます。 |
 | [予約実行](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 時刻を `Date` で指定し、即時ジョブとは別に取得します。有効期間は予約時刻から始まります。 |
-| [自動処理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` は1回分を処理し、`runEventWorkers` は取得を続けます。どちらも成功時に完了を通知します。 |
+| [自動処理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` は1回分を処理し、`runEventWorkers` は取得を続けます。処理が失敗しても止まらず、`maxInFlight` で同時に保持する件数を制限できます。どちらも成功時に完了を通知します。 |
 | [手動処理](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 受信ごとに発行される `receipt` で成功または失敗を通知します。 |
 | [連続処理](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | 前回の完了通知と次のジョブまたはブロックの取得を1回の呼び出しで行います。 |
 | [複数購読の一括取得](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | 同じ本文を一度だけ読み、完了は購読ごとに管理します。 |
 | [再試行](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | 自動再試行は既定で0回です。最終的に失敗したジョブは有効期限内なら ID で再投入できます。 |
-| [レート制限](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 購読ごとに取得件数を制限するか、複数のキューで上限を共有します。 |
+| [レート制限](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 購読ごとに取得量を制限するか、複数のキューで上限を共有します。ジョブごとの大きさ（`cost`）でも数えます。 |
+| [公平な取得](docs/fairness.md) | `fairKey`, `cost`, `{ fair: true }` | 1人の顧客のジョブが溜まっても、顧客ごとに順番に処理します。ジョブの大きさに応じて配分し、顧客の事前登録は不要です。 |
 | [一時停止と再開](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | 新たな取得を止めても、受信済みのジョブは完了できます。 |
 | [分散処理](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | ジョブを複数のシャードに分散し、ワーカーの担当シャードを確認します。 |
 | [S3 アーカイブ](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | `S3ArchiveSink` で停止中のジョブを保管し、再開時に `{ restore: true }` で復元します。 |

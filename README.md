@@ -51,12 +51,13 @@ These are the main methods and options for `Queue` in Node.js and Bun. A `lane` 
 | [Publishing](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | Send one job or up to 1,000 at once. A batch returns the number of new jobs. |
 | [Required subscribers](docs/guide.md#required-consumer-groups) | `requiredGroups` | Reject a single job or batch if a listed group is missing or its filters exclude the job. Workers can start later. |
 | [Scheduling](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | Set a `Date` and poll due jobs separately. Their lifetime starts at the scheduled time. |
-| [Automatic processing](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` handles one batch. `runEventWorkers` keeps polling. Both acknowledge successes. |
+| [Automatic processing](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` handles one batch. `runEventWorkers` keeps polling, even after a handler fails, within `maxInFlight`. Both acknowledge successes. |
 | [Manual processing](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | Report success or failure using the `receipt` for each delivery attempt. |
 | [Combined calls](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | Acknowledge previous work and fetch the next job or batch in one call. |
 | [Joint delivery](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | One worker reads a shared payload for several subscriptions. Each keeps its own receipt. |
-| [Retries](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | Set the retry limit (default 0). Inspect failed jobs and requeue eligible ones by event ID. |
-| [Rate limits](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | Limit claims for one subscription or share a limit across linked queues. |
+| [Retries](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | Set the retry limit (default 0). Page through all failed jobs and requeue eligible ones by event ID. |
+| [Rate limits](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | Limit claims for one subscription or share a limit across linked queues, by count or by each job's `cost`. |
+| [Fair consumption](docs/fairness.md) | `fairKey`, `cost`, `{ fair: true }` | Customers take turns by the size of their jobs, however much one of them has queued. Keys need no registration. |
 | [Pause and resume](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | Stop new claims for a subscription while allowing in-flight jobs to finish. |
 | [Worker assignment](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | Distribute jobs across shards and check which shards this worker polls. |
 | [S3 archiving](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | With `S3ArchiveSink`, archive paused jobs and restore them on resume with `{ restore: true }`. |

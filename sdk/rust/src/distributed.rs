@@ -44,6 +44,7 @@ enum Settlement<'a> {
     // Plain ACKs accept replays during grace. A turn must only count new ACKs.
     Turn,
     Fail(&'a str),
+    Release,
     /// A reason, and the receipts that failed for another one.
     Failures(&'a str, &'a HashMap<Uuid, String>),
 }
@@ -91,6 +92,10 @@ pub struct ReadOptions<'a> {
     pub scheduled: bool,
     pub worker: Option<&'a str>,
     pub read_shard: Option<u8>,
+    /// Read only events with a fair key, the least served key first. This ignores `scheduled`.
+    pub fair: bool,
+    /// Bounds the total cost of a fair read. A larger event is still delivered, alone.
+    pub max_cost: Option<u64>,
 }
 
 impl ReadOptions<'_> {
@@ -101,6 +106,12 @@ impl ReadOptions<'_> {
         }
         if let Some(shard) = self.read_shard {
             options["readShard"] = json!(shard)
+        }
+        if self.fair {
+            options["fair"] = json!(true)
+        }
+        if let Some(cost) = self.max_cost {
+            options["maxCost"] = json!(cost)
         }
         options
     }
@@ -525,7 +536,7 @@ impl DistributedQueue {
             }
         };
         let shard = owner(event.id, self.n());
-        if added && self.n() > 1 {
+        if added && self.n() > 1 && !event.sized() {
             let hint = ((shard + 1) << 1) | usize::from(event.scheduled_at_ms.is_some());
             self.0.recent_write.store(hint, Ordering::Relaxed);
         }
@@ -591,6 +602,7 @@ impl DistributedQueue {
                 || e.payload.len() > self.0.auto.max_frame
                 || e.scheduled_at_ms.is_some_and(|t| t.unsigned_abs() > MAX_MS)
                 || (e.kind != kind && !check_kind(e.kind))
+                || !e.check_fair()
                 || !seen.insert(e.id)
             {
                 return Err("Invalid batch or duplicate ID".into());
@@ -656,10 +668,13 @@ impl DistributedQueue {
     ) -> Result<(Vec<Delivery>, i64)> {
         check_name(group)?;
         limit(n)?;
+        if read.max_cost.is_some() && !read.fair {
+            return Err("max_cost requires a fair read".into());
+        }
         self.check_lease()?;
         let order = self.poll_order(
             read.read_shard,
-            (n == 1 && !timed).then_some(read.scheduled),
+            (n == 1 && !timed && !read.fair).then_some(read.scheduled),
         )?;
         let route = single::route(lane, read, &[group]);
         let found = self.poll(&order, 0, &route, |shard| {
@@ -678,7 +693,7 @@ impl DistributedQueue {
         timed: bool,
     ) -> Result<Option<(Vec<Delivery>, i64)>> {
         let mut node = self.node(shard)?;
-        let claim = if !timed && n == 1 && self.fast() {
+        let claim = if !timed && n == 1 && !read.fair && self.fast() {
             self.claim_single(&mut node, lane, group, read, None)?
         } else {
             let mut p = claim_params(&node, lane, group, n, read)?;
@@ -726,6 +741,10 @@ impl DistributedQueue {
                 }
                 Settlement::Fail(s) => {
                     p["reason"] = json!(s);
+                    "e:fail"
+                }
+                Settlement::Release => {
+                    p["reason"] = json!(false);
                     "e:fail"
                 }
                 Settlement::Failures(first, others) => {
@@ -786,27 +805,37 @@ impl DistributedQueue {
             Settlement::Fail(reason),
         )
     }
-    fn dead(&self, lane: i64, group: &str, n: usize) -> Result<Vec<DeadLetter>> {
+    /// Give back deliveries that were not processed. They become ready at once and use no attempt.
+    pub fn release_events(&self, lane: i64, group: &str, rows: &[Delivery]) -> Result<usize> {
+        let receipts = rows.iter().map(|r| r.receipt);
+        self.settle(lane, group, receipts, Settlement::Release)
+    }
+    fn dead(
+        &self,
+        lane: i64,
+        group: &str,
+        n: usize,
+        before: Option<(i64, Uuid)>,
+    ) -> Result<Vec<DeadLetter>> {
+        let params = read::dead_params(lane, group, n, before)?;
         if self.n() == 1 {
-            return self.node(0)?.dead_letters(lane, group, n);
+            return self.node(0)?.dead_page(params);
         }
-        check_name(group)?;
-        limit(n)?;
-        let params = json!({"lane":lane.to_string(),"name":group,"limit":n});
         // Merge lightweight headers first so the byte budget spans all shards.
-        let mut newest: Vec<(i64, usize, String, usize)> = Vec::new();
+        let mut newest: Vec<(String, usize, usize)> = Vec::new();
         for i in 0..self.n() {
             let mut peek = params.clone();
             peek["peek"] = json!(true);
             let head = bytes(self.node(i)?.call("e:dead", peek, &[])?)?;
             let rows: Vec<(String, i64, usize)> = serde_json::from_slice(&head)?;
-            newest.extend(rows.into_iter().map(|(key, at, size)| (at, i, key, size)));
-            newest.sort_by_key(|row| std::cmp::Reverse(row.0));
+            newest.extend(rows.into_iter().map(|(key, _, size)| (key, i, size)));
+            // The index order, so that the last letter of a page continues every shard.
+            newest.sort_unstable_by(|a, b| b.cmp(a));
             newest.truncate(n);
         }
         let mut remaining = MAX_BATCH;
         let mut pages = vec![(Vec::new(), 0); self.n()];
-        for (k, (_, i, key, size)) in newest.into_iter().enumerate() {
+        for (k, (key, i, size)) in newest.into_iter().enumerate() {
             if size > remaining && k > 0 {
                 break;
             }
@@ -823,7 +852,7 @@ impl DistributedQueue {
                 all.extend(self.node(i)?.dead_page(page)?);
             }
         }
-        all.sort_by_key(|v| std::cmp::Reverse(v.failed_at_ms));
+        all.sort_by_key(|v| std::cmp::Reverse((v.failed_at_ms, v.id)));
         Ok(all)
     }
     fn call(&self, op: &str, args: Value) -> Result<Value> {
@@ -839,7 +868,7 @@ impl DistributedQueue {
 }
 mod commands;
 mod handlers;
-pub use handlers::{AdaptiveWorkers, DeliveryState, WorkerPool};
+pub use handlers::{AdaptiveWorkers, DeliveryState, PoolErrorHandler, WorkerPool};
 fn claim_params(
     q: &Queue,
     lane: i64,
@@ -851,6 +880,9 @@ fn claim_params(
     if let Some(worker) = read.worker.or(q.options.worker.as_deref()) {
         check_name(worker)?;
         p["worker"] = json!(worker);
+    }
+    if read.fair {
+        read::fair_params(&mut p, read.max_cost)?;
     }
     Ok(p)
 }
@@ -905,5 +937,7 @@ mod s3;
 mod single;
 #[cfg(test)]
 mod repair_tests;
+#[cfg(test)]
+mod resilience_tests;
 #[cfg(test)]
 mod tests;

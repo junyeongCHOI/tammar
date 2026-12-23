@@ -43,6 +43,10 @@ export interface EventToPublish {
   readonly scheduledAt?: Date | null;
   /** All named subscriptions must match this type at publication. */
   readonly requiredGroups?: readonly string[];
+  /** Customer that this event belongs to, 1..128 UTF-8 bytes. Only reads with fair: true return it. */
+  readonly fairKey?: string;
+  /** Size charged to rate limits and to fairKey, an integer of 1..1000000. Defaults to 1. */
+  readonly cost?: number;
 }
 
 export interface PublishOptions {
@@ -65,6 +69,13 @@ export interface ConsumeEventOptions {
   readonly worker?: string;
 }
 
+export interface FairReadOptions {
+  /** Read only events with a fairKey, the least served customer first. Ignores scheduled. */
+  readonly fair?: boolean;
+  /** Total cost of one read. A larger event is still delivered, alone. */
+  readonly maxCost?: number;
+}
+
 interface EventBody {
   readonly eventId: string;
   readonly type: string;
@@ -72,6 +83,9 @@ interface EventBody {
   readonly attempt: number;
   readonly scheduledAt: Date | null;
   readonly expiresAt: Date | null;
+  readonly fairKey?: string;
+  /** Set only for events published with a fairKey or a cost above 1. */
+  readonly cost?: number;
 }
 
 export interface DeliveredEvent extends EventBody {
@@ -123,6 +137,25 @@ export function eventType(value: string): string {
     throw new TypeError('Expected a dotted event type of 1..128 ASCII characters');
   }
   return value;
+}
+
+const MAX_COST = 1000000;
+
+/** The stored type carries the key and cost. Event types cannot contain #. */
+export function fairType(type: string, key?: string, cost = 1): string {
+  if (!Number.isInteger(cost) || cost < 1 || cost > MAX_COST) throw new RangeError('Expected a cost of 1..1000000');
+  if (key === undefined) return cost === 1 ? type : type + '#' + cost + '#';
+  return type + '#' + cost + '#' + consumerName(key);
+}
+
+export function splitFair(event: { type: string; fairKey?: string; cost?: number }) {
+  const { type } = event;
+  const first = type.indexOf('#');
+  if (first < 0) return;
+  const second = type.indexOf('#', first + 1);
+  event.type = type.slice(0, first);
+  if (second + 1 < type.length) event.fairKey = type.slice(second + 1);
+  event.cost = Number(type.slice(first + 1, second));
 }
 
 export function eventFilters(filters: readonly string[]): string[] {
@@ -210,7 +243,8 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
   const vector = width === 1 && length > vectorAbove;
   let bytes = 0;
   const ids = new Array<string>(length);
-  let firstType = '';
+  let firstType = '', lastType = '';
+  let keyed = false;
   let types: string[] | undefined;
   let requiredByType: Map<string, Set<string>> | undefined;
   const payloads = new Array<Buffer>(length);
@@ -233,11 +267,17 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
         groups!.set(shard, slots[shard]);
       }
     }
-    const type = event.type;
-    if (!i) firstType = eventType(type);
+    let type = event.type;
+    if (!i || type !== lastType) eventType(lastType = type);
+    if (event.fairKey !== undefined || event.cost !== undefined) {
+      const plain = type;
+      type = fairType(type, event.fairKey, event.cost);
+      keyed ||= type !== plain;
+    }
+    if (!i) firstType = type;
     else if (type !== firstType) {
       types ??= new Array<string>(length).fill(firstType);
-      types[i] = eventType(type);
+      types[i] = type;
     }
     const names = event.requiredGroups;
     if (names !== undefined) {
@@ -267,7 +307,7 @@ export function prepareEvents(events: readonly EventToPublish[], codec?: Payload
     requiredGroups = [...new Set([...requiredGroups ?? [], ...requiredByType.get(firstType)!])].sort();
     requiredByType = undefined;
   }
-  return { ids, firstType, types, payloads, times, bytes, width, requiredGroups, requiredByType,
+  return { ids, firstType, types, payloads, times, bytes, width, requiredGroups, requiredByType, keyed,
     groups: groups && groups.size > 1 ? groups : undefined };
 }
 
@@ -285,7 +325,8 @@ export function eventBatch(
   let { types } = input;
   const length = ids.length;
   const groups = input.width === shards ? input.groups : shards > 1 && partition(ids, (id) => owner(id, shards));
-  if (groups && bulk && !types) {
+  if (input.keyed) pack = false;
+  else if (groups && bulk && !types) {
     const joined = bulk.push(lane, ttl, ids, firstType, times, payloads, groups, input.requiredGroups);
     if (joined) return joined;
   }
@@ -334,6 +375,7 @@ export function eventBatch(
     const envelopes = pool && pack && !groups && !later && n > 64
       ? reserveFrames(pool, n, input.bytes) : undefined;
     const batch = packEventBatch(lane, ttl, keys, kind, timestamps, rows, later, pack, input.bytes, envelopes);
+    if (input.keyed) batch.keyed = true;
     if (requiredGroups) batch.requiredGroups = requiredGroups;
     if (!pack && input.requiredByType) batch.requiredByType = input.requiredByType;
     return batch;

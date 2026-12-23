@@ -33,7 +33,12 @@ export interface Packet {
   maxes?: number[];
   routes?: Route[];
   sizes?: number[];
+  fair?: FairEntry[];
 }
+
+/** One customer's frame, with a cost for each event if they differ, or a lone event with its own record. */
+export type FairEntry = [type: string, key: string, cost: number | number[], at: number | false, requiredGroups: string[] | false,
+  encoded?: boolean, signature?: string];
 
 /** Lane, type, first due time, end of its immediate frames, end of its frames and required groups. */
 export type Route = [lane: string, kind: string, at?: number | false, immediate?: number, end?: number, requiredGroups?: string[]];

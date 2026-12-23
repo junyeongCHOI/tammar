@@ -1,4 +1,5 @@
 import { retentionControl, retentionValidation } from './retention-lua.js';
+import { DeclaredGroups } from './declared-groups.js';
 import { PackedWrites, sealBody, type Packet } from './packed-writes.js';
 import { MAX_FANOUT } from './fanout.js';
 import { MIN_HINT_LANES, MAX_READY_PAGES, PAGE_FRAMES } from './events.js';
@@ -144,8 +145,9 @@ function combineWrites(client: Redis) {
 function failed(client: Redis | Cluster, error: unknown, key?: string, op?: string): never {
   // ioredis includes all message bodies in the error's command.
   redact(error);
-  if (error instanceof Error && error.message === 'Command timed out') {
-    // Command timeout alone leaves the driver holding the request until a reply arrives.
+  // Command timeout alone leaves the driver holding the request until a reply arrives.
+  // A demoted primary keeps its connections but refuses every write.
+  if (error instanceof Error && (error.message === 'Command timed out' || error.message.startsWith('READONLY '))) {
     if (client instanceof Redis) client.stream?.destroy();
     else for (const node of client.nodes('master')) {
       if (!node.stream || node.stream.destroyed) continue;
@@ -431,7 +433,7 @@ type JointBatch = {
 type PendingAck = { data: PageAck; count: number; result: PromiseWithResolvers<number> };
 type Claim = {
   lane: string; name: string; scheduled: boolean; seed: string; limit: number; worker?: string;
-  decode?: boolean; previous?: string; cold?: unknown; rebalanced?: boolean; leaseClock?: boolean;
+  decode?: boolean; previous?: string; cold?: unknown; rebalanced?: boolean; leaseClock?: boolean; fair?: true;
   split?: (rows: any[]) => unknown[];
   reference?: (reply: any[], key: string) => boolean;
 };
@@ -1238,7 +1240,7 @@ export class Engine {
     if (this.jointAcks && op !== 'e:jointAck') this.flushJointAcks();
     if (this.autoBatch && op === 'e:claim') {
       const data = params as Claim;
-      if (data.decode && !data.cold && !data.rebalanced && !('ids' in params) &&
+      if (data.decode && !data.fair && !data.cold && !data.rebalanced && !('ids' in params) &&
           ((data.limit === 1 && data.split && (!data.previous || data.previous[14] === '8')) ||
            (data.limit > 1 && (data.limit <= 64 || this.emptyClaim) && !data.previous)))
         return this.enqueueClaim(data);
@@ -1259,7 +1261,7 @@ export class Engine {
       return this.enqueueJointAck(params as JointAck);
     if (this.writes && op === 'e:pack') {
       const packet = params as Packet;
-      if (packet.packedIds === undefined && !('routes' in params) && !('restore' in params) && packet.ids?.length && packet.frames)
+      if (packet.packedIds === undefined && !('routes' in params) && !('restore' in params) && !packet.fair && packet.ids?.length && packet.frames)
         return this.writes.run(0, packet, bodies);
       this.writes.flush();
     }
@@ -1273,7 +1275,7 @@ export class Engine {
       return this.discover(params as PageScan);
     // Sharded changes already have a revision. Standalone edits carry their own marker.
     if (!this.placement && (op === 'g:state' || op === 'g:rate' || op === 'g:detach' ||
-        op === 'g:groups' || op === 'g:quotas' || op === 'g:fair' || op === 'e:pause' || op === 'e:rate')) params = { ...params, change: randomUUID() };
+        op === 'g:groups' || op === 'g:quotas' || op === 'e:pause' || op === 'e:rate')) params = { ...params, change: randomUUID() };
     return this.request(op, params, bodies, indexes);
   }
 
@@ -1284,6 +1286,8 @@ export class Engine {
     return 'coalesced' in params || 'whole' in params ? -4 : assignmentLost;
   }
 
+  /** A router recovers its shards itself. */
+  readonly declared = new DeclaredGroups((op, params) => this.run(op, params));
   private flight?: FrameFlight;
   private readonly recoverFrame = async (body: string, meta: Buffer): Promise<FrameRow> => {
     const { frame, root, due } = JSON.parse(meta.toString());
@@ -1307,7 +1311,8 @@ export class Engine {
     }
   }
 
-  private async request(op: string, params: object, bodies: Buffer[] = [], indexes: string[] = []): Promise<any> {
+  private async request(op: string, params: object, bodies: Buffer[] = [], indexes: string[] = [], resent = false): Promise<any> {
+    const input = params, content = bodies;
     if (this.closed && op !== 'e:frame') throw new Error('Queue closed');
     if (op === 'g:info' && 'key' in params && typeof params.key === 'string') {
       this.observations ??= new GroupReads<Buffer | null | -8>(keys => this.readGroups(keys));
@@ -1431,6 +1436,8 @@ export class Engine {
       return reply;
     } catch (error) {
       if (error instanceof UnknownOutcomeError) throw error;
+      if (!resent && !this.placement && await this.declared.recover(error))
+        return this.request(op, input, content, indexes, true);
       failed(client, error, keys[0], op);
     } finally {
       this.inflight.delete(received);

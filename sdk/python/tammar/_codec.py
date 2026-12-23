@@ -30,6 +30,8 @@ class Delivery(NamedTuple):
     attempt: int
     receipt: str
     ack_due_at_ms: int
+    fair_key: str | None = None
+    cost: int | None = None
 
 
 class FanoutEvent(NamedTuple):
@@ -63,10 +65,17 @@ class DeadLetter(NamedTuple):
     reason: str
     failed_at_ms: int
     worker: str | None
+    fair_key: str | None = None
+    cost: int | None = None
 
 
 def _time(value):
     return None if value is False else value
+
+
+def _fair(kind):
+    kind, cost, key = kind.split("#", 2)
+    return kind, (key or None, int(cost))
 
 
 def _uuid(raw):
@@ -269,7 +278,12 @@ class Codec:
                     total -= self.partial.pop(next(iter(self.partial)))[3]
                 self.partial[key] = (vector, schedule, bodies, size)
         times, order, ttl = m.get("times"), m.get("map"), m.get("ttl")
-        if not (dead or separate or order or times) and width == 16:
+        fair = m.get("fair")
+        if fair:
+            costs = fair["c"] if isinstance(fair["c"], list) else [fair["c"]] * n
+            if len(costs) != n:
+                raise ValueError("Invalid customer frame")
+        if not (dead or separate or order or times or fair) and width == 16:
             kind, due = m["kind"], m["due"]
             root = None if joint else m["root"]
             if schedule:
@@ -311,16 +325,17 @@ class Codec:
             token = vector[slot * width:(slot + 1) * width]
             event_id = _uuid(token) if width == 16 else token
             body = self.decode(bodies[i], m.get("enc")) if separate else bodies[slot]
+            extra = (fair["k"], costs[slot]) if fair else ()
             if dead:
                 t = m.get("timeout")
                 yield code >> 6, DeadLetter(event_id, m["kind"], body, at, expires,
                     1 if t else 0, "ack_timeout" if t else "expired",
-                    t["due"] if t else expires, t.get("worker") if t else None)
+                    t["due"] if t else expires, t.get("worker") if t else None, *extra)
             elif joint:
                 yield FanoutEvent(event_id, m["kind"], body, at, expires, m["due"])
             else:
                 yield Delivery(event_id, m["kind"], body, at, expires, 1,
-                               m["root"] + SUFFIX[i], m["due"])
+                               m["root"] + SUFFIX[i], m["due"], *extra)
 
     def fanout(self, rows, groups, cache):
         for row in rows:
@@ -341,8 +356,9 @@ class Codec:
                     ranked = {}
                 ranked.update(self._packet(row, m, True))
             elif len(row) > 2 and row[2]:
-                output.append(Delivery(row[2].decode(), m[1], self.decode(row[1], m[4]),
-                                       _time(m[2]), _time(m[3]), 1, m[6], m[7]))
+                kind, extra = _fair(m[1]) if "#" in m[1] else (m[1], ())
+                output.append(Delivery(row[2].decode(), kind, self.decode(row[1], m[4]),
+                                       _time(m[2]), _time(m[3]), 1, m[6], m[7], *extra))
             elif len(row) > 3 or len(row) == 1 or m.get("ids"):
                 output.extend(self._packet(row, m, False, cache))
             else:
@@ -355,11 +371,12 @@ class Codec:
                     if row[1] is not None:
                         frames[key] = self.unpack(row[1])
                     body = frames[key][m["pos"]]
-                args = (m["id"], m["kind"], body, _time(m["at"]), _time(m["ex"]), int(m["attempt"]))
+                kind, extra = _fair(m["kind"]) if "#" in m["kind"] else (m["kind"], ())
+                args = (m["id"], kind, body, _time(m["at"]), _time(m["ex"]), int(m["attempt"]))
                 if dead:
-                    output.append(DeadLetter(*args, m["reason"], m["failed"], m.get("worker") or None))
+                    output.append(DeadLetter(*args, m["reason"], m["failed"], m.get("worker") or None, *extra))
                 else:
-                    output.append(Delivery(*args, m["receipt"], m["due"]))
+                    output.append(Delivery(*args, m["receipt"], m["due"], *extra))
         if ranked:
             plain = iter(output)
             return [ranked[i] if i in ranked else next(plain) for i in range(len(output) + len(ranked))]

@@ -215,33 +215,16 @@ impl DistributedQueue {
             }
             "deleteGroup"
             | "deleteQuota"
-            | "configureFairConsume"
             | "setGroupState"
             | "pauseGroup"
             | "resumeGroup"
             | "setGroupHibernation"
             | "configureGroupScale" => {
-                let key =
-                    checked_key(&a[0], !matches!(op, "deleteQuota" | "configureFairConsume"))?;
+                let key = checked_key(&a[0], op != "deleteQuota")?;
                 let mut p = json!({"key":key});
                 let name = match op {
                     "deleteGroup" => "g:delete",
                     "deleteQuota" => "g:deleteQuota",
-                    "configureFairConsume" => {
-                        let mut children = if a[1].is_null() {
-                            None
-                        } else {
-                            Some(keys(&a[1], true)?)
-                        };
-                        if let Some(c) = &mut children {
-                            if !(2..=128).contains(&c.len()) || c.contains(&key) {
-                                return Err("Invalid fair quota".into());
-                            }
-                            c.sort_unstable()
-                        }
-                        p["children"] = json!(children);
-                        "g:fair"
-                    }
                     "setGroupHibernation" => {
                         if !a[1].is_null() && index(&a[1])? > i32::MAX as usize {
                             return Err("Invalid delay".into());

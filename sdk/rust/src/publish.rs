@@ -1,10 +1,10 @@
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::Sha256;
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 
 pub(super) fn sign(lane: &str, e: &Event) -> [u8; 32] {
-    sign_body(&sign_header(lane, e.kind), e)
+    sign_body(&sign_header(lane, &e.stored_kind()), e)
 }
 fn sign_header(lane: &str, kind: &str) -> Sha256 {
     let mut h = Sha256::new();
@@ -191,6 +191,33 @@ fn arrange<'s, 'e>(events: &'s [Event<'e>]) -> Cow<'s, [Event<'e>]> {
     order.into_iter().map(|i| events[i]).collect()
 }
 
+/// Whether some events have a fair key or size. Those keep records of their own.
+fn keyed(events: &[Event]) -> bool {
+    events.iter().any(Event::sized)
+}
+
+type Customer<'a> = (&'a str, Option<&'a str>, Option<i64>);
+fn customer<'a>(e: &Event<'a>) -> Customer<'a> {
+    (e.kind, e.fair_key, e.scheduled_at_ms)
+}
+
+/// Put events of one customer, type and due time next to each other, if any two can share a frame.
+fn by_customer<'e>(events: &[Event<'e>]) -> Option<Vec<Event<'e>>> {
+    if events.len() < 2 || events.iter().any(|e| e.fair_key.is_none()) {
+        return None;
+    }
+    let mut found = HashMap::new();
+    let mut groups: Vec<Vec<Event<'e>>> = Vec::new();
+    for e in events {
+        let group = *found.entry(customer(e)).or_insert(groups.len());
+        if group == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[group].push(*e);
+    }
+    (groups.len() < events.len()).then(|| groups.concat())
+}
+
 pub(super) fn select<'a>(events: &[Event<'a>], mask: &[bool]) -> Vec<Event<'a>> {
     let rows = events.iter().zip(mask);
     rows.filter_map(|(e, &keep)| keep.then_some(*e)).collect()
@@ -313,6 +340,9 @@ impl Queue {
             {
                 return Err("Invalid time or payload size".into());
             }
+            if !e.check_fair() {
+                return Err("Invalid fair key or cost".into());
+            }
             total += e.payload.len();
             if total > MAX_BATCH {
                 return Err("Batch exceeds 64 MiB".into());
@@ -339,8 +369,19 @@ impl Queue {
         ttl: &Value,
         required: Option<&RequiredGroups>,
     ) -> Result<Vec<bool>> {
-        if self.pack && (events.len() > 1 || self.fanout) {
-            match self.packed(lane, &arrange(events), ttl, required)? {
+        let customers = if self.pack && !self.strict_fair {
+            by_customer(events)
+        } else {
+            None
+        };
+        if customers.is_some()
+            || self.pack && (events.len() > 1 || self.fanout) && !keyed(events)
+        {
+            let sent = match &customers {
+                Some(events) => self.bundled(lane, events, ttl, required, false)?,
+                None => self.packed(lane, &arrange(events), ttl, required)?,
+            };
+            match sent {
                 Packed::Stored => return Ok(vec![true; events.len()]),
                 Packed::Replayed => return Ok(vec![false; events.len()]),
                 Packed::Refused if events.len() > 1 => {
@@ -484,6 +525,91 @@ impl Queue {
             _ => Err(INVALID.into()),
         }
     }
+    /// Give each customer's events frames of their own. A frame takes its turn as a whole.
+    fn bundled(
+        &mut self,
+        lane: &str,
+        events: &[Event],
+        ttl: &Value,
+        required: Option<&RequiredGroups>,
+        validate: bool,
+    ) -> Result<Packed> {
+        let entry = |events: &[Event], cost: Value| {
+            let names = required.map_or(Vec::new(), |checks| checks.shared(events));
+            let names = if names.is_empty() { json!(false) } else { json!(names) };
+            let e = events[0];
+            vec![json!(e.kind), json!(e.fair_key), cost, time(e.scheduled_at_ms), names]
+        };
+        let customers = events.chunk_by(|a, b| customer(a) == customer(b));
+        let mut meta = json!({"lane":lane,"vector":events.len(),"unique":true});
+        if validate {
+            meta["validateOnly"] = json!(true);
+            meta["fair"] = customers.map(|events| json!(entry(events, json!(1)))).collect();
+            return Ok(match self.call("e:pack", meta, &[&ids(events)])? {
+                Reply::Int(1) => Packed::Stored,
+                _ => Packed::Refused,
+            });
+        }
+        let mut frames = Vec::new();
+        for events in customers {
+            if !cut(events, &mut frames) {
+                return Ok(Packed::Unfit);
+            }
+        }
+        let (mut order, mut lone) = (Vec::with_capacity(events.len()), Vec::new());
+        let (mut sizes, mut fair, mut packets) = (Vec::new(), Vec::new(), vec![Vec::new()]);
+        for frame in frames {
+            if frame.len() > 1 {
+                let wire = self.codec.pack(frame, self.options.compression)?;
+                // Large raw frames would be read as a whole for a few events.
+                if wire[9] != 2 || wire.len() <= 65536 + 18 {
+                    let cost = if frame.iter().all(|e| e.cost == frame[0].cost) {
+                        json!(frame[0].cost)
+                    } else {
+                        frame.iter().map(|e| e.cost).collect()
+                    };
+                    sizes.push(json!([Uuid::new_v4(), frame.len()]));
+                    fair.push(json!(entry(frame, cost)));
+                    packets.push(wire);
+                    order.extend_from_slice(frame);
+                    continue;
+                }
+            }
+            lone.extend_from_slice(frame);
+        }
+        if sizes.is_empty() {
+            return Ok(Packed::Unfit);
+        }
+        for e in &lone {
+            let wire = if self.options.compression {
+                self.codec.compress(e.payload)?
+            } else {
+                None
+            };
+            let mut row = entry(&[*e], json!(e.cost));
+            row.push(json!(wire.is_some()));
+            row.push(json!(URL_SAFE_NO_PAD.encode(sign(lane, e))));
+            fair.push(json!(row));
+            packets.push(wire.unwrap_or_else(|| e.payload.to_vec()));
+        }
+        order.extend(lone);
+        packets[0] = ids(&order);
+        let grace = self.options.completion_grace_ms;
+        if grace > 0 {
+            meta["digestVector"] = json!(true);
+            packets.push(order.iter().flat_map(|e| sign(lane, e)).collect());
+        }
+        meta["ttl"] = ttl.clone();
+        meta["grace"] = json!(grace);
+        meta["frames"] = json!(sizes);
+        meta["fair"] = json!(fair);
+        let bodies: Vec<_> = packets.iter().map(Vec::as_slice).collect();
+        match self.call("e:pack", meta, &bodies)? {
+            Reply::Int(1) => Ok(Packed::Stored),
+            Reply::Int(0) | Reply::Array(_) => Ok(Packed::Refused),
+            _ => Err(INVALID.into()),
+        }
+    }
     /// Check a batch without writing. Returns which events are new.
     pub(super) fn preflight(
         &mut self,
@@ -495,7 +621,7 @@ impl Queue {
         let lane = lane.to_string();
         let rows = arrange(events);
         let kinds: Vec<_> = rows.chunk_by(|a, b| a.kind == b.kind).collect();
-        if kinds.len() <= MAX_ROUTES {
+        if kinds.len() <= MAX_ROUTES && !keyed(events) {
             let mut meta = json!({"lane":lane,"kind":rows[0].kind,"vector":rows.len(),"unique":true,"validateOnly":true});
             if kinds.len() > 1 {
                 // A check sends no frames, only the number of events of each type.
@@ -512,6 +638,13 @@ impl Queue {
             }
         }
         let ttl = lifetime(ttl);
+        if self.pack && !self.strict_fair {
+            if let Some(rows) = by_customer(events) {
+                if let Packed::Stored = self.bundled(&lane, &rows, &ttl, required, true)? {
+                    return Ok(vec![true; events.len()]);
+                }
+            }
+        }
         self.individual(&lane, events, &ttl, Bodies::Validate, required)
     }
     /// Store valid events in records of their own, each with its lifetime and required groups.
@@ -521,6 +654,11 @@ impl Queue {
         events: &[Event],
         terms: &[(Option<u64>, Vec<&str>)],
     ) -> Result<Vec<bool>> {
+        let alike = terms.iter().all(|other| *other == terms[0]);
+        if alike && events.iter().all(|e| e.fair_key.is_some()) {
+            let (ttl, names) = &terms[0];
+            return self.publish_valid(lane, events, *ttl, RequiredGroups::common(names).as_ref());
+        }
         let ttls = terms.iter().map(|(ttl, _)| lifetime(*ttl)).collect();
         let mut required = RequiredGroups::default();
         for (e, (_, names)) in events.iter().zip(terms) {
@@ -570,7 +708,7 @@ impl Queue {
             items.push(Value::Array(vec![
                 Value::String(e.id.to_string()),
                 Value::String(URL_SAFE_NO_PAD.encode(sign(lane, e))),
-                Value::from(e.kind),
+                Value::from(e.stored_kind()),
                 time(e.scheduled_at_ms),
                 Value::from(i + 1),
                 Value::Bool(false),
@@ -590,6 +728,9 @@ impl Queue {
         // execute_with supplies the same completion grace for every publication.
         let mut meta = json!({"lane":lane,"ttl":ttl});
         meta["items"] = Value::Array(items);
+        if keyed(events) {
+            meta["fair"] = json!(true);
+        }
         if let Some(checks) = required {
             checks.individual(&mut meta, events);
         }

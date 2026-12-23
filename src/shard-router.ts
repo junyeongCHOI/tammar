@@ -10,11 +10,12 @@ import type { AutoBatchOptions } from './auto-batch.js';
 import { Backoff } from './backoff.js';
 import { ShardBudget } from './shard-budget.js';
 import { owner, ShardData } from './shard-data.js';
+import { DeclaredGroups } from './declared-groups.js';
 import { repairShards } from './shard-repair.js';
 
 const edits = new Set([
   'g:retention', 'g:delete', 'g:deleteQuota', 'g:deleteConsumer',
-  'g:lane', 'g:quota', 'g:quotas', 'g:create', 'g:rate', 'g:state', 'g:scale', 'g:delay', 'g:fair',
+  'g:lane', 'g:quota', 'g:quotas', 'g:create', 'g:rate', 'g:state', 'g:scale', 'g:delay',
   'g:groups', 'g:attach', 'g:detach', 'e:create', 'e:pause', 'e:rate', 'e:filters',
 ]);
 
@@ -101,6 +102,7 @@ export class ShardRouter extends ShardData {
   private readonly rotate: boolean;
   private readonly pending = new Set<Promise<unknown>>();
   private startup?: Promise<void>;
+  readonly declared = new DeclaredGroups((op, params) => this.run(op, params));
   private initialized = false;
   private readonly observations = new GroupReads(keys => this.readGroups(keys));
   private recovery?: Promise<unknown>;
@@ -177,9 +179,12 @@ export class ShardRouter extends ShardData {
   }
 
   private async change(request: Parameters<ShardBudget['change']>[0]) {
-    for (;;) {
+    for (let resent = false;;) {
       try { return await this.control.change(request); }
-      catch (error) { await this.repair(error); }
+      catch (error) {
+        if (!resent && await this.declared.recover(error)) resent = true;
+        else await this.repair(error);
+      }
     }
   }
 
@@ -290,6 +295,7 @@ export class ShardRouter extends ShardData {
   ): Promise<any> {
     let transferred = false;
     let rechecked = false;
+    let resent = false;
     const previous = params.prev || params.previous;
     // Let one local edit finish before encoding the next write. Other clients still use the store gate.
     if (op === 'e:pack' || op === 'e:publish') {
@@ -316,7 +322,8 @@ export class ShardRouter extends ShardData {
           continue;
         }
       } catch (error) {
-        await this.repair(error);
+        if (!resent && await this.declared.recover(error)) resent = true;
+        else await this.repair(error);
         continue;
       }
       if (result === assignmentLost) continue;
@@ -462,6 +469,7 @@ export class ShardRouter extends ShardData {
         }
         return replies[index];
       }
+      case 'e:born':
       case 'g:members':
       case 'g:list':
         return this.local(0, op, p);
@@ -488,7 +496,8 @@ export class ShardRouter extends ShardData {
             const rows: Entry[] = parse(head);
             for (const [key, at, bytes] of rows) newest.push({ owner: start + j, key, at, bytes });
           }
-          newest.sort((a, b) => b.at - a.at);
+          // The index order, so that the last letter of a page continues every shard.
+          newest.sort((a, b) => a.key < b.key ? 1 : -1);
           if (newest.length > p.limit) newest.length = p.limit;
         }
         const pages = new Map<number, { keys: string[]; budget: number }>();

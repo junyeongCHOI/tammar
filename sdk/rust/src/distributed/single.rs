@@ -26,7 +26,7 @@ pub(super) fn route(lane: i64, read: ReadOptions<'_>, groups: &[&str]) -> String
     format!(
         "{}{lane}|{}|{}",
         if groups.len() > 1 { "!" } else { "" },
-        read.scheduled as u8,
+        if read.fair { 2 } else { read.scheduled as u8 },
         groups.join("\n")
     )
 }
@@ -61,6 +61,8 @@ fn unpack(q: &mut Queue, row: Vec<u8>, receipt: Uuid, scheduled: bool) -> Result
                 None
             },
             attempt: 1,
+            cost: 0,
+            fair_key: None,
         },
         receipt,
         ack_due_at_ms: due,
@@ -79,7 +81,8 @@ impl DistributedQueue {
         e: Event<'_>,
         ttl: Option<u64>,
     ) -> Result<Option<bool>> {
-        if q.options.completion_grace_ms != 0
+        if e.sized()
+            || q.options.completion_grace_ms != 0
             || !self.fast()
             || ttl.is_some_and(|t| t == 0 || t >= 1_000_000_000_000)
             || e.scheduled_at_ms

@@ -220,7 +220,11 @@ func (q *DistributedClient) invoke(ctx context.Context, op string, args ...any) 
 		}
 		return q.settle(ctx, lane, g, action, sliceOf[string](a[2]), "", false)
 	case "deadLetters":
-		rows, e := q.deadLetters(ctx, lane, g, n(2, 100))
+		before, ok := a[3].([]Delivery)
+		if a[3] != nil && !ok {
+			return nil, errInvalid
+		}
+		rows, e := q.deadLetters(ctx, lane, g, n(2, 100), before...)
 		if e != nil {
 			return nil, e
 		}
@@ -248,11 +252,18 @@ func deliveryObject(d Delivery) Object {
 	if d.Attempt != 1 {
 		attempt = float64(d.Attempt)
 	}
-	return Object{
+	o := Object{
 		"eventId": d.ID, "type": d.Type, "payload": d.Payload, "receipt": d.Receipt, "attempt": attempt,
 		"ackDueAt": d.AckDueAt, "scheduledAt": deliveryTime(d.ScheduledAt), "expiresAt": deliveryTime(d.ExpiresAt),
 		"failedAt": deliveryTime(d.FailedAt), "worker": d.Worker, "reason": d.Reason,
 	}
+	if d.Fair != nil {
+		o["cost"] = d.Fair.Cost
+		if d.Fair.Key != "" {
+			o["fairKey"] = d.Fair.Key
+		}
+	}
+	return o
 }
 func (q *DistributedClient) discard(ctx context.Context, op string, args ...any) error {
 	_, err := q.invoke(ctx, op, args...)

@@ -89,7 +89,17 @@ impl DistributedQueue {
         Ok((ack, self.consume_events(lane, name, limit, scheduled)?))
     }
     pub fn dead_letters(&self, lane: i64, name: &str, limit: usize) -> Result<Vec<DeadLetter>> {
-        self.dead(lane, name, limit)
+        self.dead(lane, name, limit, None)
+    }
+    /// The page after `last`, the final letter of the previous page. An empty page is the end.
+    pub fn dead_letters_after(
+        &self,
+        lane: i64,
+        name: &str,
+        limit: usize,
+        last: &DeadLetter,
+    ) -> Result<Vec<DeadLetter>> {
+        self.dead(lane, name, limit, Some((last.failed_at_ms, last.id)))
     }
     pub fn redrive_events(&self, lane: i64, name: &str, ids: &[Uuid]) -> Result<usize> {
         index(&self.call("redriveEvents", json!([lane.to_string(), name, ids]))?)
@@ -134,7 +144,6 @@ impl DistributedQueue {
         set_lane_quotas(lane:i64,keys:&[&str]) => "setLaneQuotas" [lane.to_string(),keys];
         set_quota(key:&str,rate:Rate) => "setQuota" [key,rate.window_seconds,capacity(Some(rate))];
         delete_quota(key:&str) => "deleteQuota" [key];
-        configure_fair_consume(key:&str,children:Option<&[&str]>) => "configureFairConsume" [key,children];
         release(tokens:&[&str]) => "release" [tokens];
     }
 

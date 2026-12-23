@@ -19,8 +19,13 @@ func (q *DistributedClient) change(ctx context.Context, op string, p params) (me
 	if op != "" {
 		request = Object{"id": uuid.NewString(), "op": op, "params": p}
 	}
+	resent := false
 	for attempt := 1; ; attempt++ {
 		m, err := q.revise(ctx, request)
+		if err != nil && request != nil && !resent && q.nodes[0].declared.recover(ctx, err) {
+			resent = true
+			continue
+		}
 		if err == nil || attempt == 32 || !lostShard(err) {
 			return m, err
 		}

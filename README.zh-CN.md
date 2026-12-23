@@ -51,12 +51,13 @@ try {
 | [单条和批量发布](docs/guide.md#bulk-delivery) | `publishEvent`, `publishEvents` | 每次最多发布 1,000 条，批量发布返回新增任务数。 |
 | [必需的订阅组](docs/guide.md#required-consumer-groups) | `requiredGroups` | 指定的组尚未注册或其筛选条件不匹配时，单条和批量发布都会被拒绝。工作进程可以稍后启动。 |
 | [定时任务](docs/guide.md#delivery) | `scheduledAt`, `{ scheduled: true }` | 用 `Date` 指定执行时间，定时任务与即时任务分开读取。有效期从预定时间开始计算。 |
-| [自动处理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` 处理一批任务，`runEventWorkers` 持续轮询。成功的任务会自动确认。 |
+| [自动处理](docs/guide.md#automatic-workers-and-shutdown) | `processEvents`, `runEventWorkers` | `processEvents` 处理一批任务，`runEventWorkers` 持续轮询，处理函数失败也不会停止，并可用 `maxInFlight` 限制同时持有的任务数。成功的任务会自动确认。 |
 | [手动处理](docs/guide.md#delivery) | `consumeEvents`, `ackEvents`, `failEvents` | 每次领取任务都会获得 `receipt`，用它确认成功或报告失败。 |
 | [连续处理](docs/guide.md#packed-batch-turns) | `turnEvent`, `turnEventBlocks` | 一次调用即可确认上一轮任务并领取下一条或下一批任务。 |
 | [多订阅联合处理](docs/guide.md#co-located-subscriptions) | `fanoutGroups`, `consumeFanoutBlocks` | 多个订阅共用一份正文，各自保留独立的确认凭据。 |
 | [重试](docs/guide.md#delivery) | `maxRetries`, `deadLetters`, `redriveEvents` | 默认不自动重试。查看最终失败的任务，按 ID 重新投递尚未过期的任务。 |
-| [限流](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 限制单个订阅的领取次数，或让多个队列共享额度。 |
+| [限流](docs/guide.md#rate-limits-and-storage) | `setConsumerRate`, `setGroupRate` | 限制单个订阅的领取量，或让多个队列共享额度，也可按每个任务的大小（`cost`）计算。 |
+| [公平消费](docs/fairness.md) | `fairKey`, `cost`, `{ fair: true }` | 即使某个客户积压大量任务，各客户仍会轮流处理。按任务大小分配份额，无需预先注册客户。 |
 | [暂停与恢复](docs/guide.md#group-edits-under-load) | `pauseConsumerGroup`, `resumeConsumerGroup` | 暂停领取新任务，已领取的任务仍可完成。 |
 | [任务分配](docs/guide.md#automatic-workers-and-shutdown) | `shards`, `workerGroup`, `assignedShards` | 将任务分散到多个分片，并查看当前工作进程负责的分片。 |
 | [S3 归档](docs/archive.md#restoring-on-resume) | `setRetention`, `resumeConsumerGroup` | 用 `S3ArchiveSink` 归档暂停订阅的任务，恢复订阅时用 `{ restore: true }` 取回。 |

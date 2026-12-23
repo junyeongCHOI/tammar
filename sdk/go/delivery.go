@@ -53,10 +53,25 @@ type header struct {
 	Bin, Enc, Separate                                               bool
 	Map                                                              []int
 	Times                                                            []int64
-	Timeout                                                          *struct {
+	Fair                                                             *struct {
+		K string
+		C costs
+	}
+	Timeout *struct {
 		Due    optional
 		Worker string
 	}
+}
+
+// costs lists the size of each event in one customer's frame. One number covers them all.
+type costs []int
+
+func (c *costs) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '[' {
+		return json.Unmarshal(b, (*[]int)(c))
+	}
+	*c = make(costs, 1)
+	return json.Unmarshal(b, &(*c)[0])
 }
 
 func singleHeader(raw []byte, id message) (header, error) {
@@ -216,6 +231,7 @@ func (q *Client) decodeRows(rows []message, limit int, dead bool, cache *partial
 		if len(h.ID) != 36 || (!dead && (len(h.Receipt) != 36 || !h.Due.set)) || len(out) >= limit {
 			return nil, errReply
 		}
+		d.splitFair()
 		if !h.Pos.set {
 			d.Payload, err = singleBody(row[1], h.Enc, &budget)
 			if err != nil {
@@ -317,6 +333,7 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 	n := len(vector) / width
 	if err != nil || n < 1 || n > 64 || len(vector) != n*width || len(ranks) > n ||
 		(clock != nil && (len(clock) != 3*n || !h.At.set || h.Map != nil || h.Times != nil)) ||
+		(h.Fair != nil && (h.Fair.K == "" || len(h.Fair.C) != 1 && len(h.Fair.C) != n)) ||
 		(h.Map != nil && len(h.Map) != n) || (h.Times != nil && len(h.Times) != n) {
 		return nil, errReply
 	}
@@ -362,6 +379,10 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 		ids = make([]byte, 36*count)
 	}
 	due := h.Due.time()
+	var fair []Fair
+	if h.Fair != nil {
+		fair = make([]Fair, count)
+	}
 	if expired == nil {
 		out = slices.Grow(out, count)
 		receipts = make([]byte, 36*count)
@@ -398,6 +419,10 @@ func (q *Client) packet(out []Delivery, row []message, h *header, budget *int, e
 			ex = optional{at.value + h.TTL.value, true}
 		}
 		d := Delivery{Event: Event{Type: h.Kind, ScheduledAt: at.time()}, ExpiresAt: ex.time()}
+		if fair != nil {
+			fair[i] = Fair{h.Fair.K, h.Fair.C[min(pos, len(h.Fair.C)-1)]}
+			d.Fair = &fair[i]
+		}
 		id := vector[pos*width : (pos+1)*width]
 		if h.Bin {
 			uuid := ids[36*i : 36*(i+1)]

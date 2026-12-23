@@ -107,7 +107,7 @@ func TestLosingEveryShardStartsAgain(t *testing.T) {
 	_, err := q.CreateConsumerGroup(bg, 1, "a", ConsumerOptions{})
 	check(t, err)
 	lose(t, c, q, 0, 1, 2, 3)
-	if _, err := q.PublishEvent(bg, 1, jobs(1, 0)[0], 0); err == nil || !strings.Contains(err.Error(), "no subscriber") {
+	if _, err := peer.PublishEvent(bg, 1, jobs(1, 0)[0], 0); err == nil || !strings.Contains(err.Error(), "no subscriber") {
 		t.Errorf("publishing without a subscription returned %v", err)
 	}
 	var wait sync.WaitGroup

@@ -119,10 +119,6 @@ if op=='m:check' then
         if op=='g:create' or op=='g:quota' then
             return not rate and '!ERR Conflicting quota policy' or (op=='g:quota' or q.state) and 'true'
         end
-        if op=='g:fair' then
-            local digest=a.children~=cjson.null and redis.sha1hex(encode(a.children))
-            return same(type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair,digest) and 'true'
-        end
         return (op=='g:rate' and rate and (not a.resume or q.state=='ACTIVE') or op=='g:state' and q.state==a.state
             or op=='g:delay' and same(q.delay,a.afterSeconds) or op=='g:scale' and same(q.quantum,a.quantum)) and 'true'
     end
@@ -156,6 +152,9 @@ if p.ticket then
     if op=='m:quote' then
         -- Persist a single plan so recovery follows exactly the same donor order.
         local empty=p.empty and decode(p.empty)
+        -- The next event on this lane costs more than the shard has left.
+        local at,lane,need=string.match(call('HGET',G,'#need') or '','^(%d+)|([^|]+)|(%d+)$')
+        need=lane==p.lane and now-at<5000 and tonumber(need) or 0
         local needs={}
         local donor=tonumber(call('HGET',G,'#donor'))
         -- Size a loan from due packed heads, never from future reservations.
@@ -194,7 +193,8 @@ if p.ticket then
             end
             -- Subscribers spend once per original. Shared limits count every delivery.
             local width=not consumer and p.groups and #p.groups or 1
-            local required=p.required*width
+            local cost=math.min(need,tonumber(q.capacity))
+            local required=math.max(p.required*width,cost)
             local left=spare(q.credit or q.slice,q.used,required)
             if left<required then
                 local limit=q.quantum and q.quantum>0 and q.quantum or p.chunk
@@ -207,7 +207,7 @@ if p.ticket then
                         initial=math.min(required*lanes,math.floor(spent/8))
                     end
                 end
-                local units=math.min(limit,math.max(required-left,q.growth or initial,burst()-left))
+                local units=math.max(cost-left,math.min(limit,math.max(required-left,q.growth or initial,burst()-left)))
                 needs[#needs+1]={key=key,consumer=consumer,start=start,units=units,more=left+units<width or nil}
                 if tonumber(q.capacity)<p.size then
                     if string.sub(p.layout,1,3)=='v2-' then
@@ -251,14 +251,16 @@ if p.ticket then
                     q.credit=plus(credit,item.units)
                     q.growth=math.min(65536,2*item.units)
                     q.exhausted=nil
+                    q.drained=nil
                 end
                 if item.empty then
                     local left=spare(q.credit or credit,q.used,${MAX_FANOUT})
                     if left==0 then
                         q.exhausted=true
                         result.empty={key=item.key,consumer=item.consumer,start=item.start}
-                    elseif not item.consumer and left<${MAX_FANOUT} then
-                        q.jointMax=left
+                    else
+                        q.drained=true
+                        if not item.consumer and left<${MAX_FANOUT} then q.jointMax=left end
                     end
                 end
             else
@@ -337,9 +339,7 @@ if op=='m:hold' then
             local q=decode(value)
             if not q.state or q.state=='CANCELLED' then ready=false end
             if p.op=='g:rate' and (q.state=='ACTIVE' or q.state=='PAUSED') then scope=key end
-            -- Rows from before the digest format still hold the child list.
-            local fair=type(q.fair)=='table' and redis.sha1hex(encode(q.fair)) or q.fair
-            policies[#policies+1]={index=index,key=key,consumer=consumer,capacity=q.capacity,seconds=q.seconds,fair=fair,
+            policies[#policies+1]={index=index,key=key,consumer=consumer,capacity=q.capacity,seconds=q.seconds,
                 start=q.start,used=q.used,hold=q.hold}
         else ready=false end
     end
@@ -348,14 +348,8 @@ if op=='m:hold' then
             if item.key then add('q'..item.key,false,item.index)
             else add(consumerField(item),true,item.index) end
         end
-    elseif p.op=='g:rate' or p.op=='g:fair' then add('q'..p.key,false)
+    elseif p.op=='g:rate' then add('q'..p.key,false)
     elseif p.op=='e:rate' then add(consumerField(p),true) end
-    if p.op=='g:fair' and p.children and (not policies[1] or policies[1].fair~=redis.sha1hex(encode(p.children))) then
-        for _,child in ipairs(p.children) do
-            local value=call('HGET',G,'q'..child)
-            if not value or not decode(value).state then blocked='Unknown fair child group'; break end
-        end
-    end
     if p.op=='g:batch' or p.timers then
         local ok=redis.acl_check_cmd
         if p.timers and not (ok('ZADD',GT,0,'x') and ok('ZREM',GT,'x')) then
@@ -417,6 +411,7 @@ local function adjustPolicy(q,item)
     q.used=item.used
     q.credit=item.credit
     q.exhausted=nil
+    q.drained=nil
     q.jointMax=item.jointMax
 end
 `;

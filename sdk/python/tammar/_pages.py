@@ -41,8 +41,13 @@ def _lanes(lanes):
 
 
 def event_dict(row):
-    return dict(eventId=row.event_id, type=row.type, payload=row.payload, scheduledAt=row.scheduled_at_ms,
-                expiresAt=row.expires_at_ms, attempt=row.attempt, receipt=row.receipt, ackDueAt=row.ack_due_at_ms)
+    event = dict(eventId=row.event_id, type=row.type, payload=row.payload, scheduledAt=row.scheduled_at_ms,
+                 expiresAt=row.expires_at_ms, attempt=row.attempt, receipt=row.receipt, ackDueAt=row.ack_due_at_ms)
+    if row.fair_key is not None:
+        event["fairKey"] = row.fair_key
+    if row.cost is not None:
+        event["cost"] = row.cost
+    return event
 
 
 def _owner_args(worker):
@@ -135,6 +140,8 @@ class Pages:
         return count
 
     async def turn_event_blocks(self, lane, group, previous, limit=512, **options):
+        if options.get("fair"):
+            raise ValueError("Blocks cannot hold events of several customers")
         number(limit, 1, 1000)
         previous = tuple(previous)
         tokens, expected = self._tickets(lane, group, previous) if previous else ((), 0)
@@ -382,6 +389,7 @@ class Pages:
                     result.append(dict(lane=int(lane), scheduled=bool(scheduled),
                                        **self._fanout_page(int(lane), rows, cache)))
                 return expected, result
+        await self._declared.check_idle()
         return expected, []
 
     async def consume_ready_fanout_blocks(self, limit=512, **options):

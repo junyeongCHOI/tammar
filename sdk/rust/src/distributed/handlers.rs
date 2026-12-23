@@ -1,6 +1,10 @@
 use super::*;
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Condvar, Mutex,
+    },
     thread,
     time::Instant,
 };
@@ -49,10 +53,22 @@ impl DistributedQueue {
         group: &str,
         limit: usize,
         options: ReadOptions<'_>,
-        mut handler: impl FnMut(&Delivery) -> Result<()>,
+        handler: impl FnMut(&Delivery) -> Result<()>,
     ) -> Result<usize> {
         let started = Instant::now();
         let (rows, clock) = self.claim(lane, group, limit, options, true)?;
+        self.process_page(lane, group, &rows, clock, started, handler)?;
+        Ok(rows.len())
+    }
+    fn process_page(
+        &self,
+        lane: i64,
+        group: &str,
+        rows: &[Delivery],
+        clock: i64,
+        started: Instant,
+        mut handler: impl FnMut(&Delivery) -> Result<()>,
+    ) -> Result<()> {
         let mut ok = Vec::with_capacity(rows.len());
         let mut failed = Vec::new();
         // Most failures share the first reason. Name only the receipts that differ.
@@ -69,7 +85,7 @@ impl DistributedQueue {
             Ok(())
         };
         let mut earliest = i64::MAX;
-        for row in &rows {
+        for row in rows {
             let now = || clock + started.elapsed().as_millis() as i64;
             if earliest.saturating_sub(now()) <= 10 {
                 ack(&mut ok)?;
@@ -112,10 +128,10 @@ impl DistributedQueue {
         if let Some(cause) = error {
             return Err(cause);
         }
-        Ok(rows.len())
+        Ok(())
     }
 
-    /// Stop polling on cancellation or the first error and join all active handlers.
+    /// Poll until cancellation and join all active handlers. Errors go to `on_idle_error`.
     pub fn run_event_workers(
         &self,
         lane: i64,
@@ -137,6 +153,7 @@ impl DistributedQueue {
             handler,
         )
     }
+    /// Errors of handlers, settlements and connections go to `pool.on_error`, and polling goes on.
     pub fn run_pool(
         &self,
         lane: i64,
@@ -148,6 +165,41 @@ impl DistributedQueue {
         if !(1..=16).contains(&pool.max) || pool.idle.is_zero() {
             return Err("Invalid pool bounds".into());
         }
+        check_name(group)?;
+        super::limit(pool.limit)?;
+        // Invalid options would fail every poll.
+        if let Some(worker) = pool.read.worker {
+            check_name(worker)?;
+        }
+        if pool.max_in_flight == Some(0)
+            || pool.read.max_cost == Some(0)
+            || pool.read.max_cost.is_some() && !pool.read.fair
+            || pool.read.read_shard.is_some_and(|i| i as usize >= self.n())
+        {
+            return Err("Invalid pool options".into());
+        }
+        let seats = pool.max_in_flight.map(Seats::new);
+        let handler = |row: &Delivery| {
+            catch_unwind(AssertUnwindSafe(|| handler(row)))
+                .unwrap_or_else(|_| Err("Handler panicked".into()))
+        };
+        let poll = |seat: &mut Option<Seat>, started| -> Result<(usize, Result<()>)> {
+            let limit = seat.as_ref().map_or(pool.limit, |seat| seat.held);
+            let (rows, clock) = self.claim(lane, group, limit, pool.read, true)?;
+            if let Some(seat) = seat {
+                seat.keep(rows.len());
+            }
+            let result = self.process_page(lane, group, &rows, clock, started, handler);
+            Ok((rows.len(), result))
+        };
+        let fail = |error: Box<dyn std::error::Error + Send + Sync>| match pool.on_error {
+            _ if self.0.closed.load(Ordering::Acquire) => Err(error),
+            Some(on_error) => on_error(&*error),
+            None => {
+                self.report(&*error);
+                Ok(())
+            }
+        };
         let mut controller=self.adaptive_workers(json!({"max":pool.max,"min":pool.min,"initial":pool.min,"targetLatencyMs":pool.target_latency_ms}))?;
         let width = std::sync::atomic::AtomicUsize::new(controller.concurrency());
         let halted = AtomicBool::new(false);
@@ -161,14 +213,20 @@ impl DistributedQueue {
                     thread::park_timeout(Duration::from_secs(1));
                     continue;
                 }
-                let t = Instant::now();
-                let n = match self.process_events(lane, group, pool.limit, pool.read, &handler) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        halted.store(true, Ordering::Release);
-                        return Err(e);
+                let mut seat = None;
+                if let Some(seats) = &seats {
+                    seat = seats.take(pool.limit);
+                    if seat.is_none() {
+                        continue;
                     }
-                };
+                }
+                let t = Instant::now();
+                let (n, result) = poll(&mut seat, t).unwrap_or_else(|error| (0, Err(error)));
+                drop(seat);
+                if let Err(error) = result.or_else(&fail) {
+                    halted.store(true, Ordering::Release);
+                    return Err(error);
+                }
                 {
                     let mut counters = stats.lock().unwrap();
                     counters[0] += 1;
@@ -243,6 +301,56 @@ pub struct WorkerPool<'a> {
     pub idle: Duration,
     pub max_idle: Duration,
     pub target_latency_ms: u32,
+    /// Bounds the deliveries that the whole pool holds.
+    pub max_in_flight: Option<usize>,
+    /// Receives each error. Return one to stop the pool. `None` reports to `on_idle_error`.
+    pub on_error: Option<&'a PoolErrorHandler<'a>>,
+}
+pub type PoolErrorHandler<'a> =
+    dyn Fn(&(dyn std::error::Error + Send + Sync + 'static)) -> Result<()> + Sync + 'a;
+
+/// Deliveries that a pool may still claim.
+struct Seats {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+/// Seats reserved before a claim. Dropping them gives them back.
+struct Seat<'a> {
+    seats: &'a Seats,
+    held: usize,
+}
+impl Seats {
+    fn new(free: usize) -> Self {
+        Self {
+            free: Mutex::new(free),
+            freed: Condvar::new(),
+        }
+    }
+    /// None after a short wait, so that a worker can notice a stop.
+    fn take(&self, limit: usize) -> Option<Seat<'_>> {
+        let free = self.free.lock().unwrap();
+        let (mut free, _) = self
+            .freed
+            .wait_timeout_while(free, Duration::from_millis(100), |free| *free == 0)
+            .unwrap();
+        let held = limit.min(*free);
+        *free -= held;
+        (held > 0).then_some(Seat { seats: self, held })
+    }
+}
+impl Seat<'_> {
+    fn keep(&mut self, count: usize) {
+        if count < self.held {
+            *self.seats.free.lock().unwrap() += self.held - count;
+            self.held = count;
+            self.seats.freed.notify_all();
+        }
+    }
+}
+impl Drop for Seat<'_> {
+    fn drop(&mut self) {
+        self.keep(0);
+    }
 }
 impl Default for WorkerPool<'_> {
     fn default() -> Self {
@@ -254,6 +362,8 @@ impl Default for WorkerPool<'_> {
             idle: Duration::from_millis(10),
             max_idle: Duration::from_secs(1),
             target_latency_ms: 25,
+            max_in_flight: None,
+            on_error: None,
         }
     }
 }

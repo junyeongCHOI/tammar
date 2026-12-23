@@ -85,10 +85,8 @@ fn publish(q: &DistributedQueue, lane: i64, jobs: &[Job]) {
     let events: Vec<Event> = jobs
         .iter()
         .map(|j| Event {
-            id: j.id,
-            kind: "job",
-            payload: &j.payload,
             scheduled_at_ms: j.at,
+            ..Event::new(j.id, "job", &j.payload)
         })
         .collect();
     assert_eq!(q.publish_events(lane, &events, None).unwrap(), jobs.len());
@@ -2325,4 +2323,42 @@ fn a_recovery_plans_again_without_a_gone_object() {
     assert_eq!(ids(&drain_with_limit(&peer, 1, "a", 512)), want(&batch));
     peer.close().unwrap();
     wipe(&name);
+}
+
+#[test]
+fn fair_queues_survive_a_lost_namespace() {
+    if !enabled() {
+        return;
+    }
+    let name = namespace();
+    let store = Arc::new(MemoryPersistenceStore::default());
+    let q = open(&name, &store);
+    group(&q, 1, "g", Default::default());
+    q.maintain_persistence(false).unwrap();
+    for sweep in [false, true] {
+        for (key, n) in [("고객-가", 20), ("고객-나", 3)] {
+            let events: Vec<_> = (0..n)
+                .map(|_| Event::new(Uuid::new_v4(), "job", b"x").fair(key, 2))
+                .collect();
+            assert_eq!(q.publish_events(1, &events, None).unwrap(), n);
+        }
+        sleep(60);
+        q.maintain_persistence(sweep).unwrap();
+    }
+    wipe(&name);
+    let next = open(&name, &store);
+    group(&next, 1, "g", Default::default());
+    next.maintain_persistence(false).unwrap();
+    let read = ReadOptions {
+        fair: true,
+        ..Default::default()
+    };
+    let rows = next.consume_with(1, "g", 100, read).unwrap();
+    let count = |key| {
+        let mine = rows.iter().filter(|d| d.fair_key.as_deref() == Some(key));
+        mine.count()
+    };
+    assert_eq!((rows.len(), count("고객-가"), count("고객-나")), (46, 40, 6));
+    next.close().unwrap();
+    q.close().unwrap();
 }

@@ -20,7 +20,7 @@ export interface AutoBatchOptions {
   readonly maxPendingBytes?: number;
 }
 
-type Kind = 's1' | 'event' | 'text' | 'scheduled';
+type Kind = 's1' | 'event' | 'keyed' | 'text' | 'scheduled';
 /** One type of a mixed batch. Its frames are immediate up to one index and scheduled up to the next. */
 export interface Section {
   type: string;
@@ -51,6 +51,8 @@ export interface Batch {
   splitOnRetry?: boolean[];
   /** Lifetimes and requirements of single events that only share a command. */
   each?: Pick<Batch, 'ttl' | 'requiredGroups'>[];
+  /** Some events have a fair key. Those keep records of their own. */
+  keyed?: boolean;
   /** The new events, found by a read-only check of a partial replay. */
   fresh?: boolean[];
 }
@@ -81,7 +83,7 @@ export function selectRows(b: Batch, indexes: number[], bodies = (b.frames ?? [b
   const frames = b.kind !== 'event' ? [byteaArray(rows)] : bodyFrames(due > 0 ? rows.slice(0, due) : rows);
   const immediateFrames = due > 0 ? frames.length : undefined;
   if (due > 0) frames.push(...bodyFrames(rows.slice(due)));
-  return { kind: b.kind, lane: b.lane, ttl: b.ttl, commonType: b.commonType, requiredGroups: b.requiredGroups,
+  return { kind: b.kind, keyed: b.keyed, lane: b.lane, ttl: b.ttl, commonType: b.commonType, requiredGroups: b.requiredGroups,
     requiredByType: b.requiredByType, ids: pick(b.ids), types: b.types && pick(b.types), dates: b.dates && pick(b.dates),
     timestamps: b.timestamps && due >= 0 ? pick(b.timestamps) : undefined,
     bodies: frames[0], frames: frames.length > 1 ? frames : undefined, immediateFrames };

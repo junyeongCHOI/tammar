@@ -50,7 +50,7 @@ local function promote(f)
     for gid,v in pairs(f.groups) do
         local a={last=f.n,parts={},nt=0}
         if v=='r' then
-            a.last=0; a.key=packetReady(f,gid); a.nt=f.ex and f.n or 0
+            a.last=0; a.key=f.fair and eventState.currentEntry(f,gid) or packetReady(f,gid); a.nt=f.ex and f.n or 0
         elseif type(v)=='string' then
             a.lo=-1; a.hi=-1
             a.parts[1]={first=1,n=f.n,root=string.sub(v,2)}
@@ -104,7 +104,8 @@ end
 local function sync(f,gid,v,old,batch)
     if f.clock then splitClock(f,batch) end
     if old~=v.last then
-        local key=v.last<f.n and prefix(gid,f.at)..ts(dueAt(f,v.last+1))..':'..f.seq..':'..f.body or nil
+        local key=v.last<f.n and (f.fair and eventState.frameEntry(f,gid,v.last,v.key)
+            or prefix(gid,f.at)..ts(dueAt(f,v.last+1))..':'..f.seq..':'..f.body) or nil
         if key~=v.key then
             if v.key then
                 if batch then batch.ready[#batch.ready+1]=v.key
@@ -267,7 +268,7 @@ local function finishSparse(k,d,e,receipt)
     storeSparse(f)
 end
 local function expanded(f,i,j,id,refs)
-    return {parent=f.body,slot=i,lane=f.lane,kind=f.kind,at=f.at and dueAt(f,i),
+    return {parent=f.body,slot=i,lane=not f.fair and f.lane or nil,kind=eventState.memberKind(f,j),at=f.at and dueAt(f,i),
         ex=expiry(f,i),grace=f.grace,body=f.separate and id or f.body,pos=not f.separate and (j-1),
         enc=f.enc,refs=refs,bytes=not f.separate and f.bytes or nil}
 end
@@ -366,6 +367,7 @@ local function expireIntact(f)
             required[#required+1]=gid
         end
         ready[#ready+1]=packetReady(f,gid)
+        if f.fair and f.at then ready[#ready+1]=eventState.queued(f,gid) end
         if not owner or owner==gid then timers[#timers+1]=row(gid,f.body) end
     end
     if #required==0 then
@@ -388,9 +390,9 @@ local function expireIntact(f)
     end
     call('ZREM',R,unpack(ready))
     call('ZREM',T,unpack(timers))
-    local delta=(1-f.n)*#ready
-    countExtra('ready',delta)
-    countExtra('timers',#timers-f.n*#ready)
+    local width=f.refs
+    countExtra('ready',(1-f.n)*width)
+    countExtra('timers',#timers-f.n*width)
     return #required*f.n
 end
 -- A read-only page can share decoded parents. Discards use the mutable edit cache.

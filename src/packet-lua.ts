@@ -146,7 +146,7 @@ local function addFair(batch,serial,keys)
                 shared[#shared+1]={id,x[7],{kind=kind,at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[6]},dest,due,order()}
             else
                 local fields,ready,timers=batch.fields,batch.ready,batch.timers
-                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},due,ex,order())
+                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},ex,eventState.stampMs(due)..':'..order())
                 fields[#fields+1]=keys[first]; fields[#fields+1]=record
                 ready[#ready+1]=0; ready[#ready+1]=entry
                 if ex then timers[#timers+1]=ex; timers[#timers+1]=row(dest[1],id) end
@@ -721,13 +721,19 @@ local function forgetExpired(old)
     end
     local multi=redis.acl_check_cmd('HMGET',S,'x')
     for first=1,#old,32 do
-        local keys,fields={},{}
+        local keys,fields,lone={},{},{}
         for i=first,math.min(first+31,#old) do
             local id=old[i]
             if string.byte(id)==64 then
                 keys[#keys+1]=id
                 fields[#fields+1]='P:'..id
+            elseif multi then lone[#lone+1]=id
             else forgetHistory(id) end
+        end
+        if #lone>0 then
+            local names={}
+            for i=1,#lone do names[i]=skey(lone[i]) end
+            eventState.forget(lone,names)
         end
         local raw=multi and #keys>1 and call('HMGET',S,unpack(fields))
         local expired,remove,extra={},{},0

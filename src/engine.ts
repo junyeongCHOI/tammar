@@ -2,7 +2,7 @@ import { retentionControl, retentionValidation } from './retention-lua.js';
 import { DeclaredGroups } from './declared-groups.js';
 import { PackedWrites, sealBody, type Packet } from './packed-writes.js';
 import { MAX_FANOUT } from './fanout.js';
-import { MIN_HINT_LANES, MAX_READY_PAGES, PAGE_FRAMES } from './events.js';
+import { MIN_HINT_LANES, MAX_READY_PAGES, PAGE_FRAMES, publishColumns } from './events.js';
 import type { AutoBatchOptions } from './auto-batch.js';
 import { directAck, offerOne, turnOne, turnFanout } from './single-lua.js';
 import { singleTemplate, singlePublish, singleTurn } from './single-wire.js';
@@ -20,6 +20,7 @@ import { controlLua, appliedLua } from './shard-control.js';
 import { groupBudgetLua, groupLua } from './group-script.js';
 import { legacyLua } from './legacy-lua.js';
 import { idleDispatch } from './dispatch-lua.js';
+import { singlePages } from './page-lua.js';
 import { eventLua, sharedAck } from './event-lua.js';
 
 /** The server may already have applied this command. */
@@ -325,7 +326,7 @@ function script(suffix: string, sharded = false) {
     common,
     'return (function()',
     commonHelpers,
-    suffix === eventLua ? directAck + sharedAck + idleDispatch : '',
+    suffix === eventLua ? directAck + sharedAck + idleDispatch + singlePages : '',
     groupBudgetLua,
     retentionValidation,
     sharded ? controlLua : '',
@@ -1354,6 +1355,13 @@ export class Engine {
         bodies.push(signatures);
       }
       if (schedule) bodies.push(schedule);
+    }
+    if (op === 'e:publish') {
+      const columns = publishColumns(params as { items: unknown[][] });
+      if (columns) {
+        params = { ...params, items: undefined, rows: columns.rows, vector: columns.ids.length };
+        bodies = [packIds(columns.ids), ...bodies];
+      }
     }
     const claim = op === 'e:claim' ? params as Claim : undefined;
     let flight: FrameFlight | undefined;

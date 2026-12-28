@@ -1,3 +1,4 @@
+import { only } from './only-lua.js';
 import { drainSingle } from './single-lua.js';
 export const counterLua = String.raw`
 -- Store unsigned counts as decimal strings. Only the low nine digits and
@@ -508,7 +509,7 @@ local function saveBudgets()
     writeCharges(budgetRows,updates)
 end
 
-${drainSingle}
+${only("singleRoute~=false or op=='e:prime'", drainSingle)}
 `;
 
 export const groupLua = String.raw`
@@ -534,7 +535,7 @@ if (op=='e:pages' and p.ids) or p.coalesced then
     singleRoute=call('HGET',F,'p')
     if singleRoute then return -4 end
 end
-if op~='g:maintain' and op~='l:tick' then
+if syncSingle and op~='g:maintain' and op~='l:tick' then
     local early=syncSingle()
     if early~=nil then return early end
 end

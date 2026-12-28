@@ -1,5 +1,5 @@
 import { EVENT_PAGE_BYTES } from './events.js';
-import { ringHelpers } from './fair-lua.js';
+import { ringTurn } from './fair-lua.js';
 
 export const sizes = String.raw`
 local pageBytes=${EVENT_PAGE_BYTES}
@@ -10,21 +10,14 @@ local function bodySize(data,enc)
 end
 `;
 
-export const pageHelpers = String.raw`
--- Put the prefix before each value. All of them have the same length, up to 2,048 of them.
-function eventState.prefixed(prefix,values)
-    local out={struct.unpack(string.rep('c'..#prefix+#values[1],#values),prefix..table.concat(values,prefix))}
-    out[#values+1]=nil
-    return out
-end
+export const bulk = String.raw`
 function eventState.bulk(command,key,args)
     for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
 end
-if p.fair or p.forget then
-    ${ringHelpers}
-end
--- Drop single events from the history, with the keys of their records and every receipt they kept.
-function eventState.forget(ids,keys)
+`;
+
+/** Drop the single events ids from the history, with their records, the keys, and every receipt those kept. */
+export const forgetSingles = (bulk: string) => String.raw`
     local fields={}
     for i,record in ipairs(call('HMGET',S,unpack(keys))) do
         fields[#fields+1]=keys[i]
@@ -32,31 +25,38 @@ function eventState.forget(ids,keys)
             for j=string.byte(record)==126 and 34 or 44,#record,36 do fields[#fields+1]='t:'..string.sub(record,j,j+35) end
         end
     end
-    eventState.bulk('HDEL',S,fields)
+    ${bulk}('HDEL',S,fields)
     call('ZREM',H,unpack(ids))
-end
+`;
+
+/** Put the prefix before each of the values and store them as out. All have the same length, up to 2,048 of them. */
+export const prefixed = (out: string, prefix: string, values: string) => String.raw`
+    ${out}={struct.unpack(string.rep('c'..#(${prefix})+#${values}[1],#${values}),${prefix}..table.concat(${values},${prefix}))}
+    ${out}[#${values}+1]=nil
 `;
 
 // What a claim has gathered, its receipts and its bodies.
 export const claimPage = String.raw`
-    local out,claimed,bytes=unpack(eventState.partial or {{},0,0})
-    local seed=p.seed
+    local out,claimed,bytes={},0,0
+    if eventState.partial then out,claimed,bytes=unpack(eventState.partial) end
+    local seed,shard,base,tail=p.seed
     -- The odd stride keeps 24-bit prefixes unique within the call. The first two digits name the shard.
-    local shard,base,tail=string.sub(seed,1,2),tonumber(string.sub(seed,3,8),16),string.sub(seed,9)
     local function token()
         if claimed==0 then return seed end
+        if not base then shard,base,tail=string.sub(seed,1,2),tonumber(string.sub(seed,3,8),16),string.sub(seed,9) end
         return string.format('%s%06x%s',shard,(base+claimed*10368889)%16777216,tail)
     end
     local missing,unreadable
     -- The bodies of the next few picks are read along.
-    local loaded,largest,span={},0,1
+    local loaded,largest,span=false,0,1
     local function readBody(key,enc,keys,at)
         if enc and not p.decode then unreadable=true; return nil end
-        local data=loaded[key]
-        if data==nil then
+        local data=loaded and loaded[key]
+        if not data then
             local last=keys and math.min(#keys,at+span-1,at+math.floor((pageBytes-bytes)/math.max(1,largest))-1)
             if last and last>at then
                 local found=call('HMGET',B,unpack(keys,at,last))
+                loaded=loaded or {}
                 for i=at,last do loaded[keys[i]]=found[i-at+1] end
                 data=loaded[key]
             else data=call('HGET',B,key) end
@@ -85,7 +85,8 @@ const ackSingles = String.raw`
             else rest[#rest+1]=receipt end
         end
         if count>0 then
-            local names=prefixed('t:',receipts)
+            local names
+            ${prefixed('names', "'t:'", 'receipts')}
             local found=call('HMGET',S,unpack(names))
             local held=0
             for i=1,count do
@@ -99,7 +100,8 @@ const ackSingles = String.raw`
         end
         if count>0 then
             local fields=skeys(events)
-            local found,settled=call('HMGET',S,unpack(fields)),grace~=false and prefixed('+',owners)
+            local found,settled=call('HMGET',S,unpack(fields))
+            if grace~=false then ${prefixed('settled', "'+'", 'owners')} end
             local gone,kept,signed,timers,ids,history,seen,n,h={},{},{},{},{},{},{},0,0
             for i=1,count do
                 local receipt,record=receipts[i],found[i]
@@ -150,19 +152,6 @@ const ackSingles = String.raw`
 // Serves each customer once, in the order of the ring, as long as no customer is due a second turn.
 const claimSingles = String.raw`
     local find,rep=string.find,string.rep
-    local ring,ready,skip=idx(1),'['..gid..'|2|',#gid+17
-    local due=gid..'|3|'
-    eventState.moved=call('ZRANGEBYLEX',R,'['..due,'['..due..string.format('%016.0f',now)..'~','LIMIT',0,math.max(256,2*n))
-    if eventState.moved[1] then return end
-    local clock=call('HGET',idx(2),gid)
-    local size=math.min(n,256)+1
-    local page=call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMIT',0,size)
-    if not page[1] then return end
-    local rows=call('ZRANGEBYLEX',R,ready..sub(page[1],skip+1)..'\001','('..gid..'|2|'..sub(page[1],skip+1)..'\002',
-        'LIMIT',0,math.min(256,math.ceil(n/#page)+1))
-    eventState.ahead={clock=clock,page=page,list=rows}
-    -- A few customers with long queues take many turns.
-    if not rows[1] or byte(rows[1],-37)==64 or (rows[2] and #page<=n/2) then return end
     clock=tonumber(clock) or 1000000000000
     local picks,keys,costs,tags,deep,joined,ids={},{},{},{},{},{},{}
     local at,known,r,width,limit,total,limited=1,1,1,rows[2] and 1 or 4,math.min(256,math.ceil(n/#page)+1),0
@@ -243,7 +232,8 @@ const claimSingles = String.raw`
     local base,starts=tonumber(sub(seed,3,8),16),{}
     for i=1,k do starts[i]=(base+(i-1)*10368889)%16777216 end
     local receipts={struct.unpack(rep('c38',k),string.format(rep('t:'..sub(seed,1,2)..'%06x'..sub(seed,9),k),unpack(starts)))}
-    local owners=prefixed(gid..':',ids)
+    local owners
+    ${prefixed('owners', "gid..':'", 'ids')}
     local deadline=tostring(now+decode(eventState.raw).ackTimeoutMs)
     local leased='",'..deadline..','..encode(p.worker or false)
     local out,records,timers={},{},{}
@@ -299,7 +289,7 @@ const claimSingles = String.raw`
     clock=math.max(clock,tags[claimed])
     local busy=limited or more or next(deep) or page[at]
         or (#page==size and call('ZRANGEBYLEX',ring,'('..page[size],'('..gid..'}','LIMIT',0,1)[1])
-    local drained,adds,places,forget={},{},{},{}
+    local drained,drops,adds,rows,forget={},{},{},{},{}
     local spent,set,last,value,parked,group,size=0,0
     for i=1,claimed do
         local cost,key=costs[i],keys[i]
@@ -312,16 +302,17 @@ const claimSingles = String.raw`
         local name=gid..'|'..key
         spent=spent+cost
         if deep[i] then
-            places[set+1]=name; places[set+2]=value; set=set+2
+            rows[set+1]=name; rows[set+2]=value; set=set+2
             adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
         elseif parked then
             if not group then group,size={},0; drained[value]=group end
-            places[set+1]=name; places[set+2]=parked; set=set+2
+            rows[set+1]=name; rows[set+2]=parked; set=set+2
             size=size+1; group[size]=key
         else forget[#forget+1]=name end
     end
     local function member(i) return gid..'|'..string.format('%016.0f',tags[i])..keys[i] end
-    eventState.turn(gid,busy,clock,true,drained,{},adds,places,forget,member(1),member(claimed))
+    local low,high=member(1),member(claimed)
+    ${ringTurn}
     eventState.ahead=nil
     if more then
         local served={}
@@ -341,44 +332,67 @@ if (op=='e:claim' and p.fair and p.decode and p.limit>0 and not p.previous and n
     and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     singleRoute=call('HGET',F,'p')
     local layout=redis.pcall('HGET',S,'#bin')
-    local gid=call('HGET',C,'n:'..p.lane..':'..p.name)
-    local reply=not singleRoute and gid and (not layout or layout=='2')
-        and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1] and (function()
+    local gid,n,reply=call('HGET',C,'n:'..p.lane..':'..p.name),p.limit
+    local sub,byte=string.sub,string.byte
+    -- The full script takes over whatever was read here. It builds many helpers, so leave before building any.
+    repeat
+        if singleRoute or not gid or (layout and layout~='2') then break end
         eventState.gid,eventState.layout=gid,layout
-        local n=p.limit
+        local due=call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,n and math.min(256,math.max(16,n)) or 1)
+        if n then eventState.due=due end
+        if due[1] then break end
+        local ring,ready,skip,size,clock,page,rows=idx(1),'['..gid..'|2|',#gid+17
         if n then
             local raw=call('HGET',C,'g:'..gid)
             eventState.raw=raw
-            if not raw or string.find(raw,'"paused":true',1,true) or string.find(raw,'"capacity":[^f]')
-                or (call('HGET',G,'l'..p.lane) or '[]')~='[]' then return end
+            if not raw or string.find(raw,'paused":true',1,true) or not string.find(raw,'capacity":false',1,true) then break end
+            due=gid..'|3|'
+            eventState.moved=call('ZRANGEBYLEX',R,'['..due,'['..due..'000'..now..'~','LIMIT',0,math.max(256,2*n))
+            if eventState.moved[1] then break end
+            clock=call('HGET',idx(2),gid)
+            size=math.min(n,256)+1
+            page=call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMIT',0,size)
+            if not page[1] then break end
+            rows=call('ZRANGEBYLEX',R,ready..sub(page[1],skip+1)..'\001','('..gid..'|2|'..sub(page[1],skip+1)..'\002',
+                'LIMIT',0,math.min(256,math.ceil(n/#page)+1))
+            eventState.ahead={clock=clock,page=page,list=rows}
+            -- A few customers with long queues take many turns.
+            if not rows[1] or byte(rows[1],-37)==64 or (rows[2] and #page<=n/2)
+                or (call('HGET',G,'l'..p.lane) or '[]')~='[]' then break end
         end
-        local sub,byte,bulk=string.sub,string.byte,eventState.bulk
-        local ok=redis.acl_check_cmd
-        local function permitted()
-            return ok('HMGET',S,'x') and ok('ZREMRANGEBYLEX',R,'-','+') and eventState.canSettle(ok,true)
-                and (not A or eventState.canDispatch(ok))
-        end
-        local prefixed=eventState.prefixed
-        local function skeys(ids)
-            if not layout then return prefixed('s:',ids) end
-            local out={}
-            for i=1,#ids do out[i]=eventState.rawId(ids[i]) end
-            return out
-        end
-        -- Frames wait for the sweep of a call that handles frames, unless they fill the page.
-        local function forgetDue(limit)
-            local due,old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,limit),{}
-            for _,id in ipairs(due) do if byte(id)~=64 then old[#old+1]=id end end
-            if #old>0 then eventState.forget(old,skeys(old)); freed=true end
-            return #old>0 or #due<limit
-        end
-        if not n then
-            if not permitted() then return end
-            ${ackSingles}
-        end
-        ${sizes}
-        ${claimSingles}
-    end)()
+        reply=(function()
+            ${bulk}
+            local bulk=eventState.bulk
+            local ok=redis.acl_check_cmd
+            local function permitted()
+                return ok('HMGET',S,'x') and ok('ZREMRANGEBYLEX',R,'-','+') and eventState.canSettle(ok,true)
+                    and (not A or eventState.canDispatch(ok))
+            end
+            local function skeys(ids)
+                local out={}
+                if not layout then ${prefixed('out', "'s:'", 'ids')}; return out end
+                for i=1,#ids do out[i]=eventState.rawId(ids[i]) end
+                return out
+            end
+            -- Frames wait for the sweep of a call that handles frames, unless they fill the page.
+            local function forgetDue(limit)
+                local due,old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,limit),{}
+                for _,id in ipairs(due) do if byte(id)~=64 then old[#old+1]=id end end
+                if #old>0 then
+                    local ids,keys=old,skeys(old)
+                    ${forgetSingles('bulk')}
+                    freed=true
+                end
+                return #old>0 or #due<limit
+            end
+            if not n then
+                if not permitted() then return end
+                ${ackSingles}
+            end
+            ${sizes}
+            ${claimSingles}
+        end)()
+    until true
     if reply then
         idle(B,S,H)
         if p.leaseClock and p.limit then reply[#reply+1]=now end

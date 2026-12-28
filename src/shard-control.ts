@@ -146,8 +146,10 @@ if p.ticket then
         local paid=call('HGET',G,'#paid')
         if paid and paid~='' then return paid end
     end
-    local blocked=syncSingle()
-    if blocked~=nil then return blocked end
+    if syncSingle then
+        local blocked=syncSingle()
+        if blocked~=nil then return blocked end
+    end
     ${counterLua}
     if op=='m:quote' then
         -- Persist a single plan so recovery follows exactly the same donor order.
@@ -314,7 +316,7 @@ if op=='m:hold' then
             blocked='Subscription permissions required'
         end
     end
-    if not blocked then
+    if syncSingle and not blocked then
         local early=syncSingle()
         if early~=nil then return early end
     end

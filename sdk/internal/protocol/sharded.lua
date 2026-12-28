@@ -271,87 +271,6 @@ end
 
 end
 
--- Put the prefix before each value. All of them have the same length, up to 2,048 of them.
-function eventState.prefixed(prefix,values)
-    local out={struct.unpack(string.rep('c'..#prefix+#values[1],#values),prefix..table.concat(values,prefix))}
-    out[#values+1]=nil
-    return out
-end
-function eventState.bulk(command,key,args)
-    for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
-end
-if p.fair or p.forget then
-
--- Write the ring after a claim. The members from first to last leave it, like drops. The drained customers,
--- by tag, keep their tags until the clock passes them.
-function eventState.turn(gid,busy,clock,claimed,drained,drops,adds,rows,forget,first,last)
-    local ring,tags,bulk=idx(1),idx(2),eventState.bulk
-    -- With no work left in any subscription, the tags and the ring go at once.
-    if not busy and redis.acl_check_cmd('UNLINK',ring,tags)
-        and not call('ZRANGEBYLEX',ring,'-','('..gid..'|','LIMIT',0,1)[1]
-        and not call('ZRANGEBYLEX',ring,'['..gid..'~','+','LIMIT',0,1)[1] then
-        call('UNLINK',ring,tags)
-        return
-    end
-    -- Up to 128 customers with one tag share a member.
-    for value,group in pairs(drained) do
-        for i=1,#group,128 do
-            local keys=table.concat(group,'\001',i,math.min(#group,i+127))
-            adds[#adds+1]='0'; adds[#adds+1]=gid..'}'..value..(#group>i and '\001' or '')..keys
-        end
-    end
-    local budget,from,till=busy and 128 or 1000,'['..gid..'}','('..gid..(busy and '}'..string.format('%016.0f',clock+1) or '~')
-    local size,more=4
-    repeat
-        local old=call('ZRANGEBYLEX',ring,from,till,'LIMIT',0,size)
-        more=#old==size
-        for _,member in ipairs(old) do
-            if budget<=0 then more=true; break end
-            drops[#drops+1]=member
-            budget=budget-eventState.parked(tags,gid,member,forget)
-            -- Members of many customers are long, so read a few of them at a time.
-            from='('..member; size=string.byte(member,#gid+18)==1 and 4 or 128
-        end
-    until not more or budget<=0
-    if not busy and not more then forget[#forget+1]=gid
-    elseif claimed then rows[#rows+1]=gid; rows[#rows+1]=eventState.clock(clock) end
-    if first then call('ZREMRANGEBYLEX',ring,'['..first,'['..last) end
-    bulk('ZREM',ring,drops)
-    bulk('ZADD',ring,adds)
-    bulk('HDEL',tags,forget)
-    bulk('HSET',tags,rows)
-end
--- A value above 64 bytes keeps the tags in a hash table. Valkey would scan up to 512 shorter ones for each customer.
-function eventState.clock(value) return string.format('%065.0f',value) end
--- Collect the names of the drained customers in a ring member whose tag they still have.
-function eventState.parked(tags,gid,member,names)
-    local tag,keys=string.sub(member,#gid+2,#gid+17),string.sub(member,#gid+18)
-    if string.byte(keys)~=1 then names[#names+1]=gid..'|'..keys; return 1 end
-    local found,count,kept={},0,#names
-    for name in string.gmatch(string.gsub(keys,'\001','\001'..gid..'|'),'[^\001]+') do count=count+1; found[count]=name end
-    tag='p'..tag
-    local old=call('HMGET',tags,unpack(found))
-    for i=1,count do
-        if old[i]==tag then kept=kept+1; names[kept]=found[i] end
-    end
-    return count
-end
-
-end
--- Drop single events from the history, with the keys of their records and every receipt they kept.
-function eventState.forget(ids,keys)
-    local fields={}
-    for i,record in ipairs(call('HMGET',S,unpack(keys))) do
-        fields[#fields+1]=keys[i]
-        if record then
-            for j=string.byte(record)==126 and 34 or 44,#record,36 do fields[#fields+1]='t:'..string.sub(record,j,j+35) end
-        end
-    end
-    eventState.bulk('HDEL',S,fields)
-    call('ZREM',H,unpack(ids))
-end
-
-
 local hints,hintWindow
 if op=='e:dispatch' then
     hintWindow=math.max(8,p.maxPages)
@@ -375,39 +294,78 @@ if (op=='e:claim' and p.fair and p.decode and p.limit>0 and not p.previous and n
     and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     singleRoute=call('HGET',F,'p')
     local layout=redis.pcall('HGET',S,'#bin')
-    local gid=call('HGET',C,'n:'..p.lane..':'..p.name)
-    local reply=not singleRoute and gid and (not layout or layout=='2')
-        and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1] and (function()
+    local gid,n,reply=call('HGET',C,'n:'..p.lane..':'..p.name),p.limit
+    local sub,byte=string.sub,string.byte
+    -- The full script takes over whatever was read here. It builds many helpers, so leave before building any.
+    repeat
+        if singleRoute or not gid or (layout and layout~='2') then break end
         eventState.gid,eventState.layout=gid,layout
-        local n=p.limit
+        local due=call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,n and math.min(256,math.max(16,n)) or 1)
+        if n then eventState.due=due end
+        if due[1] then break end
+        local ring,ready,skip,size,clock,page,rows=idx(1),'['..gid..'|2|',#gid+17
         if n then
             local raw=call('HGET',C,'g:'..gid)
             eventState.raw=raw
-            if not raw or string.find(raw,'"paused":true',1,true) or string.find(raw,'"capacity":[^f]')
-                or (call('HGET',G,'l'..p.lane) or '[]')~='[]' then return end
+            if not raw or string.find(raw,'paused":true',1,true) or not string.find(raw,'capacity":false',1,true) then break end
+            due=gid..'|3|'
+            eventState.moved=call('ZRANGEBYLEX',R,'['..due,'['..due..'000'..now..'~','LIMIT',0,math.max(256,2*n))
+            if eventState.moved[1] then break end
+            clock=call('HGET',idx(2),gid)
+            size=math.min(n,256)+1
+            page=call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMIT',0,size)
+            if not page[1] then break end
+            rows=call('ZRANGEBYLEX',R,ready..sub(page[1],skip+1)..'\001','('..gid..'|2|'..sub(page[1],skip+1)..'\002',
+                'LIMIT',0,math.min(256,math.ceil(n/#page)+1))
+            eventState.ahead={clock=clock,page=page,list=rows}
+            -- A few customers with long queues take many turns.
+            if not rows[1] or byte(rows[1],-37)==64 or (rows[2] and #page<=n/2)
+                or (call('HGET',G,'l'..p.lane) or '[]')~='[]' then break end
         end
-        local sub,byte,bulk=string.sub,string.byte,eventState.bulk
-        local ok=redis.acl_check_cmd
-        local function permitted()
-            return ok('HMGET',S,'x') and ok('ZREMRANGEBYLEX',R,'-','+') and eventState.canSettle(ok,true)
-                and (not A or eventState.canDispatch(ok))
+        reply=(function()
+
+function eventState.bulk(command,key,args)
+    for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
+end
+
+            local bulk=eventState.bulk
+            local ok=redis.acl_check_cmd
+            local function permitted()
+                return ok('HMGET',S,'x') and ok('ZREMRANGEBYLEX',R,'-','+') and eventState.canSettle(ok,true)
+                    and (not A or eventState.canDispatch(ok))
+            end
+            local function skeys(ids)
+                local out={}
+                if not layout then 
+    out={struct.unpack(string.rep('c'..#('s:')+#ids[1],#ids),'s:'..table.concat(ids,'s:'))}
+    out[#ids+1]=nil
+; return out end
+                for i=1,#ids do out[i]=eventState.rawId(ids[i]) end
+                return out
+            end
+            -- Frames wait for the sweep of a call that handles frames, unless they fill the page.
+            local function forgetDue(limit)
+                local due,old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,limit),{}
+                for _,id in ipairs(due) do if byte(id)~=64 then old[#old+1]=id end end
+                if #old>0 then
+                    local ids,keys=old,skeys(old)
+
+    local fields={}
+    for i,record in ipairs(call('HMGET',S,unpack(keys))) do
+        fields[#fields+1]=keys[i]
+        if record then
+            for j=string.byte(record)==126 and 34 or 44,#record,36 do fields[#fields+1]='t:'..string.sub(record,j,j+35) end
         end
-        local prefixed=eventState.prefixed
-        local function skeys(ids)
-            if not layout then return prefixed('s:',ids) end
-            local out={}
-            for i=1,#ids do out[i]=eventState.rawId(ids[i]) end
-            return out
-        end
-        -- Frames wait for the sweep of a call that handles frames, unless they fill the page.
-        local function forgetDue(limit)
-            local due,old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,limit),{}
-            for _,id in ipairs(due) do if byte(id)~=64 then old[#old+1]=id end end
-            if #old>0 then eventState.forget(old,skeys(old)); freed=true end
-            return #old>0 or #due<limit
-        end
-        if not n then
-            if not permitted() then return end
+    end
+    bulk('HDEL',S,fields)
+    call('ZREM',H,unpack(ids))
+
+                    freed=true
+                end
+                return #old>0 or #due<limit
+            end
+            if not n then
+                if not permitted() then return end
 
     local all,own,width,rest,done=p.ids,gid..':',#gid+37,{},0
     local ending,after,live,grace='',0
@@ -419,7 +377,11 @@ if (op=='e:claim' and p.fair and p.decode and p.limit>0 and not p.previous and n
             else rest[#rest+1]=receipt end
         end
         if count>0 then
-            local names=prefixed('t:',receipts)
+            local names
+
+    names={struct.unpack(string.rep('c'..#('t:')+#receipts[1],#receipts),'t:'..table.concat(receipts,'t:'))}
+    names[#receipts+1]=nil
+
             local found=call('HMGET',S,unpack(names))
             local held=0
             for i=1,count do
@@ -433,7 +395,11 @@ if (op=='e:claim' and p.fair and p.decode and p.limit>0 and not p.previous and n
         end
         if count>0 then
             local fields=skeys(events)
-            local found,settled=call('HMGET',S,unpack(fields)),grace~=false and prefixed('+',owners)
+            local found,settled=call('HMGET',S,unpack(fields))
+            if grace~=false then 
+    settled={struct.unpack(string.rep('c'..#('+')+#owners[1],#owners),'+'..table.concat(owners,'+'))}
+    settled[#owners+1]=nil
+ end
             local gone,kept,signed,timers,ids,history,seen,n,h={},{},{},{},{},{},{},0,0
             for i=1,count do
                 local receipt,record=receipts[i],found[i]
@@ -480,7 +446,7 @@ if (op=='e:claim' and p.fair and p.decode and p.limit>0 and not p.previous and n
     forgetDue(math.min(#p.ids,128))
     return done
 
-        end
+            end
 
 local pageBytes=67108864
 local function bodySize(data,enc)
@@ -491,19 +457,6 @@ end
 
 
     local find,rep=string.find,string.rep
-    local ring,ready,skip=idx(1),'['..gid..'|2|',#gid+17
-    local due=gid..'|3|'
-    eventState.moved=call('ZRANGEBYLEX',R,'['..due,'['..due..string.format('%016.0f',now)..'~','LIMIT',0,math.max(256,2*n))
-    if eventState.moved[1] then return end
-    local clock=call('HGET',idx(2),gid)
-    local size=math.min(n,256)+1
-    local page=call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMIT',0,size)
-    if not page[1] then return end
-    local rows=call('ZRANGEBYLEX',R,ready..sub(page[1],skip+1)..'\001','('..gid..'|2|'..sub(page[1],skip+1)..'\002',
-        'LIMIT',0,math.min(256,math.ceil(n/#page)+1))
-    eventState.ahead={clock=clock,page=page,list=rows}
-    -- A few customers with long queues take many turns.
-    if not rows[1] or byte(rows[1],-37)==64 or (rows[2] and #page<=n/2) then return end
     clock=tonumber(clock) or 1000000000000
     local picks,keys,costs,tags,deep,joined,ids={},{},{},{},{},{},{}
     local at,known,r,width,limit,total,limited=1,1,1,rows[2] and 1 or 4,math.min(256,math.ceil(n/#page)+1),0
@@ -584,7 +537,11 @@ end
     local base,starts=tonumber(sub(seed,3,8),16),{}
     for i=1,k do starts[i]=(base+(i-1)*10368889)%16777216 end
     local receipts={struct.unpack(rep('c38',k),string.format(rep('t:'..sub(seed,1,2)..'%06x'..sub(seed,9),k),unpack(starts)))}
-    local owners=prefixed(gid..':',ids)
+    local owners
+
+    owners={struct.unpack(string.rep('c'..#(gid..':')+#ids[1],#ids),gid..':'..table.concat(ids,gid..':'))}
+    owners[#ids+1]=nil
+
     local deadline=tostring(now+decode(eventState.raw).ackTimeoutMs)
     local leased='",'..deadline..','..encode(p.worker or false)
     local out,records,timers={},{},{}
@@ -640,7 +597,7 @@ end
     clock=math.max(clock,tags[claimed])
     local busy=limited or more or next(deep) or page[at]
         or (#page==size and call('ZRANGEBYLEX',ring,'('..page[size],'('..gid..'}','LIMIT',0,1)[1])
-    local drained,adds,places,forget={},{},{},{}
+    local drained,drops,adds,rows,forget={},{},{},{},{}
     local spent,set,last,value,parked,group,size=0,0
     for i=1,claimed do
         local cost,key=costs[i],keys[i]
@@ -653,16 +610,67 @@ end
         local name=gid..'|'..key
         spent=spent+cost
         if deep[i] then
-            places[set+1]=name; places[set+2]=value; set=set+2
+            rows[set+1]=name; rows[set+2]=value; set=set+2
             adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
         elseif parked then
             if not group then group,size={},0; drained[value]=group end
-            places[set+1]=name; places[set+2]=parked; set=set+2
+            rows[set+1]=name; rows[set+2]=parked; set=set+2
             size=size+1; group[size]=key
         else forget[#forget+1]=name end
     end
     local function member(i) return gid..'|'..string.format('%016.0f',tags[i])..keys[i] end
-    eventState.turn(gid,busy,clock,true,drained,{},adds,places,forget,member(1),member(claimed))
+    local low,high=member(1),member(claimed)
+
+local tagKeys,bulk=idx(2),eventState.bulk
+-- With no work left in any subscription, the tags and the ring go at once.
+if not busy and redis.acl_check_cmd('UNLINK',ring,tagKeys)
+    and not call('ZRANGEBYLEX',ring,'-','('..gid..'|','LIMIT',0,1)[1]
+    and not call('ZRANGEBYLEX',ring,'['..gid..'~','+','LIMIT',0,1)[1] then
+    call('UNLINK',ring,tagKeys)
+else
+    -- Up to 128 customers with one tag share a member.
+    for value,group in pairs(drained or {}) do
+        for i=1,#group,128 do
+            local keys=table.concat(group,'\001',i,math.min(#group,i+127))
+            adds[#adds+1]='0'; adds[#adds+1]=gid..'}'..value..(#group>i and '\001' or '')..keys
+        end
+    end
+    local budget,from,till=busy and 128 or 1000,'['..gid..'}','('..gid..(busy and '}'..string.format('%016.0f',clock+1) or '~')
+    local size,more=4
+    repeat
+        local old=call('ZRANGEBYLEX',ring,from,till,'LIMIT',0,size)
+        more=#old==size
+        for _,member in ipairs(old) do
+            if budget<=0 then more=true; break end
+            drops[#drops+1]=member
+
+    local tag,keys,count=string.sub(member,#gid+2,#gid+17),string.sub(member,#gid+18),1
+    if string.byte(keys)~=1 then forget[#forget+1]=gid..'|'..keys
+    else
+        local found={}
+        count=0
+        for name in string.gmatch(string.gsub(keys,'\001','\001'..gid..'|'),'[^\001]+') do count=count+1; found[count]=name end
+        tag='p'..tag
+        local old=call('HMGET',idx(2),unpack(found))
+        for i=1,count do
+            if old[i]==tag then forget[#forget+1]=found[i] end
+        end
+    end
+
+            budget=budget-count
+            -- Members of many customers are long, so read a few of them at a time.
+            from='('..member; size=string.byte(keys)==1 and 4 or 128
+        end
+    until not more or budget<=0
+    if not busy and not more then forget[#forget+1]=gid
+    elseif claimed>0 then rows[#rows+1]=gid; rows[#rows+1]='0000000000000000000000000000000000000000000000000'..string.format('%016.0f',clock) end
+    if low then call('ZREMRANGEBYLEX',ring,'['..low,'['..high) end
+    bulk('ZREM',ring,drops)
+    bulk('ZADD',ring,adds)
+    bulk('HDEL',tagKeys,forget)
+    bulk('HSET',tagKeys,rows)
+end
+
     eventState.ahead=nil
     if more then
         local served={}
@@ -672,7 +680,8 @@ end
     end
     return out
 
-    end)()
+        end)()
+    until true
     if reply then
         idle(B,S,H)
         if p.leaseClock and p.limit then reply[#reply+1]=now end
@@ -1080,14 +1089,16 @@ local function saveBudgets()
     writeCharges(budgetRows,updates)
 end
 
+local singleIds,grant,settle,checkpoint,syncSingle
+if singleRoute~=false or op=='e:prime' then
 
 -- Joint grants must match joint receipts when rebuilding delivery state.
-local function singleIds(value,joint)
+function singleIds(value,joint)
     if not joint then return decode(value) end
     assert(string.byte(value)==33,'Invalid fanout format')
     return decode(string.sub(value,2))
 end
-local function grant(route,lane,scheduled,ttl,ids,shape,stale,oldest,joint,rows)
+function grant(route,lane,scheduled,ttl,ids,shape,stale,oldest,joint,rows)
     local n=#ids
     local last=math.huge
     local args={}
@@ -1143,7 +1154,7 @@ local function grant(route,lane,scheduled,ttl,ids,shape,stale,oldest,joint,rows)
     return true
 end
 
-local function settle(lane,ids,policies,scheduled,meta,joint)
+function settle(lane,ids,policies,scheduled,meta,joint)
     local multi=#ids>1 and not joint
     local spent=meta.cap-meta.left
     if spent>0 then
@@ -1168,7 +1179,7 @@ end
 
 -- Only the counters change at a rate boundary. Avoid copying ready bodies
 -- while the earliest TTL and ACK deadline are still in the future.
-local function checkpoint(route)
+function checkpoint(route)
     local first,stale,cap,left,shape,groups=unpack(call('HMGET',F,'first','stale','cap','left','shape','ids'))
     if now<tonumber(first) or now>=tonumber(stale) then return false end
     local lane,_,scheduled,ttl,joint=unpack(decode(string.sub(route,2)))
@@ -1198,7 +1209,7 @@ local function checkpoint(route)
     return grant(route,lane,scheduled,ttl,ids,shape,tonumber(stale),nil,joint,policies)
 end
 
-local function syncSingle()
+function syncSingle()
     local route=singleRoute
     if route==nil then route=call('HGET',F,'p') end
     if not route then return end
@@ -1418,6 +1429,7 @@ local function syncSingle()
     call('DEL',F,J)
 end
 
+end
 
 
 local function retentionBlocked(t)
@@ -1588,8 +1600,10 @@ if p.ticket then
         local paid=call('HGET',G,'#paid')
         if paid and paid~='' then return paid end
     end
-    local blocked=syncSingle()
-    if blocked~=nil then return blocked end
+    if syncSingle then
+        local blocked=syncSingle()
+        if blocked~=nil then return blocked end
+    end
 
 -- Store unsigned counts as decimal strings. Only the low nine digits and
 -- a bounded request ever enter Lua arithmetic together.
@@ -1795,7 +1809,7 @@ if op=='m:hold' then
             blocked='Subscription permissions required'
         end
     end
-    if not blocked then
+    if syncSingle and not blocked then
         local early=syncSingle()
         if early~=nil then return early end
     end
@@ -2304,7 +2318,7 @@ if (op=='e:pages' and p.ids) or p.coalesced then
     singleRoute=call('HGET',F,'p')
     if singleRoute then return -4 end
 end
-if op~='g:maintain' and op~='l:tick' then
+if syncSingle and op~='g:maintain' and op~='l:tick' then
     local early=syncSingle()
     if early~=nil then return early end
 end
@@ -2951,6 +2965,11 @@ end
 end
 if not singlePublish or p.fair then
 
+function eventState.bulk(command,key,args)
+    for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
+end
+
+
 -- Returns its cost, its customer and the end of its type.
 do
     local find,sub=string.find,string.sub
@@ -2997,10 +3016,12 @@ function eventState.currentEntry(f,gid)
     local entry=eventState.queued(f,gid)
     return f.at and not call('ZSCORE',R,entry) and eventState.frameEntry(f,gid,0) or entry
 end
+if p.fair then
 -- Give each listed customer a place in the ring. Returned work lowers its tag by the unused cost.
 function eventState.join(names,refunds)
     local ring,tags=idx(1),idx(2)
-    local clocks,adds,drops,rows,stamps={},{},{},{},{}
+    local clocks,adds,drops,rows={},{},{},{}
+    local lastTag,value
     for i=1,#names,512 do
         local last=math.min(#names,i+511)
         local found=call('HMGET',tags,unpack(names,i,last))
@@ -3015,7 +3036,7 @@ function eventState.join(names,refunds)
                     local saved=call('HGET',tags,gid)
                     tag=tonumber(saved) or 1000000000000
                     clocks[gid]=tag
-                    if not saved then rows[#rows+1]=gid; rows[#rows+1]=eventState.clock(tag) end
+                    if not saved then rows[#rows+1]=gid; rows[#rows+1]='0000000000000000000000000000000000000000000000000'..ts(tag) end
                 end
                 local key=string.sub(name,#gid+2)
                 if old then
@@ -3024,8 +3045,7 @@ function eventState.join(names,refunds)
                     tag=parked and math.max(tonumber(old),tag) or tonumber(old)
                 end
                 if refund>0 then tag=tag-refund end
-                local value=stamps[tag]
-                if not value then value=ts(tag); stamps[tag]=value end
+                if tag~=lastTag then lastTag,value=tag,ts(tag) end
                 local n=#adds
                 adds[n+1]='0'; adds[n+2]=gid..'|'..value..key
                 n=#rows
@@ -3041,6 +3061,7 @@ function eventState.fairAllowed()
     local ok=redis.acl_check_cmd
     return ok('HMGET',idx(2),'x') and ok('HGET',idx(2),'x') and ok('HSET',idx(2),'x','x') and ok('HDEL',idx(2),'x')
         and ok('ZADD',idx(1),0,'x') and ok('ZREM',idx(1),'x') and ok('ZRANGEBYLEX',idx(1),'-','+')
+end
 end
 
 end
@@ -3341,27 +3362,29 @@ if op=='e:prime' then
 end
 
 end
-
--- Read-only probes catch key-type and ACL failures before publishing a record.
-local function keyError(command,key)
-    local result=redis.pcall(command,key)
-    if type(result)=='table' then return result end
-end
-local function counterValue(value)
-    -- Leave headroom for a whole batch and preserve exact Lua arithmetic.
-    return not value or (value=='0' or (#value<=15 and string.match(value,'^%-?[1-9]%d*$')))
-end
-
 -- Only publication can change the body count between preflight and wake.
 local publicationBodies
 -- These probes also prove whether the publication sweep has any work.
 local dueWork=false
-local function dueError(key)
+local keyError,counterValue,dueError,eventKeysError,packetCounters
+if op~='e:claim' and op~='e:ack' then
+
+-- Read-only probes catch key-type and ACL failures before publishing a record.
+function keyError(command,key)
+    local result=redis.pcall(command,key)
+    if type(result)=='table' then return result end
+end
+function counterValue(value)
+    -- Leave headroom for a whole batch and preserve exact Lua arithmetic.
+    return not value or (value=='0' or (#value<=15 and string.match(value,'^%-?[1-9]%d*$')))
+end
+
+function dueError(key)
     local head=redis.pcall('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)
     if head.err then return head end
     if head[1] then dueWork=true end
 end
-local function eventKeysError(sweep,ttl)
+function eventKeysError(sweep,ttl)
     publicationBodies=redis.pcall('HLEN',B)
     if type(publicationBodies)=='table' then return publicationBodies end
     return keyError('ZCARD',R)
@@ -3369,12 +3392,14 @@ local function eventKeysError(sweep,ttl)
         or (sweep and (dueError(T) or dueError(H) or keyError('ZCARD',D)))
         or (A and keyError('ZCARD',A))
 end
-local function packetCounters()
+function packetCounters()
     if counters then return unpack(counters,1,4) end
     if redis.acl_check_cmd('HMGET',S,'seq') then
         return unpack(call('HMGET',S,'seq','ready','timers','history'))
     end
     return call('HGET',S,'seq'),call('HGET',S,'ready'),call('HGET',S,'timers'),call('HGET',S,'history')
+end
+
 end
 -- One subscriber fits in the deduplication field. Return that field and its ready entry.
 -- A request without backslashes has no names to escape.
@@ -3386,7 +3411,7 @@ local function compact(gid,x,ex,order,cost,key)
         ..(x[7] and ',true,"' or ',false,"')..order..compactTail,
         fair and fair.entry(gid,x[3],x[4],order,x[1],cost,key) or prefix(gid,x[4])..order..':'..x[1]
 end
-eventState.fair,eventState.compact,eventState.share,eventState.stampMs=fair,compact,share,stampMs
+eventState.fair,eventState.compact,eventState.share=fair,compact,share
 if singlePublish and not p.validateOnly then
     local ok=redis.acl_check_cmd
     if not (ok('HSET',S,'x','x') and ok('HSET',B,'x','x') and ok('HINCRBY',S,'seq',1)
@@ -3418,7 +3443,7 @@ if singlePublish and not p.validateOnly and not A and not p.packed then
         local ex=p.ttl and due+p.ttl or false
         call('HSET',B,id,body(1))
         if #dest>1 then
-            share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7] or false},dest,due,ts(serial)..'0001')
+            share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7]},dest,due,ts(serial)..'0001')
         else
             local record,entry=compact(gid,x,ex,stampMs(due)..':'..ts(serial)..'0001')
             call('HSET',S,sigKey,record)
@@ -3428,6 +3453,13 @@ if singlePublish and not p.validateOnly and not A and not p.packed then
         if fair then fair.join() end
         return {1}
     end
+end
+if op=='e:publish' and not eventState.bulk then
+
+function eventState.bulk(command,key,args)
+    for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
+end
+
 end
 
 -- Wide packets keep one JSON object. Literal newlines isolate the member map
@@ -4107,9 +4139,22 @@ local function flushLeases(batch)
         countExtra('timers',batch.t)
     end
 end
+local function receiptKeys()
+    local roots={}
+    for i,token in ipairs(p.ids) do
+        if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
+        roots[i]='r:'..string.sub(token,1,34)
+    end
+    if not redis.acl_check_cmd('HMGET',S,'x') then return end
+    local keys=call('HMGET',S,unpack(roots))
+    return roots,keys
+end
+local releasePage,settlePacket,settleBlocks
+if p.ids or p.previous then
+
 -- Complete sole-owner leases directly from canonical packed headers. Every token
 -- must match before touching a body, timer or UUID. Other shapes use settleMany.
-local function releasePage(gid,keys,roots,records)
+function releasePage(gid,keys,roots,records)
     local sub,find,byte,match=string.sub,string.find,string.byte,string.match
     local prefix='{\n"lane":"'..p.lane..'","refs":1,\t"n":'
     local lease=',\n"groups":{"'..gid..'":{"root":"'
@@ -4188,17 +4233,7 @@ local function releasePage(gid,keys,roots,records)
     end
     return total
 end
-local function receiptKeys()
-    local roots={}
-    for i,token in ipairs(p.ids) do
-        if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
-        roots[i]='r:'..string.sub(token,1,34)
-    end
-    if not redis.acl_check_cmd('HMGET',S,'x') then return end
-    local keys=call('HMGET',S,unpack(roots))
-    return roots,keys
-end
-local function settlePacket(gid,root,n,offset,turn,offsets,receipt,key,record)
+function settlePacket(gid,root,n,offset,turn,offsets,receipt,key,record)
     key=key or call('HGET',S,'r:'..root)
     if not key then return false end
     local project=not edits and op~='e:fail' and gid
@@ -4232,7 +4267,7 @@ local function settlePacket(gid,root,n,offset,turn,offsets,receipt,key,record)
     return packets().settleLoaded(key,f,gid,root,n,offset,turn,offsets)
 end
 -- Intact blocks can settle without constructing the retry and fanout helpers.
-local function settleBlocks(gid,one)
+function settleBlocks(gid,one)
     if rawIds and #p.ids<=32 then
         local roots,keys,records
         if #p.ids==1 then
@@ -4265,6 +4300,8 @@ local function settleBlocks(gid,one)
         return packets().settleMany(gid,nil,roots,keys,records)
     end
     return packets().settleMany(gid)
+end
+
 end
 
 -- Keep the packet factory within Lua's captured variable limit.
@@ -4403,6 +4440,7 @@ end
 -- A keyed batch holds one frame per customer and type, then the lone events with records of their own.
 local function addFair(batch,serial,keys)
     local first,extra,shared=1,0,{}
+    batch.unseen={}
     local function order() return serial..string.format('%04d',first) end
     for i,x in ipairs(p.fair) do
         local dest,frame=x.dest,p.frames[i]
@@ -4428,7 +4466,7 @@ local function addFair(batch,serial,keys)
                 shared[#shared+1]={id,x[7],{kind=kind,at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[6]},dest,due,order()}
             else
                 local fields,ready,timers=batch.fields,batch.ready,batch.timers
-                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},ex,eventState.stampMs(due)..':'..order())
+                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},ex,ts(due)..':'..order())
                 fields[#fields+1]=keys[first]; fields[#fields+1]=record
                 ready[#ready+1]=0; ready[#ready+1]=entry
                 if ex then timers[#timers+1]=ex; timers[#timers+1]=row(dest[1],id) end
@@ -4443,7 +4481,7 @@ local function addFair(batch,serial,keys)
 end
 local function addPackets(dest,serial,keys,guard)
     local first,ix,extra=1,1,0
-    local batch={fields={},ready={},timers={},bodies={},timerExtra=0,unseen={}}
+    local batch={fields={},ready={},timers={},bodies={},timerExtra=0}
     local shared
     if p.fair then extra,shared=addFair(batch,serial,keys) end
     for k=1,p.fair and 0 or p.routes and #p.routes or 1 do
@@ -4474,8 +4512,8 @@ local function addPackets(dest,serial,keys,guard)
     end
     if guard then
         -- Lone events for several subscriptions are stored later, so the guarded write cannot check them.
-        for _,known in ipairs(batch.unseen[1] and call('HMGET',S,unpack(batch.unseen)) or {}) do
-            if known then return end
+        if batch.unseen and batch.unseen[1] then
+            for _,known in ipairs(call('HMGET',S,unpack(batch.unseen))) do if known then return end end
         end
         local fields=batch.fields
         if call('HSETEX',S,'FNX','FIELDS',#fields/2,unpack(fields))==0 then return end
@@ -4662,7 +4700,18 @@ local function forgetExpired(old)
         if #lone>0 then
             local names={}
             for i=1,#lone do names[i]=skey(lone[i]) end
-            eventState.forget(lone,names)
+            local ids,keys=lone,names
+
+    local fields={}
+    for i,record in ipairs(call('HMGET',S,unpack(keys))) do
+        fields[#fields+1]=keys[i]
+        if record then
+            for j=string.byte(record)==126 and 34 or 44,#record,36 do fields[#fields+1]='t:'..string.sub(record,j,j+35) end
+        end
+    end
+    flushArgs('HDEL',S,fields)
+    call('ZREM',H,unpack(ids))
+
         end
         local raw=multi and #keys>1 and call('HMGET',S,unpack(fields))
         local expired,remove,extra={},{},0
@@ -6684,7 +6733,8 @@ local function expireDue(due,limit,work,slow)
     return work,#due>=limit
 end
 local function sweep(limit,bounded)
-    local due=call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,limit)
+    local due=eventState.due or call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,limit)
+    eventState.due=nil
     -- Free old history before leases expand into records. Due leases keep half of a bounded pass.
     local share=bounded and math.min(256,limit) or limit
     if bounded then share=math.max(math.floor(share/2),share-#due) end
@@ -7010,8 +7060,10 @@ elseif op=='e:publish' and p.validateOnly then
     if invalid then return invalid end
     if not counterValue(call('HGET',S,'seq')) then return err('invalid publication counter') end
 end
+local progress,leaseHolder
+if op~='e:claim' and op~='e:ack' then
 
-local function progress(done,ranges,page,size)
+function progress(done,ranges,page,size)
     local masks,order,marked={},{},0
     for i=1,#ranges,2 do
         for slot=ranges[i],ranges[i]+ranges[i+1]-1 do
@@ -7037,13 +7089,14 @@ local function progress(done,ranges,page,size)
     parts[#parts+1]=string.sub(done,from)
     call('HSET',idx(1),page,table.concat(parts))
 end
-local function leaseHolder()
+function leaseHolder()
     local lease=call('HGET',G,'#persist:lease')
     if not lease then return false,0 end
     local owner,expiry=string.match(lease,'^(.*)|(%d+)$')
     return owner,tonumber(expiry)
 end
 
+end
 if op=='e:pack' then
     local dest,remember
     if p.routes then
@@ -7358,7 +7411,22 @@ for _=1,100 do
     else
         local old=call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'~','LIMIT',0,1000)
         local fields={gid}
-        for _,member in ipairs(old) do eventState.parked(tags,gid,member,fields) end
+        for _,member in ipairs(old) do
+
+    local tag,keys,count=string.sub(member,#gid+2,#gid+17),string.sub(member,#gid+18),1
+    if string.byte(keys)~=1 then fields[#fields+1]=gid..'|'..keys
+    else
+        local found={}
+        count=0
+        for name in string.gmatch(string.gsub(keys,'\001','\001'..gid..'|'),'[^\001]+') do count=count+1; found[count]=name end
+        tag='p'..tag
+        local old=call('HMGET',idx(2),unpack(found))
+        for i=1,count do
+            if old[i]==tag then fields[#fields+1]=found[i] end
+        end
+    end
+
+        end
         call('ZREM',ring,unpack(old))
         eventState.bulk('HDEL',tags,fields)
     end
@@ -7672,7 +7740,10 @@ local reply=(function()
     if #dest~=1 or escapes or (p.requiredGroups and not includesGroups(dest,p.requiredGroups,p.lane)) then return end
     local fields
     if rawIds then fields={struct.unpack(string.rep('c16',n),ARGV[3])}; fields[n+1]=nil
-    else fields=eventState.prefixed('s:',ids) end
+    else 
+    fields={struct.unpack(string.rep('c'..#('s:')+#ids[1],#ids),'s:'..table.concat(ids,'s:'))}
+    fields[#ids+1]=nil
+ end
     local known=call('HMGET',S,unpack(fields))
     for i=1,n do
         if known[i] then return end
@@ -7709,7 +7780,11 @@ local reply=(function()
     eventState.bulk('HSET',S,records)
     eventState.bulk('ZADD',R,entries)
     if expiry then
-        local timers=eventState.prefixed(gid..':',ids)
+        local timers
+
+    timers={struct.unpack(string.rep('c'..#(gid..':')+#ids[1],#ids),gid..':'..table.concat(ids,gid..':'))}
+    timers[#ids+1]=nil
+
         for i=n,1,-1 do timers[2*i]=timers[i]; timers[2*i-1]=expiry end
         eventState.bulk('ZADD',T,timers)
     end
@@ -7732,7 +7807,10 @@ end
     if #items>1 then
         local ids={}
         for i=1,#items do ids[i]=rawIds and skey(items[i][1]) or items[i][1] end
-        priorKeys=rawIds and ids or eventState.prefixed('s:',ids)
+        if rawIds then priorKeys=ids else 
+    priorKeys={struct.unpack(string.rep('c'..#('s:')+#ids[1],#ids),'s:'..table.concat(ids,'s:'))}
+    priorKeys[#ids+1]=nil
+ end
         priorRows=call('HMGET',S,unpack(priorKeys))
     end
     local probes,framesToCheck,bytes={},{},0
@@ -7841,7 +7919,7 @@ end
     for i=1,#items do
         if mask[i]==1 then
             local x=items[i]
-            local id,sig,kind,at,ix,pos,enc=x[1],x[2],x[3],x[4],x[5],x[6] or false,x[7] or false
+            local id,sig,kind,at,ix,pos=x[1],x[2],x[3],x[4],x[5],x[6]
             local dest=dests[i]
             local due=at or now
             if due~=lastDue then lastDue,lastStamp=due,stampMs(due)..':'..serial end
@@ -7859,7 +7937,7 @@ end
             local lone=#dest==1 and not pos and (not dispatched or keyed)
             local order=lone and string.format('%s%04d',lastStamp,i) or serial..string.format('%04d',i)
             local e=not lone and {lane=A and not keyed and p.lane or nil,kind=kind,at=at,ex=ex,refs=#dest,body=key,
-                pos=pos,grace=p.grace,enc=enc}
+                pos=pos,grace=p.grace,enc=x[7]}
             if lone then
                 local n=recordCount
                 recordCount=n+2
@@ -7955,24 +8033,26 @@ if op=='e:claim' then
         return {}
     end
 
-    local out,claimed,bytes=unpack(eventState.partial or {{},0,0})
-    local seed=p.seed
+    local out,claimed,bytes={},0,0
+    if eventState.partial then out,claimed,bytes=unpack(eventState.partial) end
+    local seed,shard,base,tail=p.seed
     -- The odd stride keeps 24-bit prefixes unique within the call. The first two digits name the shard.
-    local shard,base,tail=string.sub(seed,1,2),tonumber(string.sub(seed,3,8),16),string.sub(seed,9)
     local function token()
         if claimed==0 then return seed end
+        if not base then shard,base,tail=string.sub(seed,1,2),tonumber(string.sub(seed,3,8),16),string.sub(seed,9) end
         return string.format('%s%06x%s',shard,(base+claimed*10368889)%16777216,tail)
     end
     local missing,unreadable
     -- The bodies of the next few picks are read along.
-    local loaded,largest,span={},0,1
+    local loaded,largest,span=false,0,1
     local function readBody(key,enc,keys,at)
         if enc and not p.decode then unreadable=true; return nil end
-        local data=loaded[key]
-        if data==nil then
+        local data=loaded and loaded[key]
+        if not data then
             local last=keys and math.min(#keys,at+span-1,at+math.floor((pageBytes-bytes)/math.max(1,largest))-1)
             if last and last>at then
                 local found=call('HMGET',B,unpack(keys,at,last))
+                loaded=loaded or {}
                 for i=at,last do loaded[keys[i]]=found[i-at+1] end
                 data=loaded[key]
             else data=call('HGET',B,key) end
@@ -8112,7 +8192,7 @@ if p.fair then
     local size=math.min(n,256)+1
     local page,at,rest=ahead.page or {},1,not ahead.page or #ahead.page==size
     -- Queues read ahead for the page up to known: the first and last row of a customer with any.
-    local rows,firsts,ends,known,width,open={},{},{},0,1,false
+    local rows,firsts,ends,known,width,open=nil,nil,nil,0,1,false
     local function waiting()
         if at>#page and rest then
             page=call('ZRANGEBYLEX',ring,#page>0 and '('..page[#page] or '['..gid..'|','('..gid..'}','LIMIT',0,size)
@@ -8120,10 +8200,9 @@ if p.fair then
         end
         return page[at]
     end
-    local partial=eventState.partial or {}
+    local touched,heap,spent,turns,served={},{},0,0
     -- What the shortcut served has had its turn.
-    local spent,served,turns=partial[4] or 0,partial[5] or {},partial[2] or 0
-    local touched,heap={},{}
+    if eventState.partial then turns,spent,served=eventState.partial[2],eventState.partial[4],eventState.partial[5] end
     local empties,scanned=0,false
     local function before(a,b) return a.tag<b.tag or (a.tag==b.tag and (a.turn or 0)<(b.turn or 0)) end
     local function sink(c)
@@ -8163,78 +8242,7 @@ if p.fair then
         c.entry=c.list[i]
         return c.entry
     end
-    -- Customers with equal tags are in key order, like their queues, so one read can cover several.
-    -- It covers more of them each time, as long as their queues turn out short.
-    local function lookAhead(text)
-        local last=at
-        while last<at+width-1 and page[last+1] and sub(page[last+1],#gid+2,#gid+17)==text do last=last+1 end
-        if last==at then return end
-        local limit,queue=2*(last-at+1),gid..'|2|'
-        rows=call('ZRANGEBYLEX',R,'['..queue..sub(page[at],#gid+18)..'\001','('..queue..sub(page[last],#gid+18)..'\002',
-            'LIMIT',0,limit)
-        firsts,ends,known,open={},{},last,false
-        local name
-        for i=1,#rows do
-            local key=sub(rows[i],#queue+1,find(rows[i],'\001',1,true)-1)
-            if key==name then ends[key]=i else firsts[key]=i; name=key end
-        end
-        if #rows==limit then
-            -- A full reply says nothing about the customers after its last one, which may have more.
-            while known>=at and not firsts[sub(page[known],#gid+18)] do known=known-1 end
-            open=name
-        end
-        width=known==last and math.min(256,4*width) or 1
-    end
-    -- After a mass expiry, thousands of empty queues can precede the ones with work. Find those directly.
-    local function scan()
-        local names,seen,from,live={},{},'['..gid..'|2|',{}
-        for _,c in ipairs(touched) do seen[c.key]=true end
-        while #names<size do
-            local entry=call('ZRANGEBYLEX',R,from,'('..gid..'|3|','LIMIT',0,1)[1]
-            if not entry then break end
-            local key=string.sub(entry,#gid+4,string.find(entry,'\001',1,true)-1)
-            if not seen[key] then names[#names+1]=gid..'|'..key end
-            from='('..gid..'|2|'..key..'\002'
-        end
-        for i,tag in ipairs(#names>0 and call('HMGET',tags,unpack(names)) or names) do
-            if tag and string.byte(tag)~=112 then live[#live+1]=gid..'|'..tag..string.sub(names[i],#gid+2) end
-        end
-        table.sort(live)
-        page,at,rest,known,scanned=live,1,false,0,true
-    end
     local lastTag,lastNumber
-    -- The next customer. Its queue can be empty after an expiry or an archive.
-    local function first()
-        while true do
-            if empties>=1000 and not scanned then scan() end
-            local member=waiting()
-            local top=heap[1]
-            if not member then return top end
-            local text=sub(member,#gid+2,#gid+17)
-            if text~=lastTag then lastTag,lastNumber=text,tonumber(text) end
-            local tag=lastNumber
-            if top and top.tag<tag then return top end
-            if at>known and width>1 then lookAhead(text) end
-            local key=sub(member,#gid+18)
-            -- Eight fields fill the table. The others are only set for longer queues.
-            local c={member=member,key=key,tag=tag,start=tag,list=rows,i=0,to=0,entry=false}
-            local alone=at>known
-            if not alone and firsts[key] then c.i,c.to=firsts[key]-1,ends[key] or firsts[key] end
-            if alone or key==open then
-                c.want=math.min(256,math.ceil(n/#page)+1)
-                if not alone then c.last=rows[c.to] end
-            end
-            touched[#touched+1]=c
-            at=at+1
-            if pull(c) then
-                if alone then width=c.want and 1 or math.max(4,width) end
-                -- With equal tags, a customer not served yet goes first.
-                c.turn=served[key]
-                push(c)
-                if not c.turn then return heap[1] end
-            else empties=empties+1 end
-        end
-    end
     local stop=false
     local function advance(c)
         if pull(c) then sink(c)
@@ -8248,81 +8256,86 @@ if p.fair then
         for i=last+1,last+count do sum=sum+eventState.memberCost(f,i) end
         return sum
     end
-    -- Take the events of a frame that still fit. Returns false once the claim is full.
-    local function part(c)
-        local entry=c.entry
-        local key=string.sub(entry,-37)
-        local ops,f=packets(),get('P:'..key)
-        if not f or not ops.atHead(f,gid,entry) then
-            call('ZREM',R,entry)
-            advance(c)
-            return true
-        end
-        local last,count,cost=f.sparse and f.groups[gid].last or 0,0,0
-        while count<n-claimed and last+count<f.n do
-            local more=eventState.memberCost(f,last+count+1)
-            if p.maxCost and spent+cost+more>p.maxCost and spent+cost>0 then break end
-            if (g.capacity or #fields>0) and not fits(more,spent+cost) then break end
-            count=count+1; cost=cost+more
-        end
-        if count==0 or (claimed>0 and bytes+f.bytes>pageBytes) then return false end
-        if not p.decode then unreadable=true; return false end
-        local added=ops.claimSparse(f,gid,g,string.sub(token(),1,14)..'8'..string.sub(token(),16,34),out,count)
-        if not added then missing=true; return false end
-        local v=f.groups[gid]
-        if added>0 then
-            cost=costOf(f,v.last-added,added)
-            claimed=claimed+added; spent=spent+cost; bytes=bytes+f.bytes
-            clock=math.max(clock,c.tag)
-            c.tag=c.tag+cost
-        end
-        if v.key then c.entry=v.key; return added==0 and v.key~=entry end
-        advance(c)
-        return true
-    end
-    -- Claim a frame whose size fits. Returns the cost taken, and whether the claim must end.
-    local function whole(entry,raw,count,cost,batch)
-        if not p.decode then unreadable=true; return 0,true end
-        local key,from=string.sub(entry,-37),string.find(entry,'\001',1,true)+1
-        local t=token()
-        local root=string.sub(t,1,14)..'8'..string.sub(t,16,34)
-        local order=string.sub(entry,from,string.find(entry,':',from+17,true)-1)
-        local reply,_,size
-        if raw then reply,_,size=packedLease(raw,entry,key,gid,g,#out+1,pageBytes-bytes,count,batch,root,order) end
-        if reply==false then return 0,true end
-        if reply then
-            out[#out+1]=reply
-            claimed=claimed+count; bytes=bytes+size
-            return cost
-        end
-        local ops,f=packets(),raw and get('P:'..key,raw)
-        if not f or f.lane~=p.lane or not ops.atHead(f,gid,entry) then
-            call('ZREM',R,entry)
-            return 0
-        end
-        if claimed>0 and bytes+f.bytes>pageBytes then return 0,true end
-        if not f.sparse and f.ex and f.ex<=now then ops.expirePacket(f,gid); return 0 end
-        if not f.sparse then
-            if not ops.claimPacket(f,gid,g,root,out,batch) then missing=true; return 0,true end
-        else
-            local added=ops.claimSparse(f,gid,g,root,out,count)
-            if not added then missing=true; return 0,true end
-            if added<count then cost=costOf(f,f.groups[gid].last-added,added) end
-            count=added
-        end
-        claimed=claimed+count; bytes=bytes+f.bytes
-        return cost
-    end
     local deadline=tostring(now+g.ackTimeoutMs)
-    local ranges=redis.acl_check_cmd('ZREMRANGEBYLEX',R,'-','+')
     local leased='",'..deadline..','..encode(p.worker or false)
     local head='["'..gid..'",'
     while not stop and claimed<n do
-        local picks,owners,costs,starts,orders,sigs,counts,ids,lists,places={},{},{},{},{},{},{},{},{},{}
+        local picks,owners,costs,starts,orders,sigs,counts,ids={},{},{},{},{},{},{},{}
+        local list,place,joins
         local planned,had,limited,batch=spent,claimed
         local room=n-claimed
         while #picks<128 and room>0 do
-            local c=first()
+            local c
+
+while true do
+    if empties>=1000 and not scanned then
+        -- After a mass expiry, thousands of empty queues can precede the ones with work. Find those directly.
+        local names,seen,from,live={},{},'['..gid..'|2|',{}
+        for _,c in ipairs(touched) do seen[c.key]=true end
+        while #names<size do
+            local entry=call('ZRANGEBYLEX',R,from,'('..gid..'|3|','LIMIT',0,1)[1]
+            if not entry then break end
+            local key=sub(entry,#gid+4,find(entry,'\001',1,true)-1)
+            if not seen[key] then names[#names+1]=gid..'|'..key end
+            from='('..gid..'|2|'..key..'\002'
+        end
+        for i,tag in ipairs(#names>0 and call('HMGET',tags,unpack(names)) or names) do
+            if tag and string.byte(tag)~=112 then live[#live+1]=gid..'|'..tag..sub(names[i],#gid+2) end
+        end
+        table.sort(live)
+        page,at,rest,known,scanned=live,1,false,0,true
+    end
+    local member=waiting()
+    local top=heap[1]
+    if not member then c=top; break end
+    local text=sub(member,#gid+2,#gid+17)
+    if text~=lastTag then lastTag,lastNumber=text,tonumber(text) end
+    local tag=lastNumber
+    if top and top.tag<tag then c=top; break end
+    local last=at
+    if at>known and width>1 then
+        -- Customers with equal tags are in key order, like their queues, so one read can cover several.
+        -- It covers more of them each time, as long as their queues turn out short.
+        while last<at+width-1 and page[last+1] and sub(page[last+1],#gid+2,#gid+17)==text do last=last+1 end
+    end
+    if last>at then
+        local limit,queue=2*(last-at+1),gid..'|2|'
+        rows=call('ZRANGEBYLEX',R,'['..queue..sub(page[at],#gid+18)..'\001',
+            '('..queue..sub(page[last],#gid+18)..'\002','LIMIT',0,limit)
+        firsts,ends,known,open={},{},last,false
+        local name
+        for i=1,#rows do
+            local key=sub(rows[i],#queue+1,find(rows[i],'\001',1,true)-1)
+            if key==name then ends[key]=i else firsts[key]=i; name=key end
+        end
+        if #rows==limit then
+            -- A full reply says nothing about the customers after its last one, which may have more.
+            while known>=at and not firsts[sub(page[known],#gid+18)] do known=known-1 end
+            open=name
+        end
+        width=known==last and math.min(256,4*width) or 1
+    end
+    local key,new=sub(member,#gid+18)
+    local alone=at>known
+    if alone or key==open then
+        new={member=member,key=key,tag=tag,start=tag,list=rows,i=0,to=0,entry=false,turn=false,unused=0,kept=false,
+            last=false,want=math.min(256,math.ceil(n/#page)+1)}
+    -- Eight fields fill the table. The others are only set for a few customers.
+    else new={member=member,key=key,tag=tag,start=tag,list=rows,i=0,to=0,entry=false} end
+    if not alone and firsts[key] then new.i,new.to=firsts[key]-1,ends[key] or firsts[key] end
+    if not alone and new.want then new.last=rows[new.to] end
+    touched[#touched+1]=new
+    at=at+1
+    if pull(new) then
+        if alone then width=new.want and 1 or math.max(4,width) end
+        -- With equal tags, a customer not served yet goes first.
+        local turn=served and served[key]
+        if turn then new.turn=turn end
+        push(new)
+        if not turn then c=heap[1]; break end
+    else empties=empties+1 end
+end
+
             if not c then stop=true; break end
             local entry=c.entry
             local from=#gid+#c.key+5
@@ -8338,7 +8351,41 @@ if p.fair then
                 end
                 if full then
                     -- Settle the picks first. The next round starts with this frame.
-                    if #picks==0 and not part(c) then stop=true end
+                    if #picks==0 then
+                        stop=not (function()
+
+local entry=c.entry
+local key=string.sub(entry,-37)
+local ops,f=packets(),get('P:'..key)
+if not f or not ops.atHead(f,gid,entry) then
+    call('ZREM',R,entry)
+    advance(c)
+    return true
+end
+local last,count,cost=f.sparse and f.groups[gid].last or 0,0,0
+while count<n-claimed and last+count<f.n do
+    local more=eventState.memberCost(f,last+count+1)
+    if p.maxCost and spent+cost+more>p.maxCost and spent+cost>0 then break end
+    if (g.capacity or #fields>0) and not fits(more,spent+cost) then break end
+    count=count+1; cost=cost+more
+end
+if count==0 or (claimed>0 and bytes+f.bytes>pageBytes) then return false end
+if not p.decode then unreadable=true; return false end
+local added=ops.claimSparse(f,gid,g,string.sub(token(),1,14)..'8'..string.sub(token(),16,34),out,count)
+if not added then missing=true; return false end
+local v=f.groups[gid]
+if added>0 then
+    cost=costOf(f,v.last-added,added)
+    claimed=claimed+added; spent=spent+cost; bytes=bytes+f.bytes
+    clock=math.max(clock,c.tag)
+    c.tag=c.tag+cost
+end
+if v.key then c.entry=v.key; return added==0 and v.key~=entry end
+advance(c)
+return true
+
+                        end)()
+                    end
                     break
                 end
                 batch=batch or leases()
@@ -8354,7 +8401,9 @@ if p.fair then
             orders[i]=sub(entry,from,colon-1)
             local id=sub(entry,-36)
             ids[i]=id
-            lists[i]=c.list; places[i]=c.i
+            -- Entries next to each other in one read are next to each other in the index.
+            if list==c.list and place==c.i-1 then joins=joins or {}; joins[i]=true end
+            list,place=c.list,c.i
             sigs[i]=count and 'P:@'..id or skey(id)
             c.tag=c.tag+cost
             turns=turns+1
@@ -8362,15 +8411,8 @@ if p.fair then
             advance(c)
         end
         if limited and #picks==0 then stop=true end
-        local removed,records,timers,run={},{},{},0
-        -- Entries next to each other in one read are next to each other in the index.
-        local function endRun(i)
-            if run>3 and ranges then
-                call('ZREMRANGEBYLEX',R,'['..picks[i-run],'['..picks[i-1])
-                for j=1,run do removed[#removed]=nil end
-            end
-            run=0
-        end
+        local removed,records,timers={},{},{}
+        local joined,taker
         local found=#picks>0 and call('HMGET',S,unpack(sigs))
         for i,entry in ipairs(picks) do
             local c,cost,sig=owners[i],costs[i],found[i]
@@ -8385,8 +8427,36 @@ if p.fair then
                 else expires,enc=string.match(sub(sig,math.max(45,from-26),from-3),',([^,]+),(%a+)$') end
             end
             if counts[i] then
-                endRun(i)
-                taken,full=whole(entry,sig,counts[i],cost,batch)
+
+if not p.decode then unreadable=true; taken,full=0,true
+else
+    local t,key,size=token(),sub(entry,-37),counts[i]
+    local root=sub(t,1,14)..'8'..sub(t,16,34)
+    local reply,_,read
+    if sig then reply,_,read=packedLease(sig,entry,key,gid,g,#out+1,pageBytes-bytes,size,batch,root,orders[i]) end
+    if reply then
+        out[#out+1]=reply
+        claimed=claimed+size; bytes=bytes+read
+    elseif reply==false then taken,full=0,true
+    else
+        local ops,f=packets(),sig and get('P:'..key,sig)
+        if not f or f.lane~=p.lane or not ops.atHead(f,gid,entry) then
+            call('ZREM',R,entry)
+            taken=0
+        elseif claimed>0 and bytes+f.bytes>pageBytes then taken,full=0,true
+        elseif not f.sparse and f.ex and f.ex<=now then ops.expirePacket(f,gid); taken=0
+        else
+            local added=size
+            if f.sparse then added=ops.claimSparse(f,gid,g,root,out,size)
+            elseif not ops.claimPacket(f,gid,g,root,out,batch) then added=nil end
+            if added then
+                if added<size then taken=costOf(f,f.groups[gid].last-added,added) end
+                claimed=claimed+added; bytes=bytes+f.bytes
+            else missing=true; taken,full=0,true end
+        end
+    end
+end
+
             elseif expires and (expires=='false' or tonumber(expires)>now) then
                 local data=readBody(id,enc=='true',ids,i)
                 if data then
@@ -8394,21 +8464,18 @@ if p.fair then
                     local rest=#sig-to>2 and sub(sig,to+20) or ']'
                     local record=sub(sig,1,from-3)..',false,"'..receipt..leased..rest
                     local m,j=#records,#timers
-                    if run>0 and (lists[i]~=lists[i-1] or places[i]~=places[i-1]+1) then endRun(i) end
-                    run=run+1
-                    removed[#removed+1]=entry
+                    local r=#removed+1
+                    if joins and joins[i] and taker==i-1 then joined=joined or {}; joined[r]=true end
+                    removed[r]=entry
+                    taker=i
                     records[m+1]=sigs[i]; records[m+2]=record
                     records[m+3]='t:'..receipt; records[m+4]=k
                     timers[j+1]=deadline; timers[j+2]=k
                     out[#out+1]={sub(record,45),data,id}
                     claimed=claimed+1
                 else full=true end
-            else
-                endRun(i)
-                full=take(id,entry)==false
-            end
+            else full=take(id,entry)==false end
             if full then
-                endRun(i)
                 stop=true
                 for j=i,#picks do
                     owners[j].unused=(owners[j].unused or 0)+costs[j]
@@ -8426,7 +8493,17 @@ if p.fair then
             end
         end
         if batch then flushLeases(batch) end
-        endRun(#picks+1)
+        if joined and redis.acl_check_cmd('ZREMRANGEBYLEX',R,'-','+') then
+            local rest,from={},1
+            for i=2,#removed+1 do
+                if not joined[i] then
+                    if i-from>3 then call('ZREMRANGEBYLEX',R,'['..removed[from],'['..removed[i-1])
+                    else for j=from,i-1 do rest[#rest+1]=removed[j] end end
+                    from=i
+                end
+            end
+            removed=rest
+        end
         eventState.bulk('ZREM',R,removed)
         eventState.bulk('HSET',S,records)
         eventState.bulk('ZADD',T,timers)
@@ -8436,19 +8513,20 @@ if p.fair then
     -- A drained customer keeps its tag until the clock passes it, so it cannot skip the ones that wait.
     local busy=scanned or waiting()
     for _,c in ipairs(touched) do busy=busy or c.entry or c.kept end
-    local drops,adds,rows,forget,stamps,drained,front={},{},{},{},{},{},0
+    local drops,adds,rows,forget,front={},{},{},{},0
+    local drained,seen,value
     for i,c in ipairs(touched) do
         local tag=c.tag-(c.unused or 0)
         local active=c.entry or c.kept
         if not active or tag~=c.start then
             -- The page began with the first customers, so those that all leave their places are one range.
-            if front==i-1 and ranges and not scanned then front=i else drops[#drops+1]=c.member end
+            if front==i-1 and not scanned then front=i else drops[#drops+1]=c.member end
             if active or (busy and tag>clock) then
-                local value=stamps[tag] or ts(tag)
-                stamps[tag]=value
+                if tag~=seen then seen,value=tag,ts(tag) end
                 rows[#rows+1]=gid..'|'..c.key; rows[#rows+1]=(active and '' or 'p')..value
                 if active then adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..c.key
                 else
+                    drained=drained or {}
                     local group=drained[value] or {}
                     drained[value]=group
                     group[#group+1]=c.key
@@ -8456,8 +8534,60 @@ if p.fair then
             else forget[#forget+1]=gid..'|'..c.key end
         end
     end
-    eventState.turn(gid,busy,clock,claimed>0,drained,drops,adds,rows,forget,
-        front>0 and touched[1].member,front>0 and touched[front].member)
+    local low,high
+    if front>3 and redis.acl_check_cmd('ZREMRANGEBYLEX',ring,'-','+') then low,high=touched[1].member,touched[front].member
+    else for i=1,front do drops[#drops+1]=touched[i].member end end
+
+local tagKeys,bulk=idx(2),eventState.bulk
+-- With no work left in any subscription, the tags and the ring go at once.
+if not busy and redis.acl_check_cmd('UNLINK',ring,tagKeys)
+    and not call('ZRANGEBYLEX',ring,'-','('..gid..'|','LIMIT',0,1)[1]
+    and not call('ZRANGEBYLEX',ring,'['..gid..'~','+','LIMIT',0,1)[1] then
+    call('UNLINK',ring,tagKeys)
+else
+    -- Up to 128 customers with one tag share a member.
+    for value,group in pairs(drained or {}) do
+        for i=1,#group,128 do
+            local keys=table.concat(group,'\001',i,math.min(#group,i+127))
+            adds[#adds+1]='0'; adds[#adds+1]=gid..'}'..value..(#group>i and '\001' or '')..keys
+        end
+    end
+    local budget,from,till=busy and 128 or 1000,'['..gid..'}','('..gid..(busy and '}'..string.format('%016.0f',clock+1) or '~')
+    local size,more=4
+    repeat
+        local old=call('ZRANGEBYLEX',ring,from,till,'LIMIT',0,size)
+        more=#old==size
+        for _,member in ipairs(old) do
+            if budget<=0 then more=true; break end
+            drops[#drops+1]=member
+
+    local tag,keys,count=string.sub(member,#gid+2,#gid+17),string.sub(member,#gid+18),1
+    if string.byte(keys)~=1 then forget[#forget+1]=gid..'|'..keys
+    else
+        local found={}
+        count=0
+        for name in string.gmatch(string.gsub(keys,'\001','\001'..gid..'|'),'[^\001]+') do count=count+1; found[count]=name end
+        tag='p'..tag
+        local old=call('HMGET',idx(2),unpack(found))
+        for i=1,count do
+            if old[i]==tag then forget[#forget+1]=found[i] end
+        end
+    end
+
+            budget=budget-count
+            -- Members of many customers are long, so read a few of them at a time.
+            from='('..member; size=string.byte(keys)==1 and 4 or 128
+        end
+    until not more or budget<=0
+    if not busy and not more then forget[#forget+1]=gid
+    elseif claimed>0 then rows[#rows+1]=gid; rows[#rows+1]='0000000000000000000000000000000000000000000000000'..string.format('%016.0f',clock) end
+    if low then call('ZREMRANGEBYLEX',ring,'['..low,'['..high) end
+    bulk('ZREM',ring,drops)
+    bulk('ZADD',ring,adds)
+    bulk('HDEL',tagKeys,forget)
+    bulk('HSET',tagKeys,rows)
+end
+
     if claimed>0 then chargeClaim(gid,g,policy,spent)
     elseif short then return shortage(short)
     elseif unreadable then return err('compressed events require a decoder')
@@ -8571,10 +8701,15 @@ end
     elseif missing and not p.previous and not p.ids then return err('missing event body') end
     return out
 end
-local function deadDelivery(id,raw,record)
+local deadDelivery
+if op~='e:claim' and op~='e:ack' then
+
+function deadDelivery(id,raw,record)
     if raw==nil then raw=call('HGET',S,'e:'..id) end
     if raw and string.byte(raw)==64 then return packets().expiredDelivery(raw,gid,id) end
     return delivery(row(gid,id),id,nil,raw,record)
+end
+
 end
 
 if op=='e:retire' then

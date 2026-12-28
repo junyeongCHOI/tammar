@@ -485,14 +485,16 @@ local function saveBudgets()
     writeCharges(budgetRows,updates)
 end
 
+local singleIds,grant,settle,checkpoint,syncSingle
+if singleRoute~=false or op=='e:prime' then
 
 -- Joint grants must match joint receipts when rebuilding delivery state.
-local function singleIds(value,joint)
+function singleIds(value,joint)
     if not joint then return decode(value) end
     assert(string.byte(value)==33,'Invalid fanout format')
     return decode(string.sub(value,2))
 end
-local function grant(route,lane,scheduled,ttl,ids,shape,stale,oldest,joint,rows)
+function grant(route,lane,scheduled,ttl,ids,shape,stale,oldest,joint,rows)
     local n=#ids
     local last=math.huge
     local args={}
@@ -548,7 +550,7 @@ local function grant(route,lane,scheduled,ttl,ids,shape,stale,oldest,joint,rows)
     return true
 end
 
-local function settle(lane,ids,policies,scheduled,meta,joint)
+function settle(lane,ids,policies,scheduled,meta,joint)
     local multi=#ids>1 and not joint
     local spent=meta.cap-meta.left
     if spent>0 then
@@ -573,7 +575,7 @@ end
 
 -- Only the counters change at a rate boundary. Avoid copying ready bodies
 -- while the earliest TTL and ACK deadline are still in the future.
-local function checkpoint(route)
+function checkpoint(route)
     local first,stale,cap,left,shape,groups=unpack(call('HMGET',F,'first','stale','cap','left','shape','ids'))
     if now<tonumber(first) or now>=tonumber(stale) then return false end
     local lane,_,scheduled,ttl,joint=unpack(decode(string.sub(route,2)))
@@ -603,7 +605,7 @@ local function checkpoint(route)
     return grant(route,lane,scheduled,ttl,ids,shape,tonumber(stale),nil,joint,policies)
 end
 
-local function syncSingle()
+function syncSingle()
     local route=singleRoute
     if route==nil then route=call('HGET',F,'p') end
     if not route then return end
@@ -823,6 +825,7 @@ local function syncSingle()
     call('DEL',F,J)
 end
 
+end
 
 
 local function retentionBlocked(t)
@@ -1158,7 +1161,7 @@ if (op=='e:pages' and p.ids) or p.coalesced then
     singleRoute=call('HGET',F,'p')
     if singleRoute then return -4 end
 end
-if op~='g:maintain' and op~='l:tick' then
+if syncSingle and op~='g:maintain' and op~='l:tick' then
     local early=syncSingle()
     if early~=nil then return early end
 end

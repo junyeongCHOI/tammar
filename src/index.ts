@@ -622,9 +622,7 @@ export class Queue extends LegacyQueue {
             if (!original[position]?.equals(bodies()[index - 1])) throw new Error('conflicting event ID');
             verified ??= [];
             verified[index - 1] = frameId;
-            const item = items[index - 1];
-            while (item.length < 7) item.push(false);
-            item[7] = frameId;
+            items[index - 1][7] = frameId;
           }
         }
         if (result[2] === 0) return new Array(items.length).fill(0);
@@ -639,7 +637,9 @@ export class Queue extends LegacyQueue {
       typeAt(i),
       timestamp(i),
       ix,
-      ...pos !== false || enc || verified || b.each || b.requiredByType ? [pos, enc, verified?.[i]] : [],
+      pos,
+      enc,
+      verified?.[i],
       ...b.each ? [b.each[i].requiredGroups ?? false, b.each[i].ttl ?? false] : [],
     ];
     const mask = (a: unknown): boolean[] => {

@@ -143,6 +143,7 @@ local function addFair(batch,serial,keys)
             local ex=p.ttl and due+p.ttl or false
             local kind=x[1]..'#'..x[3]..'#'..x[2]
             if #dest>1 then
+                batch.unseen[#shared+1]=keys[first]
                 shared[#shared+1]={id,x[7],{kind=kind,at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[6]},dest,due,order()}
             else
                 local fields,ready,timers=batch.fields,batch.ready,batch.timers
@@ -161,7 +162,7 @@ local function addFair(batch,serial,keys)
 end
 local function addPackets(dest,serial,keys,guard)
     local first,ix,extra=1,1,0
-    local batch={fields={},ready={},timers={},bodies={},timerExtra=0}
+    local batch={fields={},ready={},timers={},bodies={},timerExtra=0,unseen={}}
     local shared
     if p.fair then extra,shared=addFair(batch,serial,keys) end
     for k=1,p.fair and 0 or p.routes and #p.routes or 1 do
@@ -191,6 +192,10 @@ local function addPackets(dest,serial,keys,guard)
         ix=finish+1
     end
     if guard then
+        -- Lone events for several subscriptions are stored later, so the guarded write cannot check them.
+        for _,known in ipairs(batch.unseen[1] and call('HMGET',S,unpack(batch.unseen)) or {}) do
+            if known then return end
+        end
         local fields=batch.fields
         if call('HSETEX',S,'FNX','FIELDS',#fields/2,unpack(fields))==0 then return end
     else flushArgs('HSET',S,batch.fields) end

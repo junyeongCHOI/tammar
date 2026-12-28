@@ -43,6 +43,9 @@ async function open(t, options, consumer) {
     return Object.fromEntries(await Promise.all(found.map(async key =>
       [key.slice(key.lastIndexOf(':') + 1), key.endsWith('fair') ? await redis.zcard(key) : await redis.hlen(key)])))
   }
+  // How many entries wait, a bundle being one.
+  q.entries = async () => (await Promise.all((await redis.keys('*tammar:' + namespace + '*:ready')).map(key => redis.zcard(key))))
+    .reduce((sum, size) => sum + size, 0)
   return q
 }
 const ack = (q, rows) => rows.length && q.ackEvents(lane, group, rows.map(row => row.receipt))
@@ -514,6 +517,35 @@ test('bundles take turns as a whole, and shares follow their total cost', async 
   const rest = await drain(q, 1000)
   assert.equal(rest.length, 1000 - 192)
   assert.equal((await q.storageStats()).ready, 0)
+})
+
+for (const shards of [1, 3]) test(`the new events of a partly repeated publish are bundled as well, ${shards} shards`, async t => {
+  const q = await bundled(t, { completionGraceMs: 60000, ...shards > 1 && { shards: Array(shards).fill(url) } })
+  const events = [...many(200, 'a'), ...many(200, 'b', 2), job('c')]
+  await q.publishEvents(lane, events.filter((_, i) => i % 40 === 0))
+  const before = await q.entries()
+  await assert.rejects(q.publishEvents(lane, [...events, { ...events[0], cost: 9 }].slice(1)), /conflict/)
+  assert.equal(await q.entries(), before)
+  assert.equal(await q.publishEvents(lane, events), 390)
+  assert.ok(await q.entries() - before <= 20, 'stored one by one')
+  assert.equal(await q.publishEvents(lane, events), 0)
+  const rows = await drain(q)
+  assert.deepEqual(rows.map(row => row.eventId).sort(), events.map(event => event.eventId).sort())
+  assert.equal(await q.publishEvents(lane, events), 0)
+})
+
+test('a repeated event next to new bundles is not stored again for several subscriptions', async t => {
+  const q = await bundled(t)
+  await q.createConsumerGroup(lane, 'second')
+  const known = job('lone')
+  await q.publishEvents(lane, [known, ...many(3, 'a')])
+  assert.equal(await q.publishEvents(lane, [...many(3, 'a'), job('b'), known]), 4)
+  await assert.rejects(q.publishEvents(lane, [...many(3, 'a'), { ...known, cost: 7 }]), /conflict/)
+  for (const name of [group, 'second']) {
+    const rows = await q.consumeEvents(lane, name, 100, fair)
+    assert.equal(rows.length, 8)
+    assert.equal(new Set(rows.map(row => row.eventId)).size, 8)
+  }
 })
 
 test('small reads split a bundle and still alternate', async t => {

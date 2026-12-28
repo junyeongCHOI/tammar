@@ -1842,7 +1842,8 @@ if op=='e:pack' then
     local old=not fresh and call('HMGET',S,unpack(keys))
     for index=1,old and count or 0 do
         if old[index] then
-            if p.restore or p.fair then return 0 end
+            if p.fair then return {} end
+            if p.restore then return 0 end
             if index==1 and old[count] and rawIds and p.validateOnly and not p.frames
                 and (not p.routes or p.sizes) then return packets().replay(old,keys) end
             if p.routes or p.separate or not p.frames then return 0 end

@@ -17,10 +17,8 @@ function eventState.prefixed(prefix,values)
     out[#values+1]=nil
     return out
 end
-if not singlePublish or p.fair then
-    function eventState.bulk(command,key,args)
-        for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
-    end
+function eventState.bulk(command,key,args)
+    for i=1,#args,2048 do call(command,key,unpack(args,i,math.min(#args,i+2047))) end
 end
 if p.fair or p.forget then
     ${ringHelpers}
@@ -50,7 +48,7 @@ export const claimPage = String.raw`
         return string.format('%s%06x%s',shard,(base+claimed*10368889)%16777216,tail)
     end
     local missing,unreadable
-    -- The bodies of the next picks are read along, as many as surely fit in the page.
+    -- The bodies of the next few picks are read along.
     local loaded,largest,span={},0,1
     local function readBody(key,enc,keys,at)
         if enc and not p.decode then unreadable=true; return nil end
@@ -62,7 +60,7 @@ export const claimPage = String.raw`
                 for i=at,last do loaded[keys[i]]=found[i-at+1] end
                 data=loaded[key]
             else data=call('HGET',B,key) end
-            span=math.min(8,2*span)
+            span=math.min(4,2*span)
         end
         largest=math.max(largest,data and #data or 0)
         -- False is reserved for a body already present in this reply.
@@ -249,7 +247,7 @@ const claimSingles = String.raw`
     local deadline=tostring(now+decode(eventState.raw).ackTimeoutMs)
     local leased='",'..deadline..','..encode(p.worker or false)
     local out,records,timers={},{},{}
-    local bodies,from,span,bytes,largest,claimed={},1,4,0,1,0
+    local bodies,from,bytes,largest,claimed={},1,0,1,0
     local tail,state,enc='"]',' '
     for i=1,k do
         local record=found[i]
@@ -265,11 +263,11 @@ const claimSingles = String.raw`
         end
         if byte(record,44)~=33 then more=true; break end
         if i>=from then
-            -- Read the next bodies along, as many as surely fit in the page.
-            local last=math.min(k,i+span-1,i+math.max(0,math.floor((pageBytes-bytes)/largest)-1))
+            -- Read a few bodies ahead. More could take far too much memory, as their sizes are unknown.
+            local last=math.min(k,i+3,i+math.max(0,math.floor((pageBytes-bytes)/largest)-1))
             bodies=call('HMGET',B,unpack(ids,i,last))
             for j=last-i+1,1,-1 do bodies[j+i-1]=bodies[j] end
-            from,span=last+1,math.min(16,2*span)
+            from=last+1
         end
         local data=bodies[i]
         if not data then more=true; break end

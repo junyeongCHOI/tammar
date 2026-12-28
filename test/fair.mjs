@@ -351,6 +351,91 @@ both('many unregistered customers each get a turn and leave nothing behind', asy
   assert.deepEqual(await q.ring(), {})
 })
 
+test('one read gives everyone a turn, then those with more work another', async t => {
+  for (const waiting of [100, 256, 257, 258, 513]) {
+    const q = await open(t)
+    const events = Array.from({ length: waiting }, (_, i) => job('c' + String(i).padStart(3, '0')))
+    const more = events.slice(0, 60).map(event => job(event.fairKey))
+    for (const batch of [events.slice(0, 500), events.slice(500), more]) if (batch.length) await q.publishEvents(lane, batch)
+    const rows = await q.consumeEvents(lane, group, waiting + 40, fair)
+    assert.deepEqual(keys(rows), keys([...events, ...more.slice(0, 40)]))
+    await ack(q, rows)
+    assert.deepEqual(keys(await drain(q)), keys(more.slice(40)))
+    assert.deepEqual(await q.ring(), {})
+  }
+})
+
+test('of two customers with the same share, the one already served in this read goes last', async t => {
+  const q = await open(t)
+  await q.publishEvents(lane, [job('y', 5), job('z', 1)])
+  assert.deepEqual(keys(await q.consumeEvents(lane, group, 1, fair)), ['y'])
+  await q.publishEvents(lane, [job('a', 5), job('a', 5), job('b', 2), job('b', 2), job('y', 5)])
+  assert.deepEqual(keys(await q.consumeEvents(lane, group, 6, fair)), ['a', 'b', 'z', 'b', 'y', 'a'])
+})
+
+for (const strict of [true, false]) test(`many customers in one publish or ACK, ${strict ? 'strict' : 'bundled'}`, async t => {
+  const q = await open(t, { strictFair: strict, completionGraceMs: 60000 })
+  const text = i => String(i).repeat(i % 3 ? 5 : 400)
+  const events = Array.from({ length: 700 }, (_, i) =>
+    ({ ...job(i % 50 ? 'c' + i : '"\\가#|' + i, 1 + i % 3), payload: Buffer.from(text(i)), ...i % 90 === 1 && { type: 'other' } }))
+  // One type, one cost, several types, and one changed event.
+  assert.equal(await q.publishEvents(lane, events.filter(event => event.type === 'job.run' && event.cost === 1), 60000), 234)
+  assert.equal(await q.publishEvents(lane, events), 700 - 234)
+  assert.equal(await q.publishEvents(lane, events), 0)
+  await assert.rejects(q.publishEvents(lane, [job('new'), { ...events[5], cost: 9 }]), /conflict/)
+  await assert.rejects(q.publishEvents(lane, [job('new'), { ...events[5], fairKey: 'c6' }]), /conflict/)
+  const rows = [...await q.consumeEvents(lane, group, 300, fair), ...await q.consumeEvents(lane, group, 500, fair)]
+  assert.deepEqual(rows.map(row => row.eventId).sort(), events.map(event => event.eventId).sort())
+  const sent = new Map(events.map(event => [event.eventId, event]))
+  for (const row of rows) {
+    const { fairKey, cost, type, payload } = sent.get(row.eventId)
+    assert.deepEqual([row.fairKey, row.cost, row.type, row.attempt, row.payload.toString()], [fairKey, cost, type, 1, payload.toString()])
+  }
+  const receipts = rows.map(row => row.receipt)
+  assert.equal(await q.releaseEvents(lane, group, receipts.slice(0, 10)), 10)
+  assert.equal(await q.ackEvents(lane, group, receipts), 690)
+  assert.equal(await q.ackEvents(lane, group, [...receipts.slice(10, 600), randomUUID()]), 590)
+  assert.equal(await q.publishEvents(lane, events), 0)
+  const last = await drain(q)
+  assert.deepEqual(last.map(row => [row.eventId, row.attempt]).sort(), rows.slice(0, 10).map(row => [row.eventId, 1]).sort())
+  const stats = await q.storageStats()
+  assert.deepEqual([stats.ready, stats.bodies, stats.timers], [0, 0, 0])
+  assert.deepEqual(await q.ring(), {})
+})
+
+both('a read finds the work left after thousands of customers expired', async t => {
+  const q = await open(t)
+  const customers = (from, n) => Array.from({ length: n }, (_, i) => job('c' + (from + i)))
+  for (let i = 0; i < 4000; i += 1000) await q.publishEvents(lane, customers(i, 1000), 300)
+  await sleep(320)
+  while (await q.maintainConsumerEvents());
+  await q.publishEvents(lane, [...customers(3900, 300), ...many(70, 'late')])
+  const all = []
+  for (const limit of [1, 100, 300]) {
+    const rows = await q.consumeEvents(lane, group, limit, fair)
+    assert.ok(rows.length >= Math.min(limit, 200), `${rows.length} of ${limit}`)
+    all.push(...rows)
+  }
+  await ack(q, all)
+  all.push(...await drain(q))
+  assert.equal(new Set(all.map(row => row.eventId)).size, 370)
+  assert.equal(all.length, 370)
+  for (let i = 0; i < 6; i++) await q.consumeEvents(lane, group, 1, fair)
+  assert.deepEqual(await q.ring(), {})
+})
+
+test('one event reaches more than 64 subscriptions', async t => {
+  const q = await open(t)
+  await Promise.all(Array.from({ length: 65 }, (_, i) => q.createConsumerGroup(lane, 'more' + i)))
+  for (const fairKey of [undefined, 'a']) {
+    const event = job(fairKey)
+    assert.equal(await q.publishEvent(lane, event), true)
+    assert.equal(await q.publishEvent(lane, event), false)
+    const rows = await q.consumeEvents(lane, 'more64', 5, { fair: !!fairKey })
+    assert.deepEqual(rows.map(row => row.eventId), [event.eventId])
+  }
+})
+
 test('processEvents passes fair reads through', async t => {
   const q = await open(t)
   await q.publishEvents(lane, [...many(10, 'a', 2), ...many(10, 'b', 2)])
@@ -613,7 +698,7 @@ test('bundles come back after the shard loses its data', async t => {
   assert.ok(rows.every(row => costs.get(row.eventId) === row.fairKey + row.cost))
 })
 
-for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4]) test(`random use of bundles loses and repeats nothing, ${shards} shards, seed ${seed}`, async t => {
+for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4, 5, 6]) test(`random use of ${seed > 4 ? 'many customers' : 'bundles'} loses and repeats nothing, ${shards} shards, seed ${seed}`, async t => {
   let state = seed * 7919
   const random = n => (state = (state * 48271) % 2147483647) % n
   const q = await bundled(t, { completionGraceMs: seed % 2 ? 0 : 60000, ...shards > 1 && { shards: Array(shards).fill(url) } },
@@ -652,7 +737,7 @@ for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4]) test(`random use o
     const events = Array.from({ length: random(4) }, () => {
       const key = 'c' + random(6), cost = random(2) ? 1 + random(9) : undefined
       return Array.from({ length: 1 + random(90) }, () => {
-        const event = job(key, cost ?? 1 + random(9), random(5) ? undefined : { scheduledAt: new Date(1700000000000) })
+        const event = job(seed > 4 ? 'c' + random(300) : key, cost ?? 1 + random(9), random(5) ? undefined : { scheduledAt: new Date(1700000000000) })
         return { ...event, payload: Buffer.from(event.eventId) }
       })
     }).flat()

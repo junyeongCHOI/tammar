@@ -170,8 +170,8 @@ if names then
     if keys[n+1]=='2' then
         local lane,head='"lane":"'..p.lane..'","refs":','{\n"lane":"'..p.lane..'","refs":'
         local lease,member='\n"groups":{"'..gid..'":{"root":"','"'..gid..'":'
-        local timers,states,history,bodies,erase,vectors,rest,seen={},{},{},{},{},{},{},{}
-        local total,frames,nb,ns,nh,moved=0,0,0,0,0,0
+        local timers,states,history,bodies,erase,vectors,rest,seen,renew={},{},{},{},{},{},{},{},{}
+        local total,shift,nb,ns,nh,moved=0,0,0,0,0,0
         local keep,lastGrace,untilMs
         for first=1,n,96 do
             local fields,at={},{}
@@ -187,8 +187,8 @@ if names then
                 local i,v,settled=at[j],found[j]
                 local token,key=ids[i],keys[i]
                 local root,count,tag,m=sub(token,1,34),sub(token,36),byte(v or '',1,2)
-                local start=(tag==126 or tag==33) and m and m>0 and m<=64 and m==tonumber(count) and 3+(tag==33 and 19 or 16)*m
-                local refsAt=start and sub(v,start,start+#head-1)==head and start+#head
+                local start=(tag==126 or tag==33) and m and m>0 and m<=64 and 3+(tag==33 and 19 or 16)*m
+                local refsAt=start and m==tonumber(count) and sub(v,start,start+#head-1)==head and start+#head
                 if refsAt and sub(v,refsAt,refsAt+5)=='1,\t"n"' then
                     -- The last subscription. Match the header instead of decoding it.
                     local bytes,off=match(v,'^:'..count..',"bytes":(%d+),"body":"()',refsAt+6)
@@ -235,12 +235,76 @@ if names then
                             ns=ns+2
                         end
                     end
+                elseif start and byte(v,start+1)==34 then
+
+local f,c=decode(sub(v,start)),tonumber(count)
+local w=c and f.sparse and f.bin and f.lane==p.lane and f.groups[gid]
+if w and f.grace>0 and keep~=false and byte(f.ref)==35 and not next(f.groups,next(f.groups))
+    and not (w.special or w.closed or f.separate or f.expired or f.patch or f.singles or f.clock or f.ttl or f.map or f.times) then
+
+local function rangeOf(first,last)
+    return first<=32 and bit.band(bit.lshift(-1,first-1),bit.rshift(-1,32-math.min(last,32))) or 0,
+        last>32 and bit.band(bit.lshift(-1,math.max(first-32,1)-1),bit.rshift(-1,64-last)) or 0
+end
+
+    local open=f.ex and w.last<f.n and f.n-w.last or 0
+    local ends,part,lo,hi=open>0 and f.ex
+    for x,a in ipairs(w.parts) do
+        local l,h=rangeOf(a.first,a.first+a.n-1)
+        if not a.due or bit.band(w.lo or 0,l)~=0 or bit.band(w.hi or 0,h)~=0 then part=nil; break end
+        if a.root==root and a.n==c and a.due>now then part,lo,hi=x,l,h
+        else
+            open=open+a.n
+            if not ends or a.due<ends then ends=a.due end
+        end
+    end
+    local digests=part and call('HGET',S,'packet-reference:'..f.ref)
+    if digests and #digests==37+32*f.n and sub(digests,1,37)==key then
+        keep,settled=true,true
+        if f.grace~=lastGrace then lastGrace,untilMs=f.grace,string.format('%d',now+f.grace) end
+        local base,ids,slots=w.parts[part].first-1,{},{}
+        for x=1,c do
+            local slot=base+x
+            if tag==33 then slot=1+bit.band(byte(v,2+16*m+3*slot),63) end
+            slots[x]=slot; ids[x]=sub(v,16*slot-13,16*slot+2)
+        end
+        local text=string.format(string.rep('%08x-%04x-%04x-%04x-%08x%04x',c),struct.unpack('>'..string.rep('I4I2I2I2I4I2',c),table.concat(ids)))
+        local own='+'..gid..':'
+        for x=1,c do
+            local slot,id=slots[x],sub(text,36*x-35,36*x)
+            local token=root..string.format('%02x',x-1)
+            states[ns+1]=ids[x]; states[ns+2]='~'..sub(digests,6+32*slot,37+32*slot)..token
+            states[ns+3]='t:'..token; states[ns+4]=own..id
+            history[nh+1]=untilMs; history[nh+2]=id
+            ns=ns+4; nh=nh+2
+        end
+        shift=shift+open-w.nt+(open>0 and 0 or 1)
+        erase[#erase+1]=names[i]
+        f.left=f.left-c
+        if f.left>0 then
+            f.lo=bit.bor(f.lo or 0,lo); f.hi=bit.bor(f.hi or 0,hi)
+            w.lo=bit.bor(w.lo or 0,lo); w.hi=bit.bor(w.hi or 0,hi)
+            w.nt=open
+            table.remove(w.parts,part)
+            states[ns+1]=fields[j]; states[ns+2]=sub(v,1,start-1)..encode(f)
+            ns=ns+2
+        else
+            erase[#erase+1]=fields[j]; erase[#erase+1]='packet-reference:'..f.ref
+            nb=nb+1; bodies[nb]=key
+        end
+        if open>0 then renew[#renew+1]=ends; renew[#renew+1]=gid..':'..key
+        else timers[#timers+1]=gid..':'..key end
+        total=total+c
+    end
+end
+
                 end
-                if settled then
-                    frames=frames+1
-                    timers[frames]=gid..':'..key
+                if not settled then rest[#rest+1]=token
+                elseif refsAt then
+                    timers[#timers+1]=gid..':'..key
+                    shift=shift+1-m
                     total=total+m
-                else rest[#rest+1]=token end
+                end
             end
         end
 
@@ -276,12 +340,12 @@ if old[1] then
     end
 end
 
-        if frames>0 and old then
+        if total>0 and old then
             local left=nb>0 and call('HLEN',B) or 1
             if nb<left or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
     and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) then
-                if frames~=total then
-                    states[ns+1]='timers'; states[ns+2]=(keys[n+2] or 0)+frames-total
+                if shift~=0 then
+                    states[ns+1]='timers'; states[ns+2]=(keys[n+2] or 0)+shift
                     ns=ns+2
                 end
                 if moved>0 then states[ns+1]='history'; states[ns+2]=(keys[n+3] or 0)+moved end
@@ -290,8 +354,11 @@ end
                     and (not rest[1] or (ok('HDEL',S) and ok('HDEL',B) and ok('ZREM',T) and (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
     and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) and ok('HSET',S) and ok('HINCRBY',S)
     and ok('ZADD',D) and ok('ZADD',T) and ok('ZADD',H) and ok('ZREM',R) and ok('ZADD',R) and ok('ZREM',H)
-    and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))) and type(pcall('ZREM',T,unpack(timers)))=='number' then
+    and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))) and (not renew[1] or ok('ZADD',T))
+                    and type(timers[1] and pcall('ZREM',T,unpack(timers)) or pcall('HDEL',S,unpack(erase)))=='number' then
+                    if not timers[1] then erase={} end
                     for i=1,#states,1000 do call('HSET',S,unpack(states,i,math.min(#states,i+999))) end
+                    if renew[1] then call('ZADD',T,unpack(renew)) end
                     if nh>0 then for i=1,#history,1000 do call('ZADD',H,unpack(history,i,math.min(#history,i+999))) end end
                     if nb>0 then for i=1,#bodies,1000 do call('HDEL',B,unpack(bodies,i,math.min(#bodies,i+999))) end end
                     freed=nb>=left
@@ -353,7 +420,7 @@ if timeout then
     -- Only the layout with frames is known here. Its single events are named by their binary ID.
     local layout,known,counters,base='2'
     -- Whether the claim is full or has read every due entry, and whether it met one for the full script.
-    local done,unusual=false,false
+    local done,unusual,rest,stays=false,false
     size=limit>1 and math.ceil(limit/64) or 1
     local page=call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,size)
     if page[1] and byte(page[1],-37)~=64 then
@@ -496,12 +563,13 @@ end
             end
             if v and byte(entry,-37)==64 then
                 local key,tag,n=sub(entry,-37),byte(v,1,2)
-                if (tag==126 or tag==33) and n and n>0 and n<=64 and n<=limit-claimed then
+                if (tag==126 or tag==33) and n and n>0 and n<=64 then
                     -- A whole due frame reuses its header. Tabs delimit the fields that matter here.
                     local stop=2+16*n
                     local start=stop+1+(tag==33 and 3*n or 0)
+                    local root=sub(token,1,14)..'8'..sub(token,16,34)
                     local width,bytesOf,at
-                    if sub(v,start,start+#head-1)==head then
+                    if n<=limit-claimed and sub(v,start,start+#head-1)==head then
                         width,bytesOf,at=match(v,'^%d+,\t"n":(%d+),"bytes":(%d+),()',start+#head)
                     end
                     local stamp='"body":"'..key..'","order":"'..sub(entry,#pre+1,-39)..'"'
@@ -522,7 +590,6 @@ end
                         local cost=tonumber(bytesOf)
                         if claimed>0 and cost>67108864-bytes then done=true; break end
                         bytes=bytes+cost
-                        local root=sub(token,1,14)..'8'..sub(token,16,34)
                         local lease='"root":"'..root..'","due":'..deadline
                         records[nr+1]=names[i]
                         records[nr+2]=sub(v,1,stopAt-3)..'{'..lease..(worker and ',"worker":'..worker or '')..'}\n'..sub(v,stopAt+1)
@@ -535,6 +602,129 @@ end
                         out[x]={'{'..meta..','..lease..'}',false,false,sub(v,3,stop),tag==33 and sub(v,stop+1,start-1)}
                         frames[#frames+1]=key; bodies[#frames]=x
                         timers[#timers+1]=deadline; timers[#timers+1]=gid..':'..key
+                    elseif find(v,member,start,true) or byte(v,start+1)==34 then
+                        local take=limit-claimed
+
+local f=decode(sub(v,start))
+local w=f.bin and f.seq and f.lane==lane and f.groups[gid]
+if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.latest<=now) and not f.fair
+    and not (f.separate or f.expired or f.patch or f.clock or f.ttl or f.map or f.times) then
+    local tail=f.order..':'..key
+    local function named(g,last)
+        return g..(f.at and '|1|' or '|0|')..tail
+    end
+    local due,whole=tonumber(deadline),not f.sparse and n<=take
+    if whole then
+        w=w=='r' and named(gid,0)==entry and {root=root,due=due,worker=p.worker} or nil
+        f.groups[gid]=w
+    elseif not f.sparse then
+        -- With several shards, a long page ends before a frame it would have to split.
+        if p.layout and limit>=64 and claimed>0 and tag==126 then done=true; break end
+        local groups={}
+        for g,x in pairs(f.groups) do
+            local a={last=n,parts={},nt=0}
+            if x=='r' then a.last=0; a.key=named(g,0); a.nt=f.ex and n or 0
+            elseif type(x)=='string' then a.lo=-1; a.hi=-1; a.parts[1]={first=1,n=n,root=sub(x,2)}
+            else x.first=1; x.n=n; a.parts[1]=x; a.nt=n end
+            groups[g]=a
+            if not a.key and x=='r' then w=nil end
+        end
+        f.groups=groups; f.sparse=true; f.left=n
+        w=w and groups[gid]
+    end
+    if w and not whole and (w.key~=entry or w.special) then w=nil end
+    local old,ends,open,last,one=w and not whole and w.last,due
+    if old then
+        last=math.min(n,old+take)
+        open=0
+        if f.ex and last<n then open=n-last; ends=math.min(due,f.ex) end
+        -- One printable position byte, 34 receipt bytes and a 13-digit deadline.
+        one=p.limit==1 and f.grace>0 and not w.parts[1] and not w.closed and #deadline==13 and not next(f.groups,next(f.groups))
+            and (not f.singles or due>=tonumber(sub(f.singles,-13)))
+        if one then
+            f.singles=(f.singles or '')..string.char(48+old)..root..deadline
+            f.owner=p.worker
+            open=open+#f.singles/48
+            ends=math.min(ends,tonumber(sub(f.singles,36,48)))
+        elseif f.singles then w=nil end
+    end
+    if w and old and not one then
+
+local function rangeOf(first,last)
+    return first<=32 and bit.band(bit.lshift(-1,first-1),bit.rshift(-1,32-math.min(last,32))) or 0,
+        last>32 and bit.band(bit.lshift(-1,math.max(first-32,1)-1),bit.rshift(-1,64-last)) or 0
+end
+
+        local parts=w.parts
+        local c=#parts
+        for x=1,c do
+            local a=parts[x]
+            if a.due then
+                local l,h=rangeOf(a.first,a.first+a.n-1)
+                if bit.band(w.lo or 0,l)~=0 or bit.band(w.hi or 0,h)~=0 then w=nil; break end
+                open=open+a.n
+                if a.due<ends then ends=a.due end
+            end
+        end
+        local previous=parts[c]
+        if previous and not previous.due and f.grace==0 then
+            -- When another subscription falls behind, only the receipt and its range are kept.
+            if w then w.closed=(w.closed or '')..previous.root..string.char(47+previous.first,46+previous.first+previous.n) end
+            c=c-1
+        end
+        parts[c+1]={first=old+1,n=last-old,due=due,root=root,worker=p.worker}
+        open=open+last-old
+    end
+    local meta,name,stored,found=w and {bin=true,kind=f.kind,fair=f.fair,at=f.at,ex=f.ex,root=root,due=due,enc=f.enc}
+    if w and old then meta.first,meta.count=old+1,last-old end
+    if w and old and last-old<n then
+        name=lane..(f.at and '|1|' or '|0|')..'r'..(p.shardIndex or 0)..key..f.seq
+        meta.frame=name
+        if (p.cache or f.reader) and ok('HEXISTS',B) then
+            stored=call('HEXISTS',B,key)==1
+            if not stored then w=nil end
+            for _,held in ipairs(p.cache or {}) do found=found or held==name end
+        end
+    end
+    if w then
+        if claimed>0 and f.bytes>67108864-bytes then done=true; break end
+        bytes=bytes+f.bytes
+        local x,data=#out+1,encode(meta)
+        if found then out[x]={data}
+        elseif stored and p.flight and (p.flight==f.reader or (p.window and p.window==f.window)) then
+            out[x]={data,false,false,false,false,key,name}
+        else
+            out[x]={data,false,false,sub(v,3,stop),tag==33 and sub(v,stop+1,start-1)}
+            if name and p.flight and f.bytes<=65536 then
+                f.reader=p.flight; f.window=p.window
+                out[x][6]=key
+            end
+            frames[#frames+1]=key; bodies[#frames]=x
+        end
+        took=n
+        if whole then
+            ready=ready+1-n
+            if not f.ex then extra=extra+n-1 end
+        else
+            w.last=last
+            if last==n then w.key=nil
+            elseif tag==33 then
+                local a,b,c=byte(v,stop+3*last+1,stop+3*last+3)
+                w.key=gid..(f.at and '|1|' or '|0|')..string.format('%016d',f.at+1024*a+4*b+bit.rshift(c,6))..':'..f.seq..':'..key
+            end
+            rest,stays=w.key~=entry and w.key,w.key==entry
+            ready=ready+old-last+(w.key and 0 or 1)
+            extra=extra+open-w.nt+(w.nt>0 and 1 or 0)-1
+            w.nt=open
+            took=last-old
+        end
+        records[nr+1]='r:'..root; records[nr+2]=key
+        records[nr+3]='P:'..key; records[nr+4]=sub(v,1,start-1)..encode(f)
+        nr=nr+4
+        timers[#timers+1]=ends; timers[#timers+1]=gid..':'..key
+    end
+end
+
                     end
                 end
             elseif v then
@@ -612,7 +802,7 @@ end
             end
             if done then break end
             if not took then unusual=true; break end
-            gone[#gone+1]=entry
+            if not stays then gone[#gone+1]=entry end
             claimed=claimed+took
             if claimed==limit then done=true; break end
         end
@@ -678,12 +868,14 @@ end
     and ok('ZADD',D) and ok('ZADD',T) and ok('ZADD',H) and ok('ZREM',R) and ok('ZADD',R) and ok('ZREM',H)
     and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))) and (claimed>0 or not old[1] or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
     and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))))
-            and (claimed==0 or type(pcall('ZREM',R,unpack(gone)))=='number') then
+            and (not rest or ok('ZADD',R))
+            and (claimed==0 or type(gone[1] and pcall('ZREM',R,unpack(gone)) or pcall('HDEL',S,''))=='number') then
             if claimed>0 then
                 if ready~=0 then records[nr+1]='ready'; records[nr+2]=(counters[1] or 0)+ready; nr=nr+2 end
                 if extra~=0 then records[nr+1]='timers'; records[nr+2]=(counters[2] or 0)+extra end
                 for i=1,#records,1000 do call('HSET',S,unpack(records,i,math.min(#records,i+999))) end
                 for i=1,#timers,1000 do call('ZADD',T,unpack(timers,i,math.min(#timers,i+999))) end
+                if rest then call('ZADD',R,0,rest) end
             end
             if unusual then
                 eventState.partial,eventState.old,eventState.layout={out,claimed,bytes},old,layout

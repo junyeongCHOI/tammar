@@ -199,6 +199,7 @@ const eventKeys = ['state', 'bodies', 'history', 'timers', 'groups', 'subscripti
 const fixed = [...eventKeys, 'groupTimers', 'legacy', 'legacyTimers', 'legacyBodies', 'legacyHistory', 'members'];
 const deadlineNames = ['state', 'history', 'timers', 'groups', 'groupTimers', 'legacyTimers', 'legacyHistory', 'single'];
 const dueKeys = ['groups', 'subscriptions', 'ready', 'timers', 'single', 'fifo', 'dueLanes'];
+const sweepKeys = ['groups', 'state', 'timers', 'history', 'single'];
 const oneScripts = [scripts.offer, scripts.turn, scripts.fanout];
 
 export interface Placement {
@@ -473,6 +474,7 @@ export class Engine {
   private readonly eventKeys: string[];
   private readonly deadlineKeys: string[];
   private readonly dueKeys: string[];
+  private readonly sweepKeys: string[];
   private readonly controlKeys: string[];
   private readonly prefix: string;
   private readonly client: BinaryClient;
@@ -546,6 +548,7 @@ export class Engine {
     this.keys = fixed.map((k) => this.prefix + k);
     this.deadlineKeys = deadlineNames.map(k => this.prefix + k);
     this.dueKeys = dueKeys.map(k => this.prefix + k);
+    this.sweepKeys = sweepKeys.map(k => this.prefix + k);
     this.controlKeys = this.keys.concat(this.suffix);
     this.eventKeys = this.keys.slice(0, eventKeys.length).concat(this.suffix);
     const open = () => {
@@ -577,7 +580,7 @@ export class Engine {
       await c.ping().catch((e) => failed(c, e));
     }));
     const servers = this.client instanceof Cluster ? this.client.nodes('master') : [this.client];
-    const needed = [this.program(false), this.program(true), ...oneScripts, scripts.deadline, ...(this.placement ? [scripts.due] : [])];
+    const needed = [this.program(false), this.program(true), ...oneScripts, scripts.deadline, ...(this.placement ? [scripts.due, scripts.sweepable] : [])];
     await Promise.all(servers.map(async (c) => {
       const exists = await c.script('EXISTS', ...needed.map((s) => s.sha))
         .catch((e) => failed(c, e)) as number[];
@@ -620,9 +623,19 @@ export class Engine {
     return this.evaluate(scripts.repair, 'repair', [this.keys[4], this.keys[5], this.keys[13], this.keys[8]], args);
   }
 
-  /** Whether a claim on this route may find work. A failed check leaves the answer to the claim. */
-  async mayClaim(route: string): Promise<boolean> {
-    return await this.evaluate(scripts.due, 'due', this.dueKeys, [this.placement!.layout, route]).catch(() => 1) !== 0;
+  /**
+   * Whether a claim on this route may find work. A failed check leaves the answer to the claim, as
+   * does a missing subscription if it is named.
+   */
+  async mayClaim(route: string, subscription?: string): Promise<boolean> {
+    const args = [this.placement!.layout, route];
+    if (subscription !== undefined) args.push(subscription);
+    return await this.evaluate(scripts.due, 'due', this.dueKeys, args).catch(() => 1) !== 0;
+  }
+
+  /** Whether a sweep of the event timers may find work. */
+  async maySweep(): Promise<boolean> {
+    return await this.evaluate(scripts.sweepable, 'sweepable', this.sweepKeys, [this.placement!.layout]).catch(() => 1) !== 0;
   }
 
   /** Read the namespace's layout, storing the given value if there is none. */

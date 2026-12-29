@@ -286,8 +286,8 @@ export class ShardRouter extends ShardData {
     return { ...first, acknowledged };
   }
 
-  protected mayClaim(shard: number, route: string) {
-    return this.nodes[shard].mayClaim(route);
+  protected mayClaim(shard: number, route: string, subscription?: string) {
+    return this.nodes[shard].mayClaim(route, subscription);
   }
 
   protected async local(
@@ -393,12 +393,21 @@ export class ShardRouter extends ShardData {
     }
   }
 
+  private async sweepShard(shard: number, limit: number): Promise<number> {
+    const key = 'sweep|' + shard;
+    const quiet = this.quiet.has(key);
+    if (quiet && !await this.nodes[shard].maySweep()) return 0;
+    const count = await this.local(shard, 'e:sweep', { limit });
+    this.quiet.ran(key, count > 0, quiet);
+    return count;
+  }
+
   // Follow full pages only. The server may stop at 256 costly deliveries.
   private async sweep(shards: number[], limit: number): Promise<number> {
     let count = 0;
     while (count < limit && shards.length) {
       const step = Math.min(1024, limit - count);
-      const counts = await finishMaintenance(shards.map(i => this.local(i, 'e:sweep', { limit: step })));
+      const counts = await finishMaintenance(shards.map(i => this.sweepShard(i, step)));
       let live = 0;
       for (let i = 0; i < counts.length; i++) {
         count += counts[i];

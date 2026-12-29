@@ -16,10 +16,15 @@ import (
 const dueProbe = `
 local call=redis.call
 local G,C,R,T,F,J,A=unpack(KEYS)
+if call('HGET',G,'#gate')~=ARGV[1] then return 1 end
+if ARGV[3] then
+    if not call('HGET',C,ARGV[3]) then return 1 end
+    if call('EXISTS',R,T,F,J)==0 then return 0 end
+end
 local stamp=call('TIME')
 local now=stamp[1]*1000+math.floor(stamp[2]/1000)
 local function due(key) return call('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)[1] end
-if call('HGET',G,'#gate')~=ARGV[1] or due(T) or call('EXISTS',J)==1 then return 1 end
+if due(T) or call('EXISTS',J)==1 then return 1 end
 if call('EXISTS',F)==1 and now>=(tonumber(call('HGET',F,'end')) or 0) then return 1 end
 if ARGV[2]=='' then return due(A) and 1 or 0 end
 if call('ZCARD',R)==0 then return 0 end

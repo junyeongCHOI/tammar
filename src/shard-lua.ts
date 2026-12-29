@@ -35,13 +35,19 @@ return {0,soon and soon-now}
 
 // A poll that found its first shard empty asks the others here before it claims. The route is
 // lane|mode|names, or empty for any ready lane. This never writes. A claim settles anything unclear.
+// A quiet poll asks this first of all. It names its subscription, as no claim would report one missing.
 export const dueProbeLua = String.raw`
 local call=redis.call
 local G,C,R,T,F,J,A=unpack(KEYS)
+if call('HGET',G,'#gate')~=ARGV[1] then return 1 end
+if ARGV[3] then
+    if not call('HGET',C,ARGV[3]) then return 1 end
+    if call('EXISTS',R,T,F,J)==0 then return 0 end
+end
 local stamp=call('TIME')
 local now=stamp[1]*1000+math.floor(stamp[2]/1000)
 local function due(key) return call('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)[1] end
-if call('HGET',G,'#gate')~=ARGV[1] or due(T) or call('EXISTS',J)==1 then return 1 end
+if due(T) or call('EXISTS',J)==1 then return 1 end
 if call('EXISTS',F)==1 and now>=(tonumber(call('HGET',F,'end')) or 0) then return 1 end
 if ARGV[2]=='' then return due(A) and 1 or 0 end
 if call('ZCARD',R)==0 then return 0 end
@@ -56,6 +62,22 @@ for name in string.gmatch(names,'[^\n]+') do
     end
     local base='['..gid..'|'..mode..'|'
     if call('ZRANGEBYLEX',R,base,base..string.format('%016.0f',now)..'~','LIMIT',0,1)[1] then return 1 end
+end
+return 0
+`;
+
+// Whether a sweep would do anything, by the conditions on which e:sweep returns at once.
+export const sweepProbeLua = String.raw`
+local call=redis.call
+local G,S,T,H,F=unpack(KEYS)
+local layout=call('HGET',S,'#bin')
+if call('HGET',G,'#gate')~=ARGV[1] or (layout and layout~='2') then return 1 end
+if call('EXISTS',T,H,F)==0 then return 0 end
+local stamp=call('TIME')
+local now=stamp[1]*1000+math.floor(stamp[2]/1000)
+if call('HGET',F,'p') then return now>=(tonumber(call('HGET',F,'end')) or 0) and 1 or 0 end
+for _,key in ipairs({T,H}) do
+    if call('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)[1] then return 1 end
 end
 return 0
 `;

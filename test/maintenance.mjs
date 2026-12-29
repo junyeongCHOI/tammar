@@ -278,3 +278,126 @@ test('a retention timer with nothing to do slows down until a policy changes', a
   while ((await q.storageStats()).bodies && Date.now() < until) await waitUntil(Date.now() + 10)
   assert.equal((await q.storageStats()).bodies, 0)
 })
+
+// Quiet polls start with a check. Counts what each shard is asked and what runs in full.
+function quietly(q) {
+  const calls = { claims: 0, sweeps: 0, checks: 0 }
+  for (const node of q.engine.nodes) {
+    const { run, mayClaim, maySweep } = node
+    node.run = function (op, ...rest) {
+      if (op === 'e:claim') calls.claims++
+      if (op === 'e:sweep') calls.sweeps++
+      return run.call(this, op, ...rest)
+    }
+    node.mayClaim = function (...args) { calls.checks++; return mayClaim.apply(this, args) }
+    node.maySweep = function () { calls.checks++; return maySweep.call(this) }
+  }
+  return {
+    rest() { for (const poll of q.engine.quiet.polls.values()) poll.from = 0 },
+    async asks(work, expected) {
+      Object.assign(calls, { claims: 0, sweeps: 0, checks: 0 })
+      const result = await work()
+      assert.deepEqual(calls, { claims: 0, sweeps: 0, checks: 0, ...expected })
+      return result
+    }
+  }
+}
+
+for (const [label, count, readShard] of [['one shard', 1], ['a fixed shard', 4, 2], ['any of several shards', 4]]) {
+  test('a quiet poll of ' + label + ' finds new work of every kind', async t => {
+    const q = open(t, { url: undefined, shards: Array(count).fill(url), autoBatch: false })
+    await q.createConsumerGroup(1, 'g', { ackTimeoutMs: 40, retryDelayMs: 1, maxRetries: 5 })
+    const all = readShard === undefined ? count : 1
+    const { rest, asks } = quietly(q)
+    const reads = {
+      now: () => q.consumeEvents(1, 'g', 64, { readShard }),
+      blocks: async () => (await q.turnEventBlocks(1, 'g', [], 64, { readShard })).blocks,
+      later: () => q.consumeEvents(1, 'g', 64, { readShard, scheduled: true }),
+      fair: () => q.consumeEvents(1, 'g', 64, { readShard, fair: true }),
+    }
+    const publish = extra => q.publishEvent(1, {
+      eventId: readShard === undefined ? randomUUID() : generateShardId(readShard, count), type: 'job', payload: Buffer.from('x'), ...extra })
+    const drain = async (read, kind) => {
+      let events = await read()
+      assert.equal(events.length, 1, kind)
+      await q.ackEvents(1, 'g', events.map(e => typeof e.receipt === 'function' ? e.receipt(0) : e.receipt))
+    }
+    const settle = async () => {
+      for (const read of Object.values(reads)) assert.deepEqual(await read(), [])
+      rest()
+    }
+    for (const [kind, extra] of [['now', {}], ['blocks', {}], ['later', { scheduledAt: new Date(Date.now() - 1) }], ['fair', { fairKey: 'k' }],
+      ['fair', { fairKey: 'k', scheduledAt: new Date(Date.now() - 1) }]]) {
+      await settle()
+      for (const read of Object.values(reads)) assert.deepEqual(await asks(read, { checks: all }), [])
+      await publish(extra)
+      await drain(reads[kind], kind)
+    }
+    // An event for later is found once it is due, and an expired lease as soon as it ends.
+    await settle()
+    const due = Date.now() + 30
+    await publish({ scheduledAt: new Date(due) })
+    assert.deepEqual(await asks(reads.later, { checks: all }), [])
+    await waitUntil(due + 2)
+    await drain(reads.later, 'due')
+    await publish()
+    assert.equal((await reads.now()).length, 1)
+    const ends = Date.now() + 45
+    await settle()
+    assert.deepEqual(await asks(reads.now, { checks: all }), [])
+    await waitUntil(ends)
+    let again = []
+    for (let i = 0; i < 100 && !again.length; i++) { rest(); again = await reads.now() }
+    assert.equal(again[0].attempt, 2)
+  })
+}
+
+test('a quiet poll still reports a missing subscription and repairs a lost shard', async t => {
+  const q = open(t, { url: undefined, shards: Array(2).fill(url) })
+  const other = open(t, { url: undefined, shards: Array(2).fill(url), namespace: q.engine.nodes[0].prefix.slice(8).split('~')[0] })
+  await q.createConsumerGroup(1, 'g')
+  const { rest } = quietly(q)
+  const read = readShard => q.consumeEvents(1, 'g', 1, { readShard })
+  assert.deepEqual(await read(0), [])
+  assert.deepEqual(await read(), [])
+  rest()
+  await other.deleteConsumerGroup(1, 'g')
+  await assert.rejects(read(0), /unknown consumer group/)
+  rest()
+  await assert.rejects(read(), /unknown consumer group/)
+})
+
+test('a check gives way to claims while a pause holds the work back', async t => {
+  const q = open(t, { url: undefined, shards: [url], autoBatch: false })
+  await q.createConsumerGroup(1, 'g')
+  const { rest, asks } = quietly(q)
+  const read = () => q.consumeEvents(1, 'g', 1)
+  await q.pauseConsumerGroup(1, 'g')
+  await q.publishEvent(1, { eventId: randomUUID(), type: 'job', payload: Buffer.from('x') })
+  assert.deepEqual(await read(), [])
+  rest()
+  assert.deepEqual(await asks(read, { checks: 1, claims: 1 }), [])
+  assert.deepEqual(await asks(read, { claims: 1 }), [])
+  await q.resumeConsumerGroup(1, 'g')
+  assert.equal((await read()).length, 1)
+})
+
+test('a quiet sweep starts with a check and still finds what ends', async t => {
+  const q = open(t, { url: undefined, shards: Array(2).fill(url), completionGraceMs: 20, persistentHistory: true })
+  await q.createConsumerGroup(1, 'g', { ackTimeoutMs: 60_000 })
+  const { rest, asks } = quietly(q)
+  const sweep = () => q.maintainConsumerEvents()
+  const id = generateShardId(1, 2)
+  await asks(sweep, { sweeps: 2 })
+  rest()
+  await asks(sweep, { checks: 2 })
+  await q.publishEvent(1, { eventId: id, type: 'job', payload: Buffer.from('x') })
+  const [event] = await q.consumeEvents(1, 'g', 1, { readShard: 1 })
+  await asks(sweep, { checks: 2 })
+  await q.ackEvents(1, 'g', [event.receipt])
+  const { client, prefix } = q.engine.nodes[1]
+  assert.equal(await client.zcard(prefix + 'history'), 1)
+  await waitUntil(Date.now() + 25)
+  await asks(sweep, { checks: 2, sweeps: 1 })
+  assert.equal(await client.zcard(prefix + 'history'), 0)
+})

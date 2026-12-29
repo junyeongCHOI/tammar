@@ -5,7 +5,7 @@ import { denialLua, groupBudgetLua, groupLua, pollBudgetLua } from './group-scri
 import { legacyLua } from './legacy-lua.js';
 import { retentionControl, retentionValidation } from './retention-lua.js';
 import { appliedLua, controlLua, gateLua } from './shard-control.js';
-import { deadlineLua, dueProbeLua, membershipLua, repairLua } from './shard-lua.js';
+import { deadlineLua, dueProbeLua, membershipLua, repairLua, sweepProbeLua } from './shard-lua.js';
 import { offerOne, turnFanout, turnOne } from './single-lua.js';
 
 const common = (legacy: boolean) => String.raw`
@@ -113,5 +113,5 @@ export const texts = {
   events: assemble(false, false), sharded: assemble(false, true),
   legacy: assemble(true, false), 'sharded-legacy': assemble(true, true),
   offer: offerOne, turn: turnOne, fanout: turnFanout,
-  membership: membershipLua, deadline: deadlineLua, due: dueProbeLua, repair: repairLua,
+  membership: membershipLua, deadline: deadlineLua, due: dueProbeLua, sweepable: sweepProbeLua, repair: repairLua,
 };

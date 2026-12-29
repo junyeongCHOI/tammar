@@ -63,7 +63,7 @@ For [independent discovery](guide.md#find-due-events), allow normal claim permis
 
 Larger ready polls can reduce round trips and increase per-command work. Test `maxPages` against the busiest slot. This setting does not track ECPUs or adjust itself.
 
-Every poll runs a script and consumes ECPUs, even when it finds nothing. An idle worker backs off to one poll per `maxIdleMs` (default 1 second). Raise it to cut idle cost, or lower it for faster first delivery after a quiet period.
+Every poll runs a script and consumes ECPUs, even when it finds nothing. After a second without work, a sharded TypeScript queue asks a small read-only script first and runs the full one only when there may be work, or once every 30 seconds. The first delivery after a quiet period takes one more round trip. Calls to `maintainConsumerEvents()` do the same. An idle worker backs off to one poll per `maxIdleMs` (default 1 second). Raise it to cut idle cost, or lower it for faster first delivery after a quiet period.
 
 For joint reads and ACKs, allow `HGET` on state and subscription keys. Joint reads also need it on group and body keys. Multi-page polls need `HMGET` on group keys. A turn that confirms previous pages also checks `ZRANGEBYSCORE` on ready-lane, timer and history indexes. Test both empty and populated polls with the worker's credentials.
 

@@ -1,12 +1,8 @@
 import { MAX_FANOUT } from './fanout.js';
-import { consumerConflict, counterLua, removalLua } from './group-script.js';
+import { consumerConflict, removalLua } from './group-script.js';
 
 // Configuration changes fence all shards. Transfers only serialize other edits.
-export const controlLua = String.raw`
-local function consumerField(a,name)
-    local id=call('HGET',C,'n:'..a.lane..':'..(name or a.name))
-    return id and 'g:'..id
-end
+export const gateLua = String.raw`
 -- Gate zero fences a cross-hash payment until its exact values are installed.
 local function pay(plan)
     if plan.layout~=p.layout then error('shard topology mismatch') end
@@ -33,6 +29,13 @@ if gate=='0' then
 end
 if not gate then return redis.error_reply('ERR missing shard configuration') end
 if gate~=p.layout and not tonumber(gate) then return redis.error_reply('ERR shard topology mismatch') end
+`;
+
+export const controlLua = String.raw`
+local function consumerField(a,name)
+    local id=call('HGET',C,'n:'..a.lane..':'..(name or a.name))
+    return id and 'g:'..id
+end
 if op=='m:begin' then
     local rev,request,ticket,empty,previous=unpack(call('HMGET',G,'#seq','#request','#transfer','#empty','#transferSeq'))
     if not request then
@@ -150,7 +153,6 @@ if p.ticket then
         local blocked=syncSingle()
         if blocked~=nil then return blocked end
     end
-    ${counterLua}
     if op=='m:quote' then
         -- Persist a single plan so recovery follows exactly the same donor order.
         local empty=p.empty and decode(p.empty)

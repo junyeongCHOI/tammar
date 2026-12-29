@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { test as nodeTest } from 'node:test'
-import { sdkScripts } from '../dist/engine.js'
 import { Queue, generateShardId } from '../dist/index.js'
 import { waitUntil } from './wait-until.mjs'
 
@@ -60,15 +59,13 @@ test('the probe respects existing timer read permissions without requiring EXIST
   }
 })
 
-test('the standalone probe agrees with the SDK for mixed deadlines and a pending shard change', async t => {
+test('the probe adds up mixed deadlines and reports a pending shard change', async t => {
   const q = open(t, { url: undefined, shards: [url, url] })
   await q.createConsumerGroup(1, 'g')
   const [first, other] = q.engine.nodes
-  const { client, deadlineKeys, placement, prefix } = first
+  const { client, placement, prefix } = first
   const check = async expected => {
     assert.equal(await first.maintenanceDue(), expected)
-    assert.equal(await client.eval(sdkScripts.sharded, deadlineKeys.length, ...deadlineKeys,
-      'm:due', JSON.stringify({ layout: placement.layout })), expected)
     assert.equal(await other.maintenanceDue(), 0)
   }
   await client.hset(prefix + 'state', '#bin', '1')

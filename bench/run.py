@@ -125,7 +125,7 @@ def integration(cluster):
             report(check(cluster.pub[0], "python", "bench/interop.py", *modes))
 
     common = ["./test/boundaries.mjs", "./test/integration.mjs", "./test/maintenance.mjs",
-              "./test/packet-release.mjs", "./test/shard-loss.mjs", "./test/concurrent-edits.mjs"]
+              "./test/packet-release.mjs", "./test/shard-loss.mjs", "./test/concurrent-edits.mjs", "./test/scripts.mjs"]
     # Concurrent checks use disjoint namespaces. Print each suite as a unit
     # so the matrix output never breaks a TAP record or a Python traceback.
     with ThreadPoolExecutor(max_workers=2) as worker:

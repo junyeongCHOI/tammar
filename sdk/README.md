@@ -37,4 +37,4 @@ Use a direct client for one hash slot. Use a distributed client for automatic ro
 
 ## Development
 
-The native SDKs ship the scripts in `internal/protocol/`. The planner coordinates recoverable edits and quota transfers. Clients run the remaining scripts directly on the owning Valkey shard. Changes to the TypeScript sources for shared scripts require `npm run sdk:sync` from the repository root. Use `npm run sdk:check` to detect drift. Application builds consume the bundled Lua files.
+The native SDKs ship the scripts in `internal/protocol/`. The planner coordinates recoverable edits and quota transfers. Clients run the remaining scripts directly on the owning Valkey shard. These files are generated and shortened. Edit the TypeScript sources in `src/`, or `planner.lua` in this directory for the planner, and run `npm run sdk:sync` from the repository root. Use `npm run sdk:check` to detect drift. Application builds consume the bundled Lua files.

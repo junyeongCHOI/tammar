@@ -35,8 +35,8 @@ export const retentionChunks = String.raw`
 `;
 
 // Members starting with NUL cannot collide with group names. Reserve work on the same slot.
-export const retentionControl = String.raw`
-if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:retire' then
+export const retentionControl = (legacy = false) => String.raw`
+if ${legacy ? "op=='l:retire'" : "op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire'"} then
     local function load(store,k)
         local value=call('HGET',store,k)
         return value and decode(value)
@@ -46,7 +46,7 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
     local function field(id) return '#retention:'..id end
     local function lock(id) return '#lease:'..id end
     local function paused(q) return q and q.pausedAt or (q and q.state=='PAUSED' and q.paused) end
-    if op=='g:retention' then
+${legacy ? '' : String.raw`    if op=='g:retention' then
         if p.blocked then return invalid(p.blocked) end
         local t=p.policy
         local blocked,gid=retentionBlocked(t)
@@ -87,7 +87,7 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
         if deadline and deadline<=now then return call('ZREM',idx(3),p.receipt) end
         return 0
     end
-    -- Cross-lane bundles require the exact same customer memberships.
+`}    -- Cross-lane bundles require the exact same customer memberships.
     local function scope(lane)
         local customers={}
         for _,key in ipairs(bindings(lane)) do
@@ -122,7 +122,7 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
         end
         return true
     end
-    if op=='r:next' then
+${legacy ? '' : String.raw`    if op=='r:next' then
         local cursor=call('HGET',G,'#retentionCursor')
         local checked=0
         local function pick(member)
@@ -256,12 +256,12 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
         if last and last~=cursor then call('HSET',G,'#retentionCursor',last) end
         return more and encode({from=more~='' and more or first}) or nil
     end
-    local job=load(G,lock(p.id))
+`}    local job=load(G,lock(p.id))
     if not job or job.token~=p.token then return 0 end
-    if op=='r:release' then return call('HDEL',G,lock(p.id)) end
-    local t=load(G,field(p.id))
+${legacy ? '' : String.raw`    if op=='r:release' then return call('HDEL',G,lock(p.id)) end
+`}    local t=load(G,field(p.id))
     if not t or t.revision~=job.revision or job.untilMs<=now then return 0 end
-    if op=='r:cancel' then
+${legacy ? '' : String.raw`    if op=='r:cancel' then
         if t.pending and t.pending.page==job.page then
             t.pending=nil
             t.page=nil
@@ -269,13 +269,13 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
         end
         return 1
     end
-    if job.sources then
+`}    if job.sources then
         for _,source in ipairs(job.sources) do
             if scope(source.lane)~=job.tenant or not eligible({key=job.key,lane=source.lane,name=source.name,gid=source.gid,kind=job.kind,
                 generation=job.generation,action=job.action,afterMs=job.afterMs}) then return 0 end
         end
     elseif not eligible(job) then return 0 end
-    ${retentionChunks}
+${legacy ? '' : String.raw`    ${retentionChunks}
     if op=='r:stage' then
         if job.action~='archive' or not p.count or p.count<1 or p.count>job.limit then return 0 end
         if t.pending and (t.pending.digest~=p.digest or t.pending.page~=job.page) then return 0 end
@@ -304,11 +304,11 @@ if op=='g:retention' or string.sub(op,1,2)=='r:' or op=='e:retire' or op=='l:ret
         call('HSET',G,field(t.id),encode(t))
         return 1
     end
-    if p.stamp then
+`}    if p.stamp then
         if not t.pending or t.pending.digest~=p.stamp or t.pending.page~=job.page then return 0 end
         job=t.pending
     end
-    if (op=='e:retire')~=(job.gid~=nil) then return invalid('Invalid retention route') end
+    if ${legacy ? 'job.gid' : 'not job.gid'} then return invalid('Invalid retention route') end
     if p.stamp then job.limit=math.min(job.limit,p.count) end
     p.lane=job.lane; p.name=job.name; p.job=job; p.policy=t
 end

@@ -19,6 +19,9 @@
   "files": [
     "dist",
     "!dist/*.node",
+    "!dist/*lua.*",
+    "!dist/group-script.*",
+    "!dist/shard-control.*",
     "native",
     "README.md",
     "README.*.md",
@@ -34,7 +37,7 @@
   },
   "scripts": {
     "prepare": "npm run build",
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-lua.mjs",
     "build:native": "node native/build.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "sdk:sync": "npm run build && node scripts/export-protocol.mjs",

@@ -32,7 +32,7 @@ return 0
 const DEADLINES: &str = r"
 local call=redis.call
 local stamp=call('TIME')
-local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
+local now=stamp[1]*1000+math.floor(stamp[2]/1000)
 local function check()
     local s,h,t,g,gt,lt,lr,f=unpack(KEYS)
     if call('HGET',g,'#gate')~=ARGV[1] then return 7 end

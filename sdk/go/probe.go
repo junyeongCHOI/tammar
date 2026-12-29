@@ -98,7 +98,7 @@ const deadlineProbe = `local call=redis.call
 local expected=ARGV[2]~='' and ARGV[2]
 
 local stamp=call('TIME')
-local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
+local now=stamp[1]*1000+math.floor(stamp[2]/1000)
 
 local function check()
 

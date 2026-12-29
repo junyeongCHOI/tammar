@@ -1,38 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { Engine } from './engine.js';
 import { origin, share } from './shard-budget.js';
-
-// Every script refuses a shard without a gate, so a copy stays invisible until its last call opens the gate.
-// A lapsed copy starts again from an empty configuration.
-const text = String.raw`
-local call=redis.call
-local G=KEYS[1]
-local op,token=ARGV[1],ARGV[2]
-local clock=call('TIME')
-local now=clock[1]*1000+math.floor(clock[2]/1000)
-if op=='read' then
-    return {now,call('HGETALL',G),call('HGETALL',KEYS[2]),call('ZRANGE',KEYS[3],0,-1,'WITHSCORES'),
-        call('ZRANGE',KEYS[4],0,-1,'WITHSCORES')}
-end
-if call('HEXISTS',G,'#gate')==1 then return 1 end
-local holder,expiry=string.match(call('HGET',G,'#repair') or '','^(.*)|(%d+)$')
-if holder~=token then
-    if (holder and tonumber(expiry)>now) or op=='put' or op=='open' then return 0 end
-    if holder or op=='lock' then call('DEL',unpack(KEYS)) end
-end
--- A no-op delete lets a full server take the copy back, as every edit does.
-call('HDEL',G,'')
-if op=='open' or op=='create' then
-    call('HSET',G,unpack(ARGV,3))
-    call('HDEL',G,'#repair')
-    return 1
-end
-call('HSET',G,'#repair',token..'|'..now+5000)
-if op=='put' then call(ARGV[4],KEYS[tonumber(ARGV[3])],unpack(ARGV,5)) end
-return 2
-`;
-export const repairScript = { text, sha: createHash('sha1').update(text).digest('hex') };
 
 type Revision = NonNullable<Awaited<ReturnType<Engine['revision']>>>;
 

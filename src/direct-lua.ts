@@ -18,13 +18,15 @@ const canContinue = `(ok('HDEL',S) and ok('HDEL',B) and ok('ZREM',T) and ${canDr
     and ok('ZADD',D) and ok('ZADD',T) and ok('ZADD',H) and ok('ZREM',R) and ok('ZADD',R) and ok('ZREM',H)
     and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))`;
 
-// Collect the fields of the finished IDs in old, which are past their deadline. Sets old to nil for an unusual record.
-const planForget = (layout: string) => String.raw`
-if old[1] then
-    local names,m={},0
+// Read what the finished IDs in old left behind, which are past their deadline. Returns old and a function that
+// drops it, or nothing for an unusual record.
+const planForget = String.raw`
+function planForget(call,S,H,old,raw)
+    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
+    local names,stale,m,shrink={},{},0,0
     for i=1,#old do
         local id=old[i]
-        names[i]=byte(id)==64 and 'P:'..id or ${layout} and ${rawId('id')} or 's:'..id
+        names[i]=byte(id)==64 and 'P:'..id or raw and ${rawId('id')} or 's:'..id
     end
     local found=call('HMGET',S,unpack(names))
     for i=1,#names do
@@ -40,7 +42,7 @@ if old[1] then
             local ref=meta and find(meta,'"refs":0',1,true) and not find(meta,'"lease":',1,true)
                 and not find(meta,'"sparse":',1,true) and not find(meta,'"separate":',1,true) and match(meta,'"ref":"([@#]%d+)"')
             local groups=ref and match(meta,'"groups":(%b{})')
-            if not groups then old=nil; break end
+            if not groups then return end
             m=m+1; stale[m]='packet-reference:'..ref
             for root in string.gmatch(groups,'"%+([^"]+)"') do m=m+1; stale[m]='r:'..root end
             local ids={struct.unpack(string.rep('c16',n),v,3)}
@@ -49,14 +51,11 @@ if old[1] then
             shrink=shrink+1-n
         end
     end
-end
-`;
-
-const forget = String.raw`
-if stale[1] then
-    ${bulk('HDEL', 'S', 'stale')}
-    call('ZREM',H,unpack(old))
-    if shrink~=0 then call('HINCRBY',S,'history',shrink) end
+    return old,function()
+        ${bulk('HDEL', 'S', 'stale')}
+        call('ZREM',H,unpack(old))
+        if shrink~=0 then call('HINCRBY',S,'history',shrink) end
+    end
 end
 `;
 
@@ -494,8 +493,8 @@ singleRoute=call('HGET',F,'p')
 local gid=not singleRoute and call('HGET',C,'n:'..p.lane..':'..p.name)
 eventState.gid=gid or nil
 -- An ACK of several receipts also advances due timers and drops old history.
-local old,stale,shrink=gid and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
-    and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(n,128)),{},0
+local old,clean=gid and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+    and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(n,128))
 if old then
     local own,width,tokens,names,rest,count=gid..':',#gid+37,{},{},{},0
     for i=1,n do
@@ -550,7 +549,7 @@ if old then
         if not known[i] or tonumber(known[i])>now then kept=kept+1 end
     end
     if not found.err and not known.err and (not layout or layout=='2') and (total>0 or not rest[1]) then
-        ${planForget('layout')}
+        if old[1] then old,clean=planForget(call,S,H,old,layout) end
         local left=call('HLEN',B)
         if old and (total<left or ${canDrain}) and ok('HDEL',B) and (ns==0 or (ok('HSET',S) and ok('ZADD',H)))
             and (not (erase[1] or old[1]) or ok('HDEL',S)) and (not old[1] or (ok('ZREM',H) and ok('HINCRBY',S)))
@@ -560,7 +559,7 @@ if old then
             ${bulk('HSET', 'S', 'states')}
             ${bulk('HDEL', 'S', 'erase')}
             if total>0 then call('HDEL',B,unpack(events,1,total)) end
-            ${forget}
+            if clean then clean() end
             freed=(total>0 or old[1]~=nil) and total>=left
             if rest[1] then p.ids=rest; eventState.done=total+kept else reply=total+kept end
         end
@@ -585,7 +584,7 @@ for i=1,names and n or 0 do
     end
 end
 -- An ACK of several receipts also advances due timers and drops old history.
-local old,stale,shrink={},{},0
+local old,clean={}
 if names and n>1 then
     if call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1] then names=nil
     else old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(n,128)) end
@@ -693,7 +692,7 @@ if names then
                 end
             end
         end
-        ${planForget('true')}
+        if old[1] then old,clean=planForget(call,S,H,old,true) end
         if old and (total>0 or not rest[1]) then
             local left=nb>0 and call('HLEN',B) or 1
             if nb<left and (total>0 or not old[1]) or ${canDrain} then
@@ -727,7 +726,7 @@ if names then
                         end
                         ${bulk('HDEL', 'S', 'erase')}
                     end
-                    ${forget}
+                    if clean then clean() end
                     if rest[1] then
                         p.ids={}
                         for _,q in ipairs(rest) do
@@ -830,14 +829,14 @@ if known and (not layout or layout=='2') then
     if v then
         ${leaseSingle}
         local data=value and call('HGET',B,id)
-        ${planForget('layout')}
+        if old[1] then old,clean=planForget(call,S,H,old,layout) end
         if data and old and ok('HSET',S) and ok('ZADD',T)
             and (not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S)))
             and type(pcall('ZREM',R,entry))=='number' then
             if shared then call('HSET',S,'d:'..k,'i'..token..'000'..deadline..(p.worker or ''),'t:'..token,k)
             else call('HSET',S,key,sub(v,1,44)..value,'t:'..token,k) end
             call('ZADD',T,deadline,k)
-            ${forget}
+            if clean then clean() end
             reply={{value,data,id}}
             if p.leaseClock then reply[2]=now end
         end
@@ -854,7 +853,7 @@ local policy=gid and call('HGET',C,'g:'..gid)
 eventState.gid,eventState.raw=gid or nil,policy or nil
 local timeout=policy and find(policy,'"capacity":false',1,true) and not find(policy,'"paused":true',1,true)
     and match(policy,'"ackTimeoutMs":(%d+)')
-local size=math.min(256,math.max(16,limit))
+local most=limit<16 and 16 or limit>256 and 256 or limit
 if policy and not timeout then
     -- A subscription that is paused or has used up its window reads nothing,
     -- but its expired leases and old history still move on.
@@ -869,7 +868,7 @@ if policy and not timeout then
 end
 if timeout then
     eventState.links=call('HGET',G,'l'..lane) or '[]'
-    eventState.due=eventState.links=='[]' and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,size) or nil
+    eventState.due=eventState.links=='[]' and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,most) or nil
     if not eventState.due or eventState.due[1] then timeout=nil end
 end
 `;
@@ -926,12 +925,11 @@ end
 // Whole frames and single events in order, for a subscription without limits. The full script goes on with the rest,
 // such as part of a frame.
 const claimPage = String.raw`
-${openClaim}
 local scheduled=p.scheduled
 if timeout then
     local pre=gid..(scheduled and '|1|' or '|0|')
     local lo,hi='['..pre,'['..pre..string.format('%016d',now)..'~'
-    local old,stale,shrink=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,size),{},0
+    local old,clean=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,most)
     local out,claimed,bytes,frames,bodies={},0,0,{},{}
     local gone,records,timers,nr,ready,extra={},{},{},0,0,0
     local deadline=string.format('%d',now+timeout)
@@ -941,7 +939,7 @@ if timeout then
     local layout,known,counters,base='2'
     -- Whether the claim is full or has read every due entry, and whether it met one for the full script.
     local done,unusual,rest,stays=false,false
-    size=limit>1 and math.ceil(limit/64) or 1
+    local size=limit>1 and math.ceil(limit/64) or 1
     local page=call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,size)
     if page[1] and byte(page[1],-37)~=64 then
         if limit==1 or sub(page[1],-42,-38)=='retry' then
@@ -1020,9 +1018,7 @@ ${claimFrame(false)}
         if known then eventState.layout=layout end
         eventState.old,eventState.tried=old,not missing
     else
-        if not unusual then
-            ${planForget('layout')}
-        end
+        if old[1] and not unusual then old,clean=planForget(call,S,H,old,layout) end
         if old and (claimed==0 or (ok('HSET',S) and ok('ZADD',T)))
             and (not old[1] or unusual or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S)))
             and (not unusual or ${canContinue}) and (claimed>0 or not old[1] or ${canDrain})
@@ -1039,7 +1035,7 @@ ${claimFrame(false)}
                 eventState.partial,eventState.old,eventState.layout={out,claimed,bytes},old,layout
                 eventState.tried=true
             else
-                ${forget}
+                if clean then clean() end
                 reply=out
                 if claimed==0 then
                     freed=old[1]~=nil
@@ -1370,8 +1366,8 @@ if a and not a.err and (not a[1] or a[1]=='2') and #(a[2] or '')<14 then
         -- A request of several events also cleans up. Expired leases are left to the full script.
         local due=(added>1 or p.ttl) and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
         local expired=added>1 and (late or due)
-        local old,stale,shrink=added>1 and not expired and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,added) or {},{},0
-        ${planForget('a[1]')}
+        local old,clean=added>1 and not expired and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,added) or {}
+        if old[1] then old,clean=planForget(call,S,H,old,a[1]) end
         if (not old or old[1]) and not (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S))
             or (expired or not old) and not ${canContinue} then ready=nil end
         if ready and type(pcall('ZADD',R,unpack(ready)))=='number' then
@@ -1384,7 +1380,7 @@ if a and not a.err and (not a[1] or a[1]=='2') and #(a[2] or '')<14 then
             ${bulk('HSET', 'tags', 'places')}
             if expired or not old then eventState.published,eventState.added,eventState.bodies=mask,added,nil
             else
-                ${forget}
+                if clean then clean() end
                 reply=mask
             end
         end
@@ -1602,8 +1598,8 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
     end
     valid=valid and first==count+1
     local expired=valid and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
-    local old,stale,shrink=valid and not expired and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(count,128)) or {},{},0
-    ${planForget('true')}
+    local old,clean=valid and not expired and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(count,128)) or {}
+    if old[1] then old,clean=planForget(call,S,H,old,true) end
     if valid and (old and not expired or ${canContinue}) and ok('HSET',S) and ok('HSET',B) and ok('ZADD',R) and (not timers[1] or ok('ZADD',T))
         and (bodies>0 or (ok('PERSIST',S) and ok('PERSIST',H)))
         and (not old or not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S))) then
@@ -1624,7 +1620,7 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
             if expired or not old then
                 eventState.published,eventState.added,eventState.bodies,eventState.counters=1,math.min(count,128),nil,nil
             else
-                ${forget}
+                if clean then clean() end
                 reply=1
             end
         elseif wrote==0 then
@@ -1642,7 +1638,6 @@ end
 // The customers with the least service so far go first, one event or frame at a time. The full script goes on with
 // whatever is unusual.
 const claimFair = String.raw`
-${openClaim}
 local ring,tagKeys=KEYS[15],KEYS[16]
 if timeout then
     -- Scheduled and returned events have to join their queues first.
@@ -1657,13 +1652,11 @@ local page=timeout and call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMI
 if timeout and not page[1] then
     -- Nobody waits. A ring with served customers only is left to the full script to clear.
     local layout=pcall('HGET',S,'#bin') or false
-    local old,stale,shrink=(not layout or layout=='2') and call('EXISTS',ring)==0
-        and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(256,math.max(16,limit))),{},0
-    if old then
-        ${planForget('layout')}
-    end
+    local old,clean=(not layout or layout=='2') and call('EXISTS',ring)==0
+        and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,most)
+    if old and old[1] then old,clean=planForget(call,S,H,old,layout) end
     if old and (not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S) and ${canDrain})) then
-        ${forget}
+        if clean then clean() end
         freed=old[1]~=nil
         reply=p.probe and limit>1 and call('ZCARD',R)==0 and -11 or {}
     end
@@ -1906,10 +1899,8 @@ elseif timeout then
         end
     end
     if done>0 then
-        local old,stale,shrink=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(256,math.max(16,limit))),{},0
-        if not more then
-            ${planForget('layout')}
-        end
+        local old,clean=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,most)
+        if old[1] and not more then old,clean=planForget(call,S,H,old,layout) end
         clock=math.max(clock,tags[done])
         local busy=done<count or limited or more or active[front] or page[at] or (size and #page==size
             and call('ZRANGEBYLEX',ring,'('..page[size],'('..gid..'}','LIMIT',0,1)[1])
@@ -1978,7 +1969,7 @@ elseif timeout then
                 eventState.partial,eventState.old,eventState.layout={out,claimed,bytes,spent,served},old,layout
                 eventState.tried=true
             else
-                ${forget}
+                if clean then clean() end
                 reply=out
                 if p.leaseClock then out[#out+1]=now end
             end
@@ -1988,43 +1979,54 @@ end
 `;
 
 export const directLua = String.raw`
-if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p.layout) then
-    eventState.gate=p.layout
+local direct
+if op=='e:ack' or op=='e:claim' then
+    direct=not p.layout or call('HGET',G,'#gate')==p.layout
+    if direct then eventState.gate=p.layout end
+else
+    direct=(op=='e:publish' and not p.packed or op=='e:pack' and p.frames and not p.routes and not p.restore and not p.separate
+        and not p.times and not p.coalesce) and not A and not p.validateOnly and not p.requiredGroups
+end
+if direct then
     local byte,sub,find,match=string.byte,string.sub,string.find,string.match
-    local band,bor,lshift,rshift=bit.band,bit.bor,bit.lshift,bit.rshift
     local pcall,ok=redis.pcall,redis.acl_check_cmd
+    local ids,items=p.ids,p.items
+    local single=op=='e:ack' and not ids[2] or op=='e:publish' and not p.rows and #items==1
+    local planForget
+    if not single then
+        ${planForget}
+    end
+    -- An instruction names only the first 256 constants of a function itself, so the longest loops come first.
     if op=='e:ack' then
-        local ids=p.ids
         local n,token=#ids,ids[1]
         local kind=token and byte(token,15)
-        if n==1 and kind==52 then
+        if single and kind==52 then
             ${ackSingle}
-        elseif kind==56 then
-            ${ackFrames}
-        elseif kind==52 and n<=1000 then
-            ${ackSingles}
+        else
+            local band,bor,lshift,rshift=bit.band,bit.bor,bit.lshift,bit.rshift
+            if kind==56 then
+                ${ackFrames}
+            elseif kind==52 and n<=1000 then
+                ${ackSingles}
+            end
         end
-    elseif p.decode and p.limit>0 and not p.fair and not p.previous and not p.ids then
-        ${claimPage}
-    elseif p.decode and p.limit>0 and p.fair and not p.previous and not p.ids and not p.coalesced then
-        ${claimFair}
+    elseif op=='e:claim' then
+        if p.decode and p.limit>0 and not p.previous and not ids and not (p.fair and p.coalesced) then
+            local band,lshift,rshift=bit.band,bit.lshift,bit.rshift
+            ${openClaim}
+            if p.fair then
+                ${claimFair}
+            else
+                ${claimPage}
+            end
+        end
+    elseif op=='e:pack' then
+        ${publishFrames}
+    elseif single then
+        ${publishOne}
+    else
+        ${publishMany}
     end
     if reply~=nil and not freed then return reply end
-elseif op=='e:publish' and not A and not p.rows and #p.items==1 and not p.packed and not p.validateOnly and not p.requiredGroups then
-    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
-    local pcall,ok=redis.pcall,redis.acl_check_cmd
-    ${publishOne}
-    if reply then return reply end
-elseif op=='e:publish' and not A and not p.packed and not p.validateOnly and not p.requiredGroups then
-    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
-    local pcall,ok=redis.pcall,redis.acl_check_cmd
-    ${publishMany}
-    if reply then return reply end
-elseif op=='e:pack' and not A and p.frames and not p.validateOnly and not p.routes and not p.restore and not p.separate
-    and not p.times and not p.coalesce and not p.requiredGroups then
-    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
-    local pcall,ok=redis.pcall,redis.acl_check_cmd
-    ${publishFrames}
-    if reply then return reply end
 end
 `;

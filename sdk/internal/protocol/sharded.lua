@@ -28,6 +28,13 @@ return (events and 1 or 0)+(due(gt) and 2 or 0)+((due(lt) or due(lr)) and 4 or 0
 
 end
 local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
+local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
+local singleRoute
+local A=p.dispatch and KEYS[#KEYS-2]
+local freed=false
+local publishEpoch,verifiedLane
+-- A request answered without the full script leaves its reply here, or what it found in eventState.
+local eventState,reply={}
 -- Background ticks with empty indexes need no budget or delivery helpers.
 -- A pending shard edit still runs the normal coordination and recovery path.
 local dueTimers,dueHistory
@@ -42,18 +49,677 @@ if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.b
         if #dueTimers==0 and #dueHistory==0 then return 0 end
     end
 end
+
+
+if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p.layout) then
+    eventState.gate=p.layout
+    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
+    local pcall,ok=redis.pcall,redis.acl_check_cmd
+    if op=='e:ack' then
+        local ids=p.ids
+        local n,token=#ids,ids[1]
+        local kind=token and byte(token,15)
+        if n==1 and kind==52 then
+
+local a=pcall('HMGET',S,'t:'..token,'#bin')
+local k,layout=a[1],a[2]
+if not k then
+    a=pcall('HMGET',F,'p','end','shape','t'..token)
+    singleRoute=a[1]
+    if singleRoute and now<tonumber(a[2]) then
+        local entry=call('HGET',F,'@'..p.lane..(byte(singleRoute)==83 and '|1|' or '|0|')..p.name)
+        if entry then
+            local field,v,slot='t'..token,a[4],sub(entry,1,1)
+            if not v then reply=0
+            elseif #entry==22 then call('HDEL',F,field,sub(v,28,63)); reply=1
+            elseif sub(v,1,2)=='+'..slot then reply=p.turn and 0 or 1
+            elseif sub(v,1,1)~=slot then reply=0
+            else
+                local id=sub(v,15,50)
+                local history=call('HGET',F,'a'..id) or ''
+                if #history==37*(tonumber(a[3])-1) then
+                    local fields={field,id,'a'..id}
+                    for i=1,#history,37 do fields[#fields+1]='t'..sub(history,i+1,i+36) end
+                    call('HDEL',F,unpack(fields))
+                else
+                    -- A delete must come first to acknowledge over maxmemory.
+                    pcall('HDEL',F,'')
+                    call('HSET',F,field,'+'..slot,'a'..id,history..slot..token)
+                end
+                reply=1
+            end
+        end
+    end
+elseif (not layout or layout=='2') and byte(k)~=43 and sub(k,1,-38)==call('HGET',C,'n:'..p.lane..':'..p.name) then
+    local id=sub(k,-36)
+    local key=layout and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+    local record=call('HGET',S,key)
+    if record and byte(record,44)==33 then
+        -- [..., false, receipt, deadline, worker, grace]. Without a grace period, the worker or false comes last.
+        local _,at=find(record,',false,"'..token..'",',45,true)
+        local due=at and tonumber(match(record,'^%d+',at+1))
+        if due and due>now then
+            local digit=byte(record,-2)
+            local grace,left=digit>47 and digit<58 and match(record,',(%d+)%]$',-16),call('HLEN',B)
+            if ok('HDEL',B) and (not grace and ok('HDEL',S) or grace and ok('HSET',S) and ok('ZADD',H))
+                and (left>1 or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H))))) and type(pcall('ZREM',T,k))=='number' then
+                if grace then
+                    call('ZADD',H,now+grace,id)
+                    call('HSET',S,key,sub(record,1,43)..token,'t:'..token,'+'..k)
+                else call('HDEL',S,key,'t:'..token) end
+                call('HDEL',B,id)
+                freed=left<2
+                reply=1
+            end
+        end
+    elseif record then
+        -- A shared event keeps a record for each subscription and one of its own.
+        a=call('HMGET',S,'d:'..k,'e:'..id)
+        local d,e,refs,parent=a[1],a[2]
+        if d and e and byte(d)==105 and sub(d,2,37)==token and tonumber(sub(d,38,53))>now then
+            if byte(e)==35 then refs=sub(e,3,38)==id and byte(e,2)
+            else
+                parent=decode(e)
+                refs=not parent.parent and not parent.pos and parent.body==id
+                    and (parent.refs>1 or parent.grace==0) and parent.refs
+            end
+        end
+        if refs and refs>1 and refs<=64 then
+            if ok('HSET',S) and ok('HDEL',S) and type(pcall('ZREM',T,k))=='number' then
+                if parent then parent.refs=refs-1; e=encode(parent) else e='#'..string.char(refs-1)..sub(e,3) end
+                call('HSET',S,key,record..token,'t:'..token,'+'..k,'e:'..id,e)
+                call('HDEL',S,'d:'..k)
+                reply=1
+            end
+        elseif refs==1 then
+            local left=call('HLEN',B)
+            if ok('HDEL',S) and ok('HDEL',B) and (left>1 or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H))))) and type(pcall('ZREM',T,k))=='number' then
+                local fields={key,'e:'..id,'d:'..k,'t:'..token}
+                for i=44,#record,36 do fields[#fields+1]='t:'..sub(record,i,i+35) end
+                for i=1,#fields,1000 do call('HDEL',S,unpack(fields,i,math.min(#fields,i+999))) end
+                call('HDEL',B,id)
+                freed=left<2
+                reply=1
+            end
+        end
+    end
+end
+
+        elseif kind==56 then
+
+local gid=pcall('HGET',C,'n:'..p.lane..':'..p.name)
+local names=type(gid)=='string' and {}
+for i=1,names and n or 0 do
+    local t=ids[i]
+    if byte(t,15)~=56 or byte(t,35)~=35 then names=nil; break end
+    names[i]='r:'..sub(t,1,34)
+end
+-- An ACK of several receipts also advances due timers and drops old history.
+local old,stale,shrink={},{},0
+if names and n>1 then
+    if call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1] then names=nil
+    else old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(n,128)) end
+end
+if names then
+    eventState.gid=gid
+    names[n+1],names[n+2],names[n+3]='#bin','timers','history'
+    local keys=pcall('HMGET',S,unpack(names))
+    if keys[n+1]=='2' then
+        local lane,head='"lane":"'..p.lane..'","refs":','{\n"lane":"'..p.lane..'","refs":'
+        local lease,member='\n"groups":{"'..gid..'":{"root":"','"'..gid..'":'
+        local timers,states,history,bodies,erase,vectors,rest,seen={},{},{},{},{},{},{},{}
+        local total,frames,nb,ns,nh,moved=0,0,0,0,0,0
+        local keep,lastGrace,untilMs
+        for first=1,n,96 do
+            local fields,at={},{}
+            for i=first,math.min(n,first+95) do
+                local key=keys[i]
+                if key and not seen[key] and byte(key)==64 then
+                    seen[key]=true
+                    fields[#fields+1]='P:'..key; at[#fields]=i
+                else rest[#rest+1]=ids[i] end
+            end
+            local found=fields[1] and call('HMGET',S,unpack(fields)) or fields
+            for j=1,#fields do
+                local i,v,settled=at[j],found[j]
+                local token,key=ids[i],keys[i]
+                local root,count,tag,m=sub(token,1,34),sub(token,36),byte(v or '',1,2)
+                local start=(tag==126 or tag==33) and m and m>0 and m<=64 and m==tonumber(count) and 3+(tag==33 and 19 or 16)*m
+                local refsAt=start and sub(v,start,start+#head-1)==head and start+#head
+                if refsAt and sub(v,refsAt,refsAt+5)=='1,\t"n"' then
+                    -- The last subscription. Match the header instead of decoding it.
+                    local bytes,off=match(v,'^:'..count..',"bytes":(%d+),"body":"()',refsAt+6)
+                    local pos=off and sub(v,off,off+36)==key and find(v,',\t"ref":',off+37,true)
+                    local ref,grace
+                    if pos then ref,grace=match(v,'^,\t"ref":"([@#]%d+)","grace":(%d+),',pos) end
+                    local _,last=find(v,lease..root..'","due":',pos or #v,true)
+                    local due=last and match(v,'^(%d+)[,}]',last+1)
+                    local kept=grace~='0'
+                    if ref and due and tonumber(due)>now and find(v,'\n',last+1,true)==#v-2 and sub(v,-2)=='}}'
+                        and (not kept or byte(ref)==35) and (keep==nil or keep==kept) then
+                        keep=kept
+                        settled=true
+                        nb=nb+1; bodies[nb]=key
+                        if kept then
+                            if grace~=lastGrace then lastGrace,untilMs=grace,string.format('%.0f',now+grace) end
+                            history[nh+1]=untilMs; history[nh+2]=key
+                            nh=nh+2
+                            states[ns+1]=fields[j]
+                            states[ns+2]='~'..sub(v,2,2+16*m)..'{"n":'..count..',"bin":true,"enc":true,"bytes":'..bytes..','..lane
+                                ..'0,"body":"'..key..'","ref":"'..ref..'","grace":'..grace..',"untilMs":'..untilMs
+                                ..',"groups":{'..member..'"+'..root..'"}}'
+                            ns=ns+2
+                            moved=moved+m-1
+                        else
+                            vectors[#vectors+1]=sub(v,3,2+16*m)
+                            erase[#erase+1]=fields[j]; erase[#erase+1]='packet-reference:'..ref; erase[#erase+1]=names[i]
+                        end
+                    end
+                elseif refsAt then
+                    -- The others still need it. Only their count and this lease change.
+                    local refsEnd=find(v,',',refsAt,true)
+                    local refs=refsEnd and tonumber(sub(v,refsAt,refsEnd-1))
+                    local split=refs and refs>1 and find(v,',\n"groups":{',refsEnd,true)
+                    if split and byte(v,split+12)~=10 then
+                        local _,stop=find(v,member,split+12,true)
+                        local lead='{"root":"'..root..'","due":'
+                        local due=stop and sub(v,stop+1,stop+#lead)==lead and match(v,'^(%d+)[,}]',stop+#lead+1)
+                        local after=due and tonumber(due)>now and find(v,'\n',stop+#lead+1,true)
+                        if after then
+                            settled=true
+                            states[ns+1]=fields[j]
+                            states[ns+2]=sub(v,1,refsAt-1)..(refs-1)..sub(v,refsEnd,stop)..'"+'..root..'"'..sub(v,after)
+                            ns=ns+2
+                        end
+                    end
+                end
+                if settled then
+                    frames=frames+1
+                    timers[frames]=gid..':'..key
+                    total=total+m
+                else rest[#rest+1]=token end
+            end
+        end
+
+if old[1] then
+    local names,m={},0
+    for i=1,#old do
+        local id=old[i]
+        names[i]=byte(id)==64 and 'P:'..id or true and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+    end
+    local found=call('HMGET',S,unpack(names))
+    for i=1,#names do
+        local v=found[i]
+        m=m+1; stale[m]=names[i]
+        if byte(old[i])~=64 then
+            if v then
+                for j=byte(v)==126 and 34 or 44,#v,36 do m=m+1; stale[m]='t:'..sub(v,j,j+35) end
+            end
+        else
+            local n=v and byte(v)==126 and byte(v,2)
+            local meta=n and sub(v,3+16*n)
+            local ref=meta and find(meta,'"refs":0',1,true) and not find(meta,'"lease":',1,true)
+                and not find(meta,'"sparse":',1,true) and not find(meta,'"separate":',1,true) and match(meta,'"ref":"([@#]%d+)"')
+            local groups=ref and match(meta,'"groups":(%b{})')
+            if not groups then old=nil; break end
+            m=m+1; stale[m]='packet-reference:'..ref
+            for root in string.gmatch(groups,'"%+([^"]+)"') do m=m+1; stale[m]='r:'..root end
+            local ids={struct.unpack(string.rep('c16',n),v,3)}
+            for j=1,n do stale[m+j]=ids[j] end
+            m=m+n
+            shrink=shrink+1-n
+        end
+    end
+end
+
+        if frames>0 and old then
+            local left=nb>0 and call('HLEN',B) or 1
+            if nb<left or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) then
+                if frames~=total then
+                    states[ns+1]='timers'; states[ns+2]=(keys[n+2] or 0)+frames-total
+                    ns=ns+2
+                end
+                if moved>0 then states[ns+1]='history'; states[ns+2]=(keys[n+3] or 0)+moved end
+                if (not states[1] or ok('HSET',S)) and (nh==0 or ok('ZADD',H)) and (nb==0 or ok('HDEL',B))
+                    and (not (erase[1] or old[1]) or ok('HDEL',S)) and (not old[1] or (ok('ZREM',H) and ok('HINCRBY',S)))
+                    and (not rest[1] or (ok('HDEL',S) and ok('HDEL',B) and ok('ZREM',T) and (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) and ok('HSET',S) and ok('HINCRBY',S)
+    and ok('ZADD',D) and ok('ZADD',T) and ok('ZADD',H) and ok('ZREM',R) and ok('ZADD',R) and ok('ZREM',H)
+    and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))) and type(pcall('ZREM',T,unpack(timers)))=='number' then
+                    for i=1,#states,1000 do call('HSET',S,unpack(states,i,math.min(#states,i+999))) end
+                    if nh>0 then for i=1,#history,1000 do call('ZADD',H,unpack(history,i,math.min(#history,i+999))) end end
+                    if nb>0 then for i=1,#bodies,1000 do call('HDEL',B,unpack(bodies,i,math.min(#bodies,i+999))) end end
+                    freed=nb>=left
+                    if erase[1] and freed and not rest[1] and call('ZCARD',H)==0 and call('ZCARD',R)==0
+                        and call('ZCARD',T)==0 and call('ZCARD',D)==0 then
+                        -- Nothing refers to the state any more.
+                        call('DEL',S)
+                        if A then call('DEL',A) end
+                        freed=false
+                    elseif erase[1] then
+                        local data=table.concat(vectors)
+                        for i=1,#data,8192 do
+                            local fields={struct.unpack(string.rep('c16',math.min(512,(#data-i+1)/16)),data,i)}
+                            fields[#fields]=nil
+                            call('HDEL',S,unpack(fields))
+                        end
+                        for i=1,#erase,1000 do call('HDEL',S,unpack(erase,i,math.min(#erase,i+999))) end
+                    end
+
+if stale[1] then
+    for i=1,#stale,1000 do call('HDEL',S,unpack(stale,i,math.min(#stale,i+999))) end
+    call('ZREM',H,unpack(old))
+    if shrink~=0 then call('HINCRBY',S,'history',shrink) end
+end
+
+                    if rest[1] then p.ids=rest; eventState.done=total
+                    else reply=total end
+                end
+            end
+        end
+    end
+end
+
+        end
+    elseif p.decode and p.limit>0 and not p.fair and not p.previous and not p.ids then
+
+local lane,limit,scheduled=p.lane,p.limit,p.scheduled
+singleRoute=call('HGET',F,'p')
+local gid=not singleRoute and call('HGET',C,'n:'..lane..':'..p.name)
+local policy=gid and call('HGET',C,'g:'..gid)
+eventState.gid,eventState.raw=gid or nil,policy or nil
+local timeout=policy and not find(policy,'"paused":true',1,true) and find(policy,'"capacity":false',1,true)
+    and match(policy,'"ackTimeoutMs":(%d+)')
+local size=math.min(256,math.max(16,limit))
+if timeout then
+    eventState.links=call('HGET',G,'l'..lane) or '[]'
+    eventState.due=eventState.links=='[]' and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,limit>1 and size or 1) or nil
+    if not eventState.due or eventState.due[1] then timeout=nil end
+end
+if timeout then
+    local pre=gid..(scheduled and '|1|' or '|0|')
+    local lo,hi='['..pre,'['..pre..'000'..now..'~'
+    local old,stale,shrink=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,size),{},0
+    local out,claimed,bytes,frames,bodies={},0,0,{},{}
+    local gone,records,timers,nr,ready,extra={},{},{},0,0,0
+    local deadline=string.format('%.0f',now+timeout)
+    local worker,seed=p.worker and encode(p.worker),p.seed
+    local head,member,own='{\n"lane":"'..lane..'","refs":','"'..gid..'":"r"','["'..gid..'",'
+    local layout,counters,base
+    -- Whether the claim is full or has read every due entry, and whether it met one for the full script.
+    local done,unusual=false,false
+    size=limit>1 and math.ceil(limit/64) or 1
+    local page=call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,size)
+    if limit==1 and page[1] and byte(page[1],-37)~=64 then
+        unusual=true
+
+local entry=page[1]
+local id=sub(entry,-36)
+local raw=struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16))
+local a=pcall('HMGET',S,'#bin',raw,'s:'..id)
+layout=a[1]
+if not a.err and (not layout or layout=='2') then
+    local v,token=layout and a[2] or a[3],seed
+    if v then
+
+local k,value,enc,shared=gid..':'..id
+if byte(v,44)==33 then
+    -- [group, type, time, expiry, codec flag, order, false, false, false, grace]
+    local from,to=find(v,',"'..sub(entry,#pre+1,-38)..'"',45,true)
+    local lead=from and sub(v,45,from-1)
+    if lead and sub(lead,1,#own)==own and not find(lead,'#',1,true) then
+        local expires='false'
+        enc='false'
+        if sub(lead,-12)~=',false,false' then expires,enc=match(lead,',([^,]+),(%a+)$') end
+        if enc and (expires=='false' or (tonumber(expires) or 0)>now) then
+            value=lead..',false,"'..token..'",'..deadline..','..(worker or 'false')..(#v-to>2 and sub(v,to+19) or ']')
+        end
+    end
+else
+    local a=call('HMGET',S,'d:'..k,'e:'..id)
+    local e=a[2]
+    if e and a[1]=='r'..sub(entry,#gid+2,-38) then
+        shared=true
+        if byte(e)==35 then
+            local expires
+            expires,enc=match(e,',([^,]+),(%a+)%]$',-24)
+            if enc and sub(e,3,38)==id and not find(e,'#',40,true) and (expires=='false' or (tonumber(expires) or 0)>now) then
+                value=own..sub(e,40,-2)..',false,"'..token..'",'..deadline..']'
+            end
+        else
+            e=decode(e)
+            if not e.pos and not e.parent and e.body==id and not find(e.kind,'#',1,true) and (not e.ex or e.ex>now) then
+                enc=e.enc and 'true'
+                value=encode({gid,e.kind,e.at,e.ex,e.enc or false,false,token,now+timeout})
+            end
+        end
+    end
+end
+
+        local data=value and call('HGET',B,id)
+
+if old[1] then
+    local names,m={},0
+    for i=1,#old do
+        local id=old[i]
+        names[i]=byte(id)==64 and 'P:'..id or layout and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+    end
+    local found=call('HMGET',S,unpack(names))
+    for i=1,#names do
+        local v=found[i]
+        m=m+1; stale[m]=names[i]
+        if byte(old[i])~=64 then
+            if v then
+                for j=byte(v)==126 and 34 or 44,#v,36 do m=m+1; stale[m]='t:'..sub(v,j,j+35) end
+            end
+        else
+            local n=v and byte(v)==126 and byte(v,2)
+            local meta=n and sub(v,3+16*n)
+            local ref=meta and find(meta,'"refs":0',1,true) and not find(meta,'"lease":',1,true)
+                and not find(meta,'"sparse":',1,true) and not find(meta,'"separate":',1,true) and match(meta,'"ref":"([@#]%d+)"')
+            local groups=ref and match(meta,'"groups":(%b{})')
+            if not groups then old=nil; break end
+            m=m+1; stale[m]='packet-reference:'..ref
+            for root in string.gmatch(groups,'"%+([^"]+)"') do m=m+1; stale[m]='r:'..root end
+            local ids={struct.unpack(string.rep('c16',n),v,3)}
+            for j=1,n do stale[m+j]=ids[j] end
+            m=m+n
+            shrink=shrink+1-n
+        end
+    end
+end
+
+        if data and old and ok('HSET',S) and ok('ZADD',T)
+            and (not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S)))
+            and type(pcall('ZREM',R,entry))=='number' then
+            if shared then call('HSET',S,'d:'..k,'i'..token..'000'..deadline..(p.worker or ''),'t:'..token,k)
+            else call('HSET',S,layout and raw or 's:'..id,sub(v,1,44)..value,'t:'..token,k) end
+            call('ZADD',T,deadline,k)
+
+if stale[1] then
+    for i=1,#stale,1000 do call('HDEL',S,unpack(stale,i,math.min(#stale,i+999))) end
+    call('ZREM',H,unpack(old))
+    if shrink~=0 then call('HINCRBY',S,'history',shrink) end
+end
+
+            reply={{value,data,id}}
+            if p.leaseClock then reply[2]=now end
+        end
+    end
+end
+
+    elseif limit>1 and page[1] and byte(page[1],-37)~=64 then
+        size=math.min(256,limit)
+        page=nil
+    end
+    while not done and not unusual do
+        page=page or call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,size)
+        local count,names=#page,{}
+        if count==0 then done=true; break end
+        for i=1,count do
+            local entry=page[i]
+            if byte(entry,-37)==64 then names[i]='P:'..sub(entry,-37)
+            else
+                local id=sub(entry,-36)
+                names[i]=layout and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+            end
+        end
+        if not counters then names[count+1],names[count+2],names[count+3]='#bin','ready','timers' end
+        local found=pcall('HMGET',S,unpack(names))
+        if found.err then unusual=true; break end
+        if not counters then
+            layout,counters=found[count+1],{found[count+2],found[count+3]}
+            if layout and layout~='2' then unusual=true; break end
+            local lone=false
+            for i=1,layout and count or 0 do
+                if byte(page[i],-37)~=64 then
+                    local id=sub(page[i],-36)
+                    names[i]=struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)); lone=true
+                end
+            end
+            if lone then found=call('HMGET',S,unpack(names)) end
+        end
+        local loaded={}
+        for i=1,count do
+            local entry,v,took=page[i],found[i]
+            local token=seed
+            if claimed>0 then
+                -- The odd stride keeps 24-bit prefixes unique within the call. The first two digits name the shard.
+                base=base or tonumber(sub(seed,3,8),16)
+                token=string.format('%s%06x%s',sub(seed,1,2),(base+claimed*10368889)%16777216,sub(seed,9))
+            end
+            if v and byte(entry,-37)==64 then
+                local key,tag,n=sub(entry,-37),byte(v,1,2)
+                if (tag==126 or tag==33) and n and n>0 and n<=64 and n<=limit-claimed then
+                    -- A whole due frame reuses its header. Tabs delimit the fields that matter here.
+                    local stop=2+16*n
+                    local start=stop+1+(tag==33 and 3*n or 0)
+                    local width,bytesOf,at
+                    if sub(v,start,start+#head-1)==head then
+                        width,bytesOf,at=match(v,'^%d+,\t"n":(%d+),"bytes":(%d+),()',start+#head)
+                    end
+                    local stamp='"body":"'..key..'","order":"'..sub(entry,#pre+1,-39)..'"'
+                    local split
+                    if at and tonumber(width)==n and sub(v,at,at+#stamp-1)==stamp then
+                        at=at+#stamp
+                        local latest=tag==33 and tonumber((match(v,'^,"latest":(%d+),',at)))
+                        split=(tag==126 or latest and latest<=now) and find(v,',\t"ref":',at,true)
+                    end
+                    at=split and find(v,',\t"ex":',split+2,true)
+                    split=at and find(v,',\n"groups":',at+2,true)
+                    local meta,expiry,visible,_,stopAt=split and sub(v,at+2,split-1)
+                    if meta then expiry,visible=match(meta,'^"ex":(%w+),"at":(%w+),') end
+                    if expiry and (expiry=='false' or tonumber(expiry)>now) and (visible=='false')~=scheduled then
+                        _,stopAt=find(v,member,split+11,true)
+                    end
+                    if stopAt then
+                        local cost=tonumber(bytesOf)
+                        if claimed>0 and cost>67108864-bytes then done=true; break end
+                        bytes=bytes+cost
+                        local root=sub(token,1,14)..'8'..sub(token,16,34)
+                        local lease='"root":"'..root..'","due":'..deadline
+                        records[nr+1]=names[i]
+                        records[nr+2]=sub(v,1,stopAt-3)..'{'..lease..(worker and ',"worker":'..worker or '')..'}\n'..sub(v,stopAt+1)
+                        records[nr+3]='r:'..root; records[nr+4]=key
+                        nr=nr+4
+                        ready=ready+1-n
+                        if expiry=='false' then extra=extra+n-1 end
+                        took=n
+                        local x=#out+1
+                        out[x]={'{'..meta..','..lease..'}',false,false,sub(v,3,stop),tag==33 and sub(v,stop+1,start-1)}
+                        frames[#frames+1]=key; bodies[#frames]=x
+                        timers[#timers+1]=deadline; timers[#timers+1]=gid..':'..key
+                    end
+                end
+            elseif v then
+
+local id=sub(entry,-36)
+
+local k,value,enc,shared=gid..':'..id
+if byte(v,44)==33 then
+    -- [group, type, time, expiry, codec flag, order, false, false, false, grace]
+    local from,to=find(v,',"'..sub(entry,#pre+1,-38)..'"',45,true)
+    local lead=from and sub(v,45,from-1)
+    if lead and sub(lead,1,#own)==own and not find(lead,'#',1,true) then
+        local expires='false'
+        enc='false'
+        if sub(lead,-12)~=',false,false' then expires,enc=match(lead,',([^,]+),(%a+)$') end
+        if enc and (expires=='false' or (tonumber(expires) or 0)>now) then
+            value=lead..',false,"'..token..'",'..deadline..','..(worker or 'false')..(#v-to>2 and sub(v,to+19) or ']')
+        end
+    end
+else
+    local a=call('HMGET',S,'d:'..k,'e:'..id)
+    local e=a[2]
+    if e and a[1]=='r'..sub(entry,#gid+2,-38) then
+        shared=true
+        if byte(e)==35 then
+            local expires
+            expires,enc=match(e,',([^,]+),(%a+)%]$',-24)
+            if enc and sub(e,3,38)==id and not find(e,'#',40,true) and (expires=='false' or (tonumber(expires) or 0)>now) then
+                value=own..sub(e,40,-2)..',false,"'..token..'",'..deadline..']'
+            end
+        else
+            e=decode(e)
+            if not e.pos and not e.parent and e.body==id and not find(e.kind,'#',1,true) and (not e.ex or e.ex>now) then
+                enc=e.enc and 'true'
+                value=encode({gid,e.kind,e.at,e.ex,e.enc or false,false,token,now+timeout})
+            end
+        end
+    end
+end
+
+if value then
+    if loaded[i]==nil then
+        -- Read a few bodies ahead. More could take far too much memory, as their sizes are unknown.
+        local ids={id}
+        for j=i+1,math.min(count,i+3,i+limit-claimed-1) do
+            if byte(page[j],-37)==64 then break end
+            ids[#ids+1]=sub(page[j],-36)
+        end
+        if ids[2] then
+            local read=call('HMGET',B,unpack(ids))
+            for j=1,#ids do loaded[i+j-1]=read[j] end
+        else loaded[i]=call('HGET',B,id) end
+    end
+    local data=loaded[i]
+    if data and limit>1 then
+        local weight=#data
+        if enc=='true' then
+            local a,b,c,d=byte(data,11,14)
+            weight=math.max(weight,((a*256+b)*256+c)*256+d)
+        end
+        bytes=bytes+weight
+        if claimed>0 and bytes>67108864 then done=true; break end
+    end
+    if data then
+        if shared then records[nr+1]='d:'..k; records[nr+2]='i'..token..'000'..deadline..(p.worker or '')
+        else records[nr+1]=names[i]; records[nr+2]=sub(v,1,44)..value end
+        records[nr+3]='t:'..token; records[nr+4]=k
+        nr=nr+4
+        timers[#timers+1]=deadline; timers[#timers+1]=k
+        out[#out+1]={value,data,id}
+        took=1
+    end
+end
+
+            end
+            if done then break end
+            if not took then unusual=true; break end
+            gone[#gone+1]=entry
+            claimed=claimed+took
+            if claimed==limit then done=true; break end
+        end
+        if count<size then done=true end
+        if not done and not unusual then
+            lo,page='('..page[count]
+            size=claimed<16*#out and math.min(256,limit-claimed) or math.ceil((limit-claimed)*#out/claimed)+1
+        end
+    end
+    local missing=false
+    if frames[1] then
+        local found=call('HMGET',B,unpack(frames))
+        for i=1,#frames do
+            if found[i] then out[bodies[i]][2]=found[i] else missing=true end
+        end
+    end
+    if reply then
+    elseif missing or claimed==0 and unusual then
+        eventState.layout,eventState.page=layout or false,not missing and not old[1] and page
+        eventState.tried=not missing
+    else
+        if not counters and old[1] then layout=call('HGET',S,'#bin') end
+        if not unusual then
+
+if old[1] then
+    local names,m={},0
+    for i=1,#old do
+        local id=old[i]
+        names[i]=byte(id)==64 and 'P:'..id or layout and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+    end
+    local found=call('HMGET',S,unpack(names))
+    for i=1,#names do
+        local v=found[i]
+        m=m+1; stale[m]=names[i]
+        if byte(old[i])~=64 then
+            if v then
+                for j=byte(v)==126 and 34 or 44,#v,36 do m=m+1; stale[m]='t:'..sub(v,j,j+35) end
+            end
+        else
+            local n=v and byte(v)==126 and byte(v,2)
+            local meta=n and sub(v,3+16*n)
+            local ref=meta and find(meta,'"refs":0',1,true) and not find(meta,'"lease":',1,true)
+                and not find(meta,'"sparse":',1,true) and not find(meta,'"separate":',1,true) and match(meta,'"ref":"([@#]%d+)"')
+            local groups=ref and match(meta,'"groups":(%b{})')
+            if not groups then old=nil; break end
+            m=m+1; stale[m]='packet-reference:'..ref
+            for root in string.gmatch(groups,'"%+([^"]+)"') do m=m+1; stale[m]='r:'..root end
+            local ids={struct.unpack(string.rep('c16',n),v,3)}
+            for j=1,n do stale[m+j]=ids[j] end
+            m=m+n
+            shrink=shrink+1-n
+        end
+    end
+end
+
+        end
+        if old and (claimed==0 or (ok('HSET',S) and ok('ZADD',T)))
+            and (not old[1] or unusual or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S)))
+            and (not unusual or (ok('HDEL',S) and ok('HDEL',B) and ok('ZREM',T) and (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) and ok('HSET',S) and ok('HINCRBY',S)
+    and ok('ZADD',D) and ok('ZADD',T) and ok('ZADD',H) and ok('ZREM',R) and ok('ZADD',R) and ok('ZREM',H)
+    and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))) and (claimed>0 or not old[1] or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))))
+            and (claimed==0 or type(pcall('ZREM',R,unpack(gone)))=='number') then
+            if claimed>0 then
+                if ready~=0 then records[nr+1]='ready'; records[nr+2]=(counters[1] or 0)+ready; nr=nr+2 end
+                if extra~=0 then records[nr+1]='timers'; records[nr+2]=(counters[2] or 0)+extra end
+                for i=1,#records,1000 do call('HSET',S,unpack(records,i,math.min(#records,i+999))) end
+                for i=1,#timers,1000 do call('ZADD',T,unpack(timers,i,math.min(#timers,i+999))) end
+            end
+            if unusual then
+                eventState.partial,eventState.old,eventState.layout={out,claimed,bytes},old,layout or false
+                eventState.tried=true
+            else
+
+if stale[1] then
+    for i=1,#stale,1000 do call('HDEL',S,unpack(stale,i,math.min(#stale,i+999))) end
+    call('ZREM',H,unpack(old))
+    if shrink~=0 then call('HINCRBY',S,'history',shrink) end
+end
+
+                reply=out
+                if claimed==0 then
+                    freed=old[1]~=nil
+                    if p.probe and limit>1 and call('ZCARD',R)==0 then reply=-11 end
+                elseif p.leaseClock then out[#out+1]=now end
+            end
+        end
+    end
+end
+
+    end
+    if reply~=nil and not freed then return reply end
+end
+
+
 -- Over maxmemory, Valkey refuses a script's first growing write but none after another write.
 -- A no-op delete lets everything except publication run, so consumers can drain a full server.
-if op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
+if reply==nil and op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
     redis.pcall('HDEL',S,'')
 end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
-local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
-local singleRoute
-local A=p.dispatch and KEYS[#KEYS-2]
-local freed=false
-local publishEpoch,verifiedLane
 
 return (function()
 
@@ -84,44 +750,8 @@ local function idle(bodies,state,history,dead)
     if dead then call('DEL',dead) end
 end
 
+if reply~=nil then idle(B,S,H); return reply end
 
-if op=='e:ack' and #p.ids==1 then
-    singleRoute=call('HGET',F,'p')
-    if singleRoute and (not p.layout or call('HGET',G,'#gate')==p.layout)
-        and now<tonumber(call('HGET',F,'end')) then
-        local reply=call('HGET',F,'@'..p.lane..(string.byte(singleRoute)==83 and '|1|' or '|0|')..p.name)
-        if reply then
-            local token=p.ids[1]
-            local field='t'..token
-            local v=call('HGET',F,field)
-            if not v then return 0 end
-            if #reply==22 then call('HDEL',F,field,string.sub(v,28,63)); return 1 end
-            local slot=string.sub(reply,1,1)
-            if string.sub(v,1,2)=='+'..slot then return p.turn and 0 or 1 end
-            if string.sub(v,1,1)~=slot then return 0 end
-            local id=string.sub(v,15,50)
-            local history=call('HGET',F,'a'..id) or ''
-            if #history==37*(tonumber(call('HGET',F,'shape'))-1) then
-
-local function forgetShared(f,previous,id,history)
-    if #history==74 then
-        redis.call('HDEL',f,previous,id,'a'..id,'t'..string.sub(history,2,37),'t'..string.sub(history,39,74))
-        return
-    end
-    local keys={previous,id,'a'..id}
-    for i=1,#history,37 do keys[#keys+1]='t'..string.sub(history,i+1,i+36) end
-    redis.call('HDEL',f,unpack(keys))
-end
-
-                forgetShared(F,field,id,history)
-            else call('HSET',F,field,'+'..slot,'a'..id,history..slot..token) end
-            return 1
-        end
-    end
-end
-
--- Single writes never sweep pending deliveries. Dispatch still checks its index permissions.
-local eventState={}
 -- Events of one type for a customer each come as columns. Only their IDs are needed until they are stored.
 if p.rows then p.items={struct.unpack(string.rep('c36',#p.rows.keys),p.rows.ids)}; p.items[#p.rows.keys+1]=nil end
 local singlePublish=op=='e:publish' and #p.items==1
@@ -262,11 +892,6 @@ function ackShared(token,gid)
             end
         end
     end
-end
-if op=='e:ack' and #p.ids==1 and not singleRoute and not A and string.byte(p.ids[1],15)==52
-    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
-    local reply=ackShared(p.ids[1])
-    if reply then return reply end
 end
 
 end
@@ -693,7 +1318,7 @@ end
 -- During a simple edit, dispatch can still serve unrelated lanes.
 local editing
 local function bindings(lane)
-    local value=call('HGET',G,'l'..lane)
+    local value=lane==p.lane and eventState.links or call('HGET',G,'l'..lane)
     return value and decode(value) or {}
 end
 -- Within one script, identical balances stay identical when every lane charges
@@ -1472,7 +2097,7 @@ if op=='e:publish' or op=='e:pack' or op=='l:put' then
     gate=fields[1]
     publishEpoch=fields[2] or '0'
     if fields[3]==publishEpoch then verifiedLane=p.lane end
-else gate=call('HGET',G,'#gate') end
+else gate=eventState.gate or call('HGET',G,'#gate') end
 if gate=='0' then
     if op=='e:joint' and p.coalesced then return -4 end
     pay(decode(call('HGET',G,'#redo')))
@@ -3088,8 +3713,8 @@ if p.fair and not p.validateOnly and (op=='e:publish' or op=='e:pack') then
 end
 
 -- With no overdue timers, a new shared delivery needs only a lease and a charge.
-local firstDue,firstGroup,layout=nil,eventState.gid,eventState.layout
-if op=='e:claim' and p.limit==1 and p.decode and not p.fair and (not p.previous or string.byte(p.previous,15)==52)
+local firstDue,firstGroup,layout=eventState.page,eventState.gid,eventState.layout
+if op=='e:claim' and p.limit==1 and not eventState.tried and p.decode and not p.fair and (not p.previous or string.byte(p.previous,15)==52)
     and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
     and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
     firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
@@ -3596,7 +4221,7 @@ end
 -- sparse delivery and publication helpers. A short/partial frame still uses
 -- the ordinary page loop, with the same first candidate and timer snapshot.
 local firstPacket,firstPolicy,firstLimit
-if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair
+if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair and not eventState.tried
     and not p.previous and not p.ids then
     local ok=redis.acl_check_cmd
     if canSettle(ok,true) and ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
@@ -6738,7 +7363,8 @@ local function sweep(limit,bounded)
     -- Free old history before leases expand into records. Due leases keep half of a bounded pass.
     local share=bounded and math.min(256,limit) or limit
     if bounded then share=math.max(math.floor(share/2),share-#due) end
-    local old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,share)
+    local old=eventState.old or call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,share)
+    eventState.old=nil
     if #old>0 then
         freed=true
         packets().forgetExpired(old)
@@ -8600,7 +9226,7 @@ end
     local expanded=0
     -- Even a small claim can fit in one packet. Avoid reading a full page of
     -- headers for it. The next pass covers short packets and single events.
-    local first=p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
+    local first=claimed==0 and p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
     for page=first,2 do
         local limit=page==0 and math.ceil(n/64) or (page==2 and claimed==0) and 64 or n-claimed
         -- Estimate the remaining packets from page zero, then fall back to singles.
@@ -8970,7 +9596,7 @@ if op=='e:ack' or op=='e:fail' then
         local n=settleBlocks(gid,#p.ids==1)
         if n then
             if #p.ids>1 then sweep(math.min(#p.ids,128)) end
-            return n
+            return done+n
         end
     end
     if #p.ids>1 then edits,editCount={},0 end

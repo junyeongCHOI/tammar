@@ -12,7 +12,6 @@ local function forgetShared(f,previous,id,history)
     for i=1,#history,37 do keys[#keys+1]='t'..string.sub(history,i+1,i+36) end
     redis.call('HDEL',f,unpack(keys))
 end
-
 local previous='t'..ARGV[2]
 local balance='~'..ARGV[1]
 local a=call('HMGET',f,'@'..ARGV[1],'first','end','left','shape',previous,balance)

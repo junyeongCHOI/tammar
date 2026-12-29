@@ -152,7 +152,7 @@ export const groupBudgetLua = String.raw`
 -- During a simple edit, dispatch can still serve unrelated lanes.
 local editing
 local function bindings(lane)
-    local value=call('HGET',G,'l'..lane)
+    local value=lane==p.lane and eventState.links or call('HGET',G,'l'..lane)
     return value and decode(value) or {}
 end
 -- Within one script, identical balances stay identical when every lane charges

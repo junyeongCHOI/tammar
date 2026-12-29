@@ -4,7 +4,7 @@ import { PackedWrites, sealBody, type Packet } from './packed-writes.js';
 import { MAX_FANOUT } from './fanout.js';
 import { MIN_HINT_LANES, MAX_READY_PAGES, PAGE_FRAMES, publishColumns } from './events.js';
 import type { AutoBatchOptions } from './auto-batch.js';
-import { directAck, offerOne, turnOne, turnFanout } from './single-lua.js';
+import { offerOne, turnOne, turnFanout } from './single-lua.js';
 import { singleTemplate, singlePublish, singleTurn } from './single-wire.js';
 import { checkNamespace, checkWriter, endpoint, isServerless } from './endpoint.js';
 import { packIds } from './arrays.js';
@@ -22,6 +22,7 @@ import { legacyLua } from './legacy-lua.js';
 import { idleDispatch } from './dispatch-lua.js';
 import { singlePages } from './page-lua.js';
 import { eventLua, sharedAck } from './event-lua.js';
+import { directLua } from './direct-lua.js';
 
 /** The server may already have applied this command. */
 export class UnknownOutcomeError extends Error {
@@ -261,6 +262,13 @@ if op=='m:due' then
     ${checkDeadlines}
 end
 local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
+local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
+local singleRoute
+local A=p.dispatch and KEYS[#KEYS-2]
+local freed=false
+local publishEpoch,verifiedLane
+-- A request answered without the full script leaves its reply here, or what it found in eventState.
+local eventState,reply={}
 -- Background ticks with empty indexes need no budget or delivery helpers.
 -- A pending shard edit still runs the normal coordination and recovery path.
 local dueTimers,dueHistory
@@ -275,18 +283,16 @@ if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.b
         if #dueTimers==0 and #dueHistory==0 then return 0 end
     end
 end
+`;
+
+const commonState = String.raw`
 -- Over maxmemory, Valkey refuses a script's first growing write but none after another write.
 -- A no-op delete lets everything except publication run, so consumers can drain a full server.
-if op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
+if reply==nil and op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
     redis.pcall('HDEL',S,'')
 end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
-local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
-local singleRoute
-local A=p.dispatch and KEYS[#KEYS-2]
-local freed=false
-local publishEpoch,verifiedLane
 `;
 
 // Lua 5.1 walks the open upvalue list for every captured local. Nesting the rest of the
@@ -324,9 +330,12 @@ function script(suffix: string, sharded = false) {
   const cleanup = suffix === legacyLua ? 'idle(LB,L,LR,idx(2))' : 'idle(B,S,H)';
   const text = [
     common,
+    suffix === eventLua ? directLua : '',
+    commonState,
     'return (function()',
     commonHelpers,
-    suffix === eventLua ? directAck + sharedAck + idleDispatch + singlePages : '',
+    `if reply~=nil then ${cleanup}; return reply end`,
+    suffix === eventLua ? sharedAck + idleDispatch + singlePages : '',
     groupBudgetLua,
     retentionValidation,
     sharded ? controlLua : '',

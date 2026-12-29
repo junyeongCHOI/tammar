@@ -25,7 +25,7 @@ if op=='e:publish' or op=='e:pack' or op=='l:put' then
     gate=fields[1]
     publishEpoch=fields[2] or '0'
     if fields[3]==publishEpoch then verifiedLane=p.lane end
-else gate=call('HGET',G,'#gate') end
+else gate=eventState.gate or call('HGET',G,'#gate') end
 if gate=='0' then
     if op=='e:joint' and p.coalesced then return -4 end
     pay(decode(call('HGET',G,'#redo')))

@@ -150,16 +150,9 @@ function ackShared(token,gid)
         end
     end
 end
-if op=='e:ack' and #p.ids==1 and not singleRoute and not A and string.byte(p.ids[1],15)==52
-    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
-    local reply=ackShared(p.ids[1])
-    if reply then return reply end
-end
 `;
 
 export const sharedAck = String.raw`
--- Single writes never sweep pending deliveries. Dispatch still checks its index permissions.
-local eventState={}
 -- Events of one type for a customer each come as columns. Only their IDs are needed until they are stored.
 if p.rows then p.items={struct.unpack(string.rep('c36',#p.rows.keys),p.rows.ids)}; p.items[#p.rows.keys+1]=nil end
 local singlePublish=op=='e:publish' and #p.items==1
@@ -475,8 +468,8 @@ if not singlePublish or p.fair then
 end
 ${fairPublish}
 -- With no overdue timers, a new shared delivery needs only a lease and a charge.
-local firstDue,firstGroup,layout=nil,eventState.gid,eventState.layout
-if op=='e:claim' and p.limit==1 and p.decode and not p.fair and (not p.previous or string.byte(p.previous,15)==52)
+local firstDue,firstGroup,layout=eventState.page,eventState.gid,eventState.layout
+if op=='e:claim' and p.limit==1 and not eventState.tried and p.decode and not p.fair and (not p.previous or string.byte(p.previous,15)==52)
     and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
     and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
     firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
@@ -781,7 +774,7 @@ ${leaseLua}
 -- sparse delivery and publication helpers. A short/partial frame still uses
 -- the ordinary page loop, with the same first candidate and timer snapshot.
 local firstPacket,firstPolicy,firstLimit
-if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair
+if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair and not eventState.tried
     and not p.previous and not p.ids then
     local ok=redis.acl_check_cmd
     if canSettle(ok,true) and ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
@@ -1313,7 +1306,8 @@ local function sweep(limit,bounded)
     -- Free old history before leases expand into records. Due leases keep half of a bounded pass.
     local share=bounded and math.min(256,limit) or limit
     if bounded then share=math.max(math.floor(share/2),share-#due) end
-    local old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,share)
+    local old=eventState.old or call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,share)
+    eventState.old=nil
     if #old>0 then
         freed=true
         packets().forgetExpired(old)
@@ -2214,7 +2208,7 @@ if op=='e:claim' then
     local expanded=0
     -- Even a small claim can fit in one packet. Avoid reading a full page of
     -- headers for it. The next pass covers short packets and single events.
-    local first=p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
+    local first=claimed==0 and p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
     for page=first,2 do
         local limit=page==0 and math.ceil(n/64) or (page==2 and claimed==0) and 64 or n-claimed
         -- Estimate the remaining packets from page zero, then fall back to singles.
@@ -2390,7 +2384,7 @@ if op=='e:ack' or op=='e:fail' then
         local n=settleBlocks(gid,#p.ids==1)
         if n then
             if #p.ids>1 then sweep(math.min(#p.ids,128)) end
-            return n
+            return done+n
         end
     end
     if #p.ids>1 then edits,editCount={},0 end

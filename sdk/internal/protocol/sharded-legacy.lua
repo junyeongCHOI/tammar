@@ -28,6 +28,13 @@ return (events and 1 or 0)+(due(gt) and 2 or 0)+((due(lt) or due(lr)) and 4 or 0
 
 end
 local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
+local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
+local singleRoute
+local A=p.dispatch and KEYS[#KEYS-2]
+local freed=false
+local publishEpoch,verifiedLane
+-- A request answered without the full script leaves its reply here, or what it found in eventState.
+local eventState,reply={}
 -- Background ticks with empty indexes need no budget or delivery helpers.
 -- A pending shard edit still runs the normal coordination and recovery path.
 local dueTimers,dueHistory
@@ -42,18 +49,16 @@ if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.b
         if #dueTimers==0 and #dueHistory==0 then return 0 end
     end
 end
+
+
+
 -- Over maxmemory, Valkey refuses a script's first growing write but none after another write.
 -- A no-op delete lets everything except publication run, so consumers can drain a full server.
-if op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
+if reply==nil and op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
     redis.pcall('HDEL',S,'')
 end
 local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
 local function idx(i) return KEYS[14+i] end
-local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
-local singleRoute
-local A=p.dispatch and KEYS[#KEYS-2]
-local freed=false
-local publishEpoch,verifiedLane
 
 return (function()
 
@@ -84,12 +89,13 @@ local function idle(bodies,state,history,dead)
     if dead then call('DEL',dead) end
 end
 
+if reply~=nil then idle(LB,L,LR,idx(2)); return reply end
 
 
 -- During a simple edit, dispatch can still serve unrelated lanes.
 local editing
 local function bindings(lane)
-    local value=call('HGET',G,'l'..lane)
+    local value=lane==p.lane and eventState.links or call('HGET',G,'l'..lane)
     return value and decode(value) or {}
 end
 -- Within one script, identical balances stay identical when every lane charges
@@ -868,7 +874,7 @@ if op=='e:publish' or op=='e:pack' or op=='l:put' then
     gate=fields[1]
     publishEpoch=fields[2] or '0'
     if fields[3]==publishEpoch then verifiedLane=p.lane end
-else gate=call('HGET',G,'#gate') end
+else gate=eventState.gate or call('HGET',G,'#gate') end
 if gate=='0' then
     if op=='e:joint' and p.coalesced then return -4 end
     pay(decode(call('HGET',G,'#redo')))

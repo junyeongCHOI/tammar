@@ -7,6 +7,10 @@
 // Before a clock, to keep the tags in a hash table. Valkey would scan up to 512 values of at most 64 bytes for each customer.
 export const CLOCK_ZEROS = '0'.repeat(49);
 
+/** Send any number of arguments. */
+export const bulk = (command: string, key: string, args: string) =>
+  `for i=1,#${args},1000 do call('${command}',${key},unpack(${args},i,math.min(#${args},i+999))) end`;
+
 export const fairHelpers = String.raw`
 -- Returns its cost, its customer and the end of its type.
 do
@@ -104,7 +108,7 @@ end
 `;
 
 /** Add the customers of the drained ring member to names, if they still have its tag. count is how many it lists. */
-const parked = (names: string) => String.raw`
+const parked = (names: string, tags: string) => String.raw`
     local tag,keys,count=string.sub(member,#gid+2,#gid+17),string.sub(member,#gid+18),1
     if string.byte(keys)~=1 then ${names}[#${names}+1]=gid..'|'..keys
     else
@@ -112,7 +116,7 @@ const parked = (names: string) => String.raw`
         count=0
         for name in string.gmatch(string.gsub(keys,'\001','\001'..gid..'|'),'[^\001]+') do count=count+1; found[count]=name end
         tag='p'..tag
-        local old=call('HMGET',idx(2),unpack(found))
+        local old=call('HMGET',${tags},unpack(found))
         for i=1,count do
             if old[i]==tag then ${names}[#${names}+1]=found[i] end
         end
@@ -122,7 +126,7 @@ const parked = (names: string) => String.raw`
 // Writes the ring after a claim. The members from low to high leave it, like drops. The drained customers,
 // by tag, keep their tags until the clock passes them.
 export const ringTurn = String.raw`
-local tagKeys,bulk=idx(2),eventState.bulk
+local tagKeys=KEYS[16]
 -- With no work left in any subscription, the tags and the ring go at once.
 if not busy and redis.acl_check_cmd('UNLINK',ring,tagKeys)
     and not call('ZRANGEBYLEX',ring,'-','('..gid..'|','LIMIT',0,1)[1]
@@ -144,7 +148,7 @@ else
         for _,member in ipairs(old) do
             if budget<=0 then more=true; break end
             drops[#drops+1]=member
-            ${parked('forget')}
+            ${parked('forget', 'tagKeys')}
             budget=budget-count
             -- Members of many customers are long, so read a few of them at a time.
             from='('..member; size=string.byte(keys)==1 and 4 or 128
@@ -152,11 +156,11 @@ else
     until not more or budget<=0
     if not busy and not more then forget[#forget+1]=gid
     elseif claimed>0 then rows[#rows+1]=gid; rows[#rows+1]='${CLOCK_ZEROS}'..string.format('%016.0f',clock) end
-    if low then call('ZREMRANGEBYLEX',ring,'['..low,'['..high) end
-    bulk('ZREM',ring,drops)
-    bulk('ZADD',ring,adds)
-    bulk('HDEL',tagKeys,forget)
-    bulk('HSET',tagKeys,rows)
+    if low then call('ZREMRANGEBYLEX',ring,low,high) end
+    ${bulk('ZREM', 'ring', 'drops')}
+    ${bulk('ZADD', 'ring', 'adds')}
+    ${bulk('HDEL', 'tagKeys', 'forget')}
+    ${bulk('HSET', 'tagKeys', 'rows')}
 end
 `;
 
@@ -596,7 +600,7 @@ if p.fair then
         end
     end
     local low,high
-    if front>3 and redis.acl_check_cmd('ZREMRANGEBYLEX',ring,'-','+') then low,high=touched[1].member,touched[front].member
+    if front>3 and redis.acl_check_cmd('ZREMRANGEBYLEX',ring,'-','+') then low,high='['..touched[1].member,'['..touched[front].member
     else for i=1,front do drops[#drops+1]=touched[i].member end end
     ${ringTurn}
     if claimed>0 then chargeClaim(gid,g,policy,spent)
@@ -620,7 +624,7 @@ for _=1,100 do
         local old=call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'~','LIMIT',0,1000)
         local fields={gid}
         for _,member in ipairs(old) do
-            ${parked('fields')}
+            ${parked('fields', 'tags')}
         end
         call('ZREM',ring,unpack(old))
         eventState.bulk('HDEL',tags,fields)

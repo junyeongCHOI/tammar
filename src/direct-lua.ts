@@ -66,40 +66,57 @@ end
 // The bits of the events from first to last, in two words.
 const rangeOf = String.raw`
 local function rangeOf(first,last)
-    return first<=32 and bit.band(bit.lshift(-1,first-1),bit.rshift(-1,32-math.min(last,32))) or 0,
-        last>32 and bit.band(bit.lshift(-1,math.max(first-32,1)-1),bit.rshift(-1,64-last)) or 0
+    return first<=32 and band(lshift(-1,first-1),rshift(-1,32-math.min(last,32))) or 0,
+        last>32 and band(lshift(-1,math.max(first-32,1)-1),rshift(-1,64-last)) or 0
+end
+`;
+
+// The entry of a frame in the queue of a subscription after its first events. All events of a fair one cost the same.
+const entryOf = (g: string, last: string) => String.raw`(f.fair and ${g}..'|2|'..f.fair.k..'\001'..f.order..':'
+    ..string.format('%d',f.fair.c*(n-${last}))..'x'..(n-${last})..':'..key or ${g}..(f.at and '|1|' or '|0|')..f.order..':'..key)`;
+
+// Give every subscription of the frame f a state of its own. Clears w if one of them still waits in an unknown place.
+const promote = String.raw`
+local groups={}
+for g,x in pairs(f.groups) do
+    local a={last=n,parts={},nt=0}
+    if x=='r' then
+        if f.fair and (type(f.fair.c)~='number' or f.at and g~=gid) then w=nil; break end
+        a.last=0; a.key=${entryOf('g', '0')}; a.nt=f.ex and n or 0
+    elseif type(x)=='string' then a.lo=-1; a.hi=-1; a.parts[1]={first=1,n=n,root=sub(x,2)}
+    else x.first=1; x.n=n; a.parts[1]=x; a.nt=n end
+    groups[g]=a
+end
+f.groups=groups; f.sparse=true; f.left=n
+w=w and groups[gid]
+`;
+
+// Events leased one at a time by one worker are kept in a string.
+const expandSingles = String.raw`
+if f.singles then
+    local parts=w.parts
+    for x=1,#f.singles,48 do
+        parts[#parts+1]={first=byte(f.singles,x)-47,n=1,root=sub(f.singles,x+1,x+34),due=tonumber(sub(f.singles,x+35,x+47)),worker=f.owner}
+    end
+    f.singles=nil; f.owner=nil
 end
 `;
 
 // Lease the next events of the frame v, up to take, or all that are left of one read in parts before. Sets took, the
 // entry for the rest if it is a new one, and stays if the old one remains. A fair frame has its cost in its entry.
-export const claimPart = (fair: boolean) => String.raw`
+const claimPart = (fair: boolean) => String.raw`
 local f=decode(sub(v,start))
 local w=f.bin and f.seq and f.lane==lane and f.groups[gid]
 if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.latest<=now) and ${fair ? "type(f.fair and f.fair.c)=='number'" : 'not f.fair'}
     and not (f.separate or f.expired or f.patch or f.clock or f.ttl or f.map or f.times) then
-    local tail=${fair ? "f.fair.k..'\\001'..f.order..':'" : "f.order..':'..key"}
-    local function named(g,last)
-        return ${fair ? "g..'|2|'..tail..string.format('%d',f.fair.c*(n-last))..'x'..(n-last)..':'..key" : "g..(f.at and '|1|' or '|0|')..tail"}
-    end
     local due,whole=tonumber(deadline),not f.sparse and n<=take
     if whole then
-        w=w=='r' and named(gid,0)==entry and {root=root,due=due,worker=p.worker} or nil
+        w=w=='r' and ${entryOf('gid', '0')}==entry and {root=root,due=due,worker=p.worker} or nil
         f.groups[gid]=w
     elseif not f.sparse then
         ${fair ? '' : `-- With several shards, a long page ends before a frame it would have to split.
         if p.layout and limit>=64 and claimed>0 and tag==126 then done=true; break end`}
-        local groups={}
-        for g,x in pairs(f.groups) do
-            local a={last=n,parts={},nt=0}
-            if x=='r' then a.last=0; a.key=${fair ? '(g==gid or not f.at) and ' : ''}named(g,0); a.nt=f.ex and n or 0
-            elseif type(x)=='string' then a.lo=-1; a.hi=-1; a.parts[1]={first=1,n=n,root=sub(x,2)}
-            else x.first=1; x.n=n; a.parts[1]=x; a.nt=n end
-            groups[g]=a
-            if not a.key and x=='r' then w=nil end
-        end
-        f.groups=groups; f.sparse=true; f.left=n
-        w=w and groups[gid]
+        ${promote}
     end
     if w and not whole and (w.key~=entry or w.special) then w=nil end
     local old,ends,open,last,one=w and not whole and w.last,due
@@ -109,15 +126,16 @@ if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.late
         if f.ex and last<n then open=n-last; ends=math.min(due,f.ex) end
         -- One printable position byte, 34 receipt bytes and a 13-digit deadline.
         one=p.limit==1 and f.grace>0 and not w.parts[1] and not w.closed and #deadline==13 and not next(f.groups,next(f.groups))
-            and (not f.singles or due>=tonumber(sub(f.singles,-13)))
+            and (not f.singles or f.owner==p.worker and due>=tonumber(sub(f.singles,-13)))
         if one then
             f.singles=(f.singles or '')..string.char(48+old)..root..deadline
             f.owner=p.worker
             open=open+#f.singles/48
             ends=math.min(ends,tonumber(sub(f.singles,36,48)))
-        elseif f.singles then w=nil end
+        end
     end
     if w and old and not one then
+        ${expandSingles}
         ${rangeOf}
         local parts=w.parts
         local c=#parts
@@ -125,7 +143,7 @@ if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.late
             local a=parts[x]
             if a.due then
                 local l,h=rangeOf(a.first,a.first+a.n-1)
-                if bit.band(w.lo or 0,l)~=0 or bit.band(w.hi or 0,h)~=0 then w=nil; break end
+                if band(w.lo or 0,l)~=0 or band(w.hi or 0,h)~=0 then w=nil; break end
                 open=open+a.n
                 if a.due<ends then ends=a.due end
             end
@@ -174,8 +192,9 @@ if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.late
             if last==n then w.key=nil
             ${fair ? '' : `elseif tag==33 then
                 local a,b,c=byte(v,stop+3*last+1,stop+3*last+3)
-                w.key=gid..(f.at and '|1|' or '|0|')..string.format('%016d',f.at+1024*a+4*b+bit.rshift(c,6))..':'..f.seq..':'..key
-            `}${fair ? 'else w.key=named(gid,last) end' : 'end'}
+                w.key=gid..(f.at and '|1|' or '|0|')..string.format('%016d',f.at+1024*a+4*b+rshift(c,6))..':'..f.seq..':'..key
+            `}
+            else w.key=${entryOf('gid', 'last')} end
             rest,stays=w.key~=entry and w.key,w.key==entry
             ready=ready+old-last+(w.key and 0 or 1)
             extra=extra+open-w.nt+(w.nt>0 and 1 or 0)-1
@@ -190,62 +209,189 @@ if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.late
 end
 `;
 
-// Part of a frame with one subscription, leased on its own. Its events move to the history one by one.
+// Some events of the frame v, from the leases in held[key]. Once every subscription is done with an event, it moves
+// to the history on its own.
 const ackPart = String.raw`
-local f,c=decode(sub(v,start)),tonumber(count)
-local w=c and f.sparse and f.bin and f.lane==p.lane and f.groups[gid]
-if w and f.grace>0 and keep~=false and byte(f.ref)==35 and not next(f.groups,next(f.groups))
-    and not (w.special or w.closed or f.separate or f.expired or f.patch or f.singles or f.clock or f.ttl or f.map or f.times) then
-    ${rangeOf}
-    local open=f.ex and w.last<f.n and f.n-w.last or 0
-    local ends,part,lo,hi=open>0 and f.ex
-    for x,a in ipairs(w.parts) do
-        local l,h=rangeOf(a.first,a.first+a.n-1)
-        if not a.due or bit.band(w.lo or 0,l)~=0 or bit.band(w.hi or 0,h)~=0 then part=nil; break end
-        if a.root==root and a.n==c and a.due>now then part,lo,hi=x,l,h
-        else
-            open=open+a.n
-            if not ends or a.due<ends then ends=a.due end
-        end
-    end
-    local digests=part and call('HGET',S,'packet-reference:'..f.ref)
-    if digests and #digests==37+32*f.n and sub(digests,1,37)==key then
-        keep,settled=true,true
-        if f.grace~=lastGrace then lastGrace,untilMs=f.grace,string.format('%d',now+f.grace) end
-        local base,ids,slots=w.parts[part].first-1,{},{}
-        for x=1,c do
-            local slot=base+x
-            if tag==33 then slot=1+bit.band(byte(v,2+16*m+3*slot),63) end
-            slots[x]=slot; ids[x]=sub(v,16*slot-13,16*slot+2)
-        end
-        local text=string.format(string.rep('%08x-%04x-%04x-%04x-%08x%04x',c),struct.unpack('>'..string.rep('I4I2I2I2I4I2',c),table.concat(ids)))
-        local own='+'..gid..':'
-        for x=1,c do
-            local slot,id=slots[x],sub(text,36*x-35,36*x)
-            local token=root..string.format('%02x',x-1)
-            states[ns+1]=ids[x]; states[ns+2]='~'..sub(digests,6+32*slot,37+32*slot)..token
-            states[ns+3]='t:'..token; states[ns+4]=own..id
-            history[nh+1]=untilMs; history[nh+2]=id
-            ns=ns+4; nh=nh+2
-        end
-        shift=shift+open-w.nt+(open>0 and 0 or 1)
-        erase[#erase+1]=names[i]
-        f.left=f.left-c
-        if f.left>0 then
-            f.lo=bit.bor(f.lo or 0,lo); f.hi=bit.bor(f.hi or 0,hi)
-            w.lo=bit.bor(w.lo or 0,lo); w.hi=bit.bor(w.hi or 0,hi)
-            w.nt=open
-            table.remove(w.parts,part)
-            states[ns+1]=fields[j]; states[ns+2]=sub(v,1,start-1)..encode(f)
+local f,n,at,own=decode(sub(v,start)),m,{},{}
+local w=f.bin and f.lane==p.lane and f.groups[gid]
+local lo,hi,taken=0,0,{}
+if type(w)~='table' or w.special or (keep~=nil and keep~=(f.grace>0)) or (f.grace>0 and byte(f.ref)~=35)
+    or f.separate or f.expired or f.patch or f.clock or f.ttl or f.map or f.times then w=nil end
+if w and not f.sparse then
+    if w.root~=root or w.due<=now then w=nil
+    elseif not whole or tonumber(count)~=n then ${promote}
+    else
+        -- The whole frame. Its events stay together in the history.
+        w=nil
+        settled,keep=true,f.grace>0
+        f.groups[gid]='+'..root
+        f.refs=f.refs-1
+        timers[#timers+1]=gid..':'..key
+        shift=shift+1-n
+        total=total+n
+        if f.refs==0 then nb=nb+1; bodies[nb]=key end
+        if f.refs>0 or keep then
+            local from=start
+            if f.refs==0 then
+                from=3+16*n
+                f.untilMs=now+f.grace
+                f.kind=nil; f.fair=nil; f.ex=nil; f.at=nil; f.order=nil; f.seq=nil; f.due=nil; f.latest=nil
+                history[nh+1]=f.untilMs; history[nh+2]=key
+                nh=nh+2
+                moved=moved+n-1
+            end
+            states[ns+1]=fields[j]; states[ns+2]=(from==start and sub(v,1,1) or '~')..sub(v,2,from-1)..encode(f)
             ns=ns+2
         else
+            vectors[#vectors+1]=sub(v,3,2+16*n)
             erase[#erase+1]=fields[j]; erase[#erase+1]='packet-reference:'..f.ref
-            nb=nb+1; bodies[nb]=key
+            for _,x in pairs(f.groups) do erase[#erase+1]='r:'..(type(x)=='table' and x.root or sub(x,2)) end
         end
-        if open>0 then renew[#renew+1]=ends; renew[#renew+1]=gid..':'..key
-        else timers[#timers+1]=gid..':'..key end
-        total=total+c
     end
+end
+${rangeOf}
+for _,q in ipairs(held[key]) do
+    if not w then break end
+    local token=tokens[q]
+    local root,picked=sub(token,1,34),byte(token,35)~=35 and picks[sub(token,1,34)]
+    local base,size
+    local x=f.singles and find(f.singles,root,1,true)
+    if x and x%48==2 then
+        -- One of the events leased one at a time.
+        if tonumber(sub(f.singles,x+34,x+46))>now then base,size=byte(f.singles,x-1)-47,1 end
+        f.singles=sub(f.singles,1,x-2)..sub(f.singles,x+47)
+        taken[#taken+1]='r:'..root
+    else
+        for _,a in ipairs(w.parts) do
+            if a.root==root then
+                if a.due and a.due>now then base,size=a.first,a.n end
+                break
+            end
+        end
+    end
+    local c=picked and #picked or tonumber(sub(token,36))
+    if not base or c>size or (not picked and c<size) then w=nil; break end
+    if not picked then
+        local l,h=rangeOf(base,base+c-1)
+        if band(lo,l)~=0 or band(hi,h)~=0 then w=nil; break end
+        lo,hi=lo+l,hi+h
+    end
+    local k=#at
+    for x=1,c do
+        local slot=picked and tonumber(sub(picked[x],35),16) or x-1
+        if not slot or slot>=size then w=nil; break end
+        at[k+x]=base+slot; own[k+x]=picked and picked[x] or root..string.format('%02x',slot)
+        if picked then
+            local l,h=rangeOf(base+slot,base+slot)
+            if band(lo,l)~=0 or band(hi,h)~=0 then w=nil; break end
+            lo,hi=lo+l,hi+h
+        end
+    end
+    if not w then break end
+end
+if w and (band(w.lo or 0,lo)~=0 or band(w.hi or 0,hi)~=0) then w=nil end
+-- What the other subscriptions have finished too.
+local others,l,h,digests=false,lo,hi
+for _,x in pairs(w and f.groups or {}) do
+    if x~=w then others=true; l,h=band(l,x.lo or 0),band(h,x.hi or 0) end
+end
+local ended=l~=0 or h~=0
+if w and ended then
+    for _,x in pairs(f.groups) do if x.closed or x.special then w=nil end end
+    if w and f.grace>0 then
+        digests=call('HGET',S,'packet-reference:'..f.ref)
+        if not digests or #digests~=37+32*n or sub(digests,1,37)~=key then w=nil end
+    end
+end
+if w then
+    settled,keep=true,f.grace>0
+    local ids,places,c={},{},0
+    for x=1,ended and #at or 0 do
+        local i,l1,h1=at[x]
+        if others then l1,h1=rangeOf(i,i) end
+        if not others or band(l,l1)~=0 or band(h,h1)~=0 then
+            local slot=i
+            if tag==33 then slot=1+band(byte(v,2+16*n+3*i),63) end
+            c=c+1
+            places[c]=slot; ids[c]=sub(v,16*slot-13,16*slot+2); at[c]=i; own[c]=own[x]
+        end
+    end
+    if c>0 and keep then
+        if f.grace~=lastGrace then lastGrace,untilMs=f.grace,string.format('%d',now+f.grace) end
+        local text=string.format(string.rep('%08x-%04x-%04x-%04x-%08x%04x',c),struct.unpack('>'..string.rep('I4I2I2I2I4I2',c),table.concat(ids)))
+        local owner='+'..gid..':'
+        for x=1,c do
+            local i,id=at[x],sub(text,36*x-35,36*x)
+            local record='~'..sub(digests,6+32*places[x],37+32*places[x])..own[x]
+            states[ns+1]='t:'..own[x]; states[ns+2]=owner..id
+            ns=ns+2
+            if others then
+                for g,y in pairs(f.groups) do
+                    for _,a in ipairs(y.parts) do
+                        if y~=w and a.first<=i and i<a.first+a.n then
+                            local token=a.root..string.format('%02x',i-a.first)
+                            record=record..token
+                            states[ns+1]='t:'..token; states[ns+2]='+'..g..':'..id
+                            ns=ns+2
+                            break
+                        end
+                    end
+                end
+            end
+            states[ns+1]=ids[x]; states[ns+2]=record
+            ns=ns+2
+            history[nh+1]=untilMs; history[nh+2]=id
+            nh=nh+2
+        end
+    else for x=1,c do erase[#erase+1]=ids[x] end end
+    for x=1,#taken do erase[#erase+1]=taken[x] end
+    w.lo=bor(w.lo or 0,lo); w.hi=bor(w.hi or 0,hi)
+    f.left=f.left-c
+    if c>0 then
+        f.lo=bor(f.lo or 0,l); f.hi=bor(f.hi or 0,h)
+        -- A receipt goes once every subscription is done with its range.
+        for _,x in pairs(f.groups) do
+            local left={}
+            for _,a in ipairs(x.parts) do
+                local l,h=rangeOf(a.first,a.first+a.n-1)
+                if band(f.lo,l)==l and band(f.hi,h)==h then erase[#erase+1]='r:'..a.root
+                else left[#left+1]=a end
+            end
+            x.parts=left
+        end
+    end
+    local open=f.ex and w.last<n and n-w.last or 0
+    local ends=open>0 and f.ex
+    if f.singles=='' then f.singles=nil; f.owner=nil
+    elseif f.singles then
+        open=open+#f.singles/48
+        ends=math.min(ends or math.huge,tonumber(sub(f.singles,36,48)))
+    end
+    for _,a in ipairs(w.parts) do
+        if a.due then
+            local l,h=rangeOf(a.first,a.first+a.n-1)
+            local x,y=band(l,w.lo),band(h,w.hi)
+            if x==l and y==h then a.due=nil; a.worker=nil
+            else
+                open=open+a.n
+                while x~=0 do x=band(x,x-1); open=open-1 end
+                while y~=0 do y=band(y,y-1); open=open-1 end
+                if not ends or a.due<ends then ends=a.due end
+            end
+        end
+    end
+    shift=shift+open-w.nt+(w.nt>0 and 1 or 0)-(open>0 and 1 or 0)
+    w.nt=open
+    if f.left>0 then
+        states[ns+1]=fields[j]; states[ns+2]=sub(v,1,start-1)..encode(f)
+        ns=ns+2
+    else
+        erase[#erase+1]=fields[j]; erase[#erase+1]='packet-reference:'..f.ref
+        nb=nb+1; bodies[nb]=key
+    end
+    if open>0 then renew[#renew+1]=ends; renew[#renew+1]=gid..':'..key
+    else timers[#timers+1]=gid..':'..key end
+    total=total+#at
 end
 `;
 
@@ -339,11 +485,18 @@ end
 // Receipts of whole frames. Those of one subscription that hold the rest of a frame, in any number.
 const ackFrames = String.raw`
 local gid=pcall('HGET',C,'n:'..p.lane..':'..p.name)
-local names=type(gid)=='string' and {}
+local names,tokens,picks,leases=type(gid)=='string' and {},{},{},0
 for i=1,names and n or 0 do
     local t=ids[i]
-    if byte(t,15)~=56 or byte(t,35)~=35 then names=nil; break end
-    names[i]='r:'..sub(t,1,34)
+    local sign=byte(t,15)==56 and byte(t,35)
+    if not sign then names=nil; break end
+    local root=sub(t,1,34)
+    if sign~=35 and picks[root] then picks[root][#picks[root]+1]=t
+    else
+        leases=leases+1
+        names[leases]='r:'..root; tokens[leases]=t
+        if sign~=35 then picks[root]={t} end
+    end
 end
 -- An ACK of several receipts also advances due timers and drops old history.
 local old,stale,shrink={},{},0
@@ -353,30 +506,40 @@ if names and n>1 then
 end
 if names then
     eventState.gid=gid
-    names[n+1],names[n+2],names[n+3]='#bin','timers','history'
+    names[leases+1],names[leases+2],names[leases+3]='#bin','timers','history'
     local keys=pcall('HMGET',S,unpack(names))
-    if keys[n+1]=='2' then
+    if keys[leases+1]=='2' then
         local lane,head='"lane":"'..p.lane..'","refs":','{\n"lane":"'..p.lane..'","refs":'
         local lease,member='\n"groups":{"'..gid..'":{"root":"','"'..gid..'":'
-        local timers,states,history,bodies,erase,vectors,rest,seen,renew={},{},{},{},{},{},{},{},{}
+        local timers,states,history,bodies,erase,vectors,rest,renew={},{},{},{},{},{},{},{}
         local total,shift,nb,ns,nh,moved=0,0,0,0,0,0
         local keep,lastGrace,untilMs
-        for first=1,n,96 do
-            local fields,at={},{}
-            for i=first,math.min(n,first+95) do
-                local key=keys[i]
-                if key and not seen[key] and byte(key)==64 then
-                    seen[key]=true
-                    fields[#fields+1]='P:'..key; at[#fields]=i
-                else rest[#rest+1]=ids[i] end
-            end
-            local found=fields[1] and call('HMGET',S,unpack(fields)) or fields
+        -- The leases of each frame.
+        local held,order={},{}
+        for i=1,leases do
+            local key=keys[i]
+            if not key or byte(key)~=64 then rest[#rest+1]=i
+            elseif held[key] then held[key][#held[key]+1]=i
+            else held[key]={i}; order[#order+1]=key end
+        end
+        for first=1,#order,96 do
+            local fields={}
+            for j=1,math.min(#order-first+1,96) do fields[j]='P:'..order[first+j-1] end
+            local found=call('HMGET',S,unpack(fields))
             for j=1,#fields do
-                local i,v,settled=at[j],found[j]
-                local token,key=ids[i],keys[i]
+                local key,v,settled=order[first+j-1],found[j]
+                local i=held[key][1]
+                local token=tokens[i]
                 local root,count,tag,m=sub(token,1,34),sub(token,36),byte(v or '',1,2)
+                local whole=not held[key][2]
+                if whole and byte(token,35)~=35 then
+                    -- Every event of the frame, in order, is its whole range.
+                    local picked=picks[root]
+                    for x=1,#picked==m and m or 1 do whole=whole and #picked==m and tonumber(sub(picked[x],35),16)==x-1 end
+                    count=tostring(m)
+                end
                 local start=(tag==126 or tag==33) and m and m>0 and m<=64 and 3+(tag==33 and 19 or 16)*m
-                local refsAt=start and m==tonumber(count) and sub(v,start,start+#head-1)==head and start+#head
+                local refsAt=start and whole and m==tonumber(count) and sub(v,start,start+#head-1)==head and start+#head
                 if refsAt and sub(v,refsAt,refsAt+5)=='1,\t"n"' then
                     -- The last subscription. Match the header instead of decoding it.
                     local bytes,off=match(v,'^:'..count..',"bytes":(%d+),"body":"()',refsAt+6)
@@ -423,10 +586,10 @@ if names then
                             ns=ns+2
                         end
                     end
-                elseif start and byte(v,start+1)==34 then
+                elseif start and not find(v,'"+'..root,start,true) then
                     ${ackPart}
                 end
-                if not settled then rest[#rest+1]=token
+                if not settled then for _,q in ipairs(held[key]) do rest[#rest+1]=q end
                 elseif refsAt then
                     timers[#timers+1]=gid..':'..key
                     shift=shift+1-m
@@ -439,14 +602,14 @@ if names then
             local left=nb>0 and call('HLEN',B) or 1
             if nb<left or ${canDrain} then
                 if shift~=0 then
-                    states[ns+1]='timers'; states[ns+2]=(keys[n+2] or 0)+shift
+                    states[ns+1]='timers'; states[ns+2]=(keys[leases+2] or 0)+shift
                     ns=ns+2
                 end
-                if moved>0 then states[ns+1]='history'; states[ns+2]=(keys[n+3] or 0)+moved end
+                if moved>0 then states[ns+1]='history'; states[ns+2]=(keys[leases+3] or 0)+moved end
                 if (not states[1] or ok('HSET',S)) and (nh==0 or ok('ZADD',H)) and (nb==0 or ok('HDEL',B))
                     and (not (erase[1] or old[1]) or ok('HDEL',S)) and (not old[1] or (ok('ZREM',H) and ok('HINCRBY',S)))
                     and (not rest[1] or ${canContinue}) and (not renew[1] or ok('ZADD',T))
-                    and type(timers[1] and pcall('ZREM',T,unpack(timers)) or pcall('HDEL',S,unpack(erase)))=='number' then
+                    and type(timers[1] and pcall('ZREM',T,unpack(timers)) or pcall('HDEL',S,erase[1] or '',unpack(erase,2)))=='number' then
                     if not timers[1] then erase={} end
                     ${bulk('HSET', 'S', 'states')}
                     if renew[1] then call('ZADD',T,unpack(renew)) end
@@ -469,7 +632,13 @@ if names then
                         ${bulk('HDEL', 'S', 'erase')}
                     end
                     ${forget}
-                    if rest[1] then p.ids=rest; eventState.done=total
+                    if rest[1] then
+                        p.ids={}
+                        for _,q in ipairs(rest) do
+                            local token=tokens[q]
+                            for _,t in ipairs(byte(token,35)~=35 and picks[sub(token,1,34)] or {token}) do p.ids[#p.ids+1]=t end
+                        end
+                        eventState.done=total
                     else reply=total end
                 end
             end
@@ -953,7 +1122,7 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
             local spread=''
             if latest then
                 local u,v,w=byte(raw,3*last-2,3*last)
-                if latest-due~=1024*u+4*v+bit.rshift(w,6) then valid=false; break end
+                if latest-due~=1024*u+4*v+rshift(w,6) then valid=false; break end
                 if latest~=due then spread=sub(raw,3*first-2,3*last) end
             end
             if row then
@@ -1057,6 +1226,7 @@ export const directLua = String.raw`
 if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     eventState.gate=p.layout
     local byte,sub,find,match=string.byte,string.sub,string.find,string.match
+    local band,bor,lshift,rshift=bit.band,bit.bor,bit.lshift,bit.rshift
     local pcall,ok=redis.pcall,redis.acl_check_cmd
     if op=='e:ack' then
         local ids=p.ids

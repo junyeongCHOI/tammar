@@ -1,5 +1,5 @@
 import { EVENT_PAGE_BYTES } from './events.js';
-import { bulk, clockValue, joinRing, readClock, ringPlan, ringWrite, TURN } from './fair-lua.js';
+import { bulk, clockValue, groupOf, joinRing, readClock, ringPlan, ringWrite, TURN } from './fair-lua.js';
 import { MAX_MS } from './types.js';
 
 // Straight-line code for the ordinary shapes of a request, run before the full script builds its functions.
@@ -1684,7 +1684,7 @@ elseif timeout then
     local picks,keys,costs,tags,ids,owners,turned,joined,takes={},{},{},{},{},{},{},{},{}
     local count,room,total,numbers,sizes=0,limit,0,{},{}
     -- Customers wait in the page from at. Their queues up to known were read into list, where row is next.
-    local at,known,width,list,row,head,read=1,0,1
+    local at,known,width,list,row,head,read,varied,apart=1,0,1
     local text,tag
     -- Customers with more work after their turn, by tag.
     local active,front,crowd,weight={},1,#page<size and math.ceil(limit/#page) or 1,1
@@ -1715,7 +1715,7 @@ elseif timeout then
                 waiting=page[1]
                 if not waiting then size=nil end
             end
-            if waiting and at>known then
+            if waiting and (at>known or varied) then
                 local value=sub(waiting,rank,skip-1)
                 if value~=text then text,tag=value,tonumber(value) end
             end
@@ -1733,9 +1733,21 @@ elseif timeout then
                 if at>known then
                     -- Customers with equal tags are in key order, like their queues, so one read covers several.
                     local last,to=at,at+math.min(width,room)-1
-                    while last<to and page[last+1] and find(page[last+1],text,rank,true)==rank do last=last+1 end
+                    while last<to and page[last+1] and sub(page[last+1],rank,skip-1)==text do last=last+1 end
+                    local top=sub(page[last],skip)
+                    varied=false
+                    if last<to and not apart then
+                        -- So does one for customers that joined one after another, if their keys go up.
+                        local far,till=last,top
+                        while far<to and page[far+1] do
+                            local following=sub(page[far+1],skip)
+                            if following<=till then break end
+                            far,till=far+1,following
+                        end
+                        if far-at>2 then last,top,varied=far,till,true end
+                    end
                     read=last>at and 2*(last-at+1) or math.min(count>0 and 256 or 3,math.ceil(crowd/weight)+1)
-                    list=call('ZRANGEBYLEX',R,'['..queue..key..'\001','('..queue..sub(page[last],skip)..'\002','LIMIT',0,read)
+                    list=call('ZRANGEBYLEX',R,'['..queue..key..'\001','('..queue..top..'\002','LIMIT',0,read)
                     known,row,width=last,1,math.min(256,4*width)
                     local cut=list[1] and find(list[1],'\001',1,true)
                     head=cut and sub(list[1],lead,cut-1)
@@ -1751,7 +1763,7 @@ elseif timeout then
                 if not after and #list==read and start>1 then
                     -- The reply ended before this customer's queue did.
                     entry=nil
-                    known,width=at-1,1
+                    known,width,apart=at-1,1,true
                 elseif not entry then more=true; break
                 else
                     at=at+1
@@ -1927,16 +1939,18 @@ elseif timeout then
                 local key,place=keys[i],tags[i]+${TURN}*costs[i]
                 if place~=last then
                     last,value=place,string.format('%016.0f',place)
-                    parked,group=busy and place>clock and 'p'..value,drained[value]
-                    size=group and #group
+                    parked,group=busy and place>clock and 'p'..value,nil
                 end
                 local name=gid..'|'..key
                 if turned[-i] or rest and i==done then
                     rows[set+1]=name; rows[set+2]=value; set=set+2
                     adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
                 elseif parked then
-                    if not group then group,size={},0; drained[value]=group end
                     rows[set+1]=name; rows[set+2]=parked; set=set+2
+                    if not group then
+                        ${groupOf('place')}
+                        size=#group
+                    end
                     size=size+1; group[size]=key
                 else forget[#forget+1]=name end
             end

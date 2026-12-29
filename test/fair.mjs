@@ -415,6 +415,41 @@ both('customers that keep joining hold up nobody', async t => {
   }
 })
 
+test('drained customers with different tags share members and keep their own places', async t => {
+  const q = await open(t), redis = new Redis(url)
+  t.after(() => redis.disconnect())
+  // Keys that go up, go down or do neither, so that one read of the queues covers many customers or one.
+  const names = Array.from({ length: 300 }, (_, i) => (i < 100 ? 'a' + (100 + i) : i < 200 ? 'b' + (900 - i) : 'c' + i * 7919 % 1000))
+  for (const [i, name] of names.entries()) await q.publishEvent(lane, job(name, 1 + i % 3))
+  // Every tag of a drained customer needs a member that forgets it, not before its time.
+  const places = async () => {
+    const ring = await q.ringKey(), tags = await redis.hgetall(ring + 'Keys'), listed = new Map(), drained = []
+    for (const member of await redis.zrange(ring, 0, -1)) {
+      if (member[1] !== '}') continue
+      drained.push(member)
+      for (const key of member.slice(18).split('\x01').filter(Boolean)) listed.set(key, 'p' + member.slice(2, 18))
+    }
+    for (const [name, tag] of Object.entries(tags)) if (tag[0] === 'p') assert.ok(tag <= listed.get(name.slice(2)), name)
+    return { tags, drained }
+  }
+  const seen = []
+  const read = async limit => { const rows = await q.consumeEvents(lane, group, limit, fair); seen.push(...keys(rows)); await ack(q, rows) }
+  await read(129)
+  let { tags, drained } = await places()
+  assert.deepEqual(seen, names.slice(0, 129))
+  assert.equal(Object.values(tags).filter(tag => tag[0] === 'p').length, 129)
+  assert.ok(drained.length <= 6, drained.length + ' members')
+  // One that comes back takes its own place, not that of its group, and is not forgotten with the group.
+  const before = tags['1|' + names[0]]
+  await q.publishEvent(lane, job(names[0]))
+  ;({ tags } = await places())
+  assert.equal('p' + tags['1|' + names[0]], before)
+  while (seen.length < 301) { await read(50); if (seen.length < 301) await places() }
+  assert.deepEqual(seen, [...names, names[0]])
+  assert.deepEqual(await q.consumeEvents(lane, group, 1, fair), [])
+  assert.deepEqual(await q.ring(), {})
+})
+
 test('a customer that joins waits for a few turns of the others at most', async t => {
   const q = await open(t)
   await q.publishEvents(lane, many(10, 'busy'))

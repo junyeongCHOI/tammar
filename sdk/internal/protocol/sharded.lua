@@ -449,141 +449,150 @@ a.ids=h
 i.done=g+f else
 v=g+f end end end end end end elseif g=='e:claim'then
 if a.decode and a.limit>0 and not a.previous and not B and not(a.fair and a.coalesced)then
-local O,ak,ad,P,A=bit.band,bit.lshift,bit.rshift,a.lane,a.limit
-z=b('HGET',u,'p')local g=not z and b('HGET',m,'n:'..P..':'..a.name)local m=g and b('HGET',m,'g:'..g)i.gid,i.raw=g or nil,m or nil
-local F,al=m and r(m,'"capacity":false',1,true)and not r(m,'"paused":true',1,true)and w(m,'"ackTimeoutMs":(%d+)'),A<16 and 16 or A>256 and 256 or A
+local P,al,ad,Q,A=bit.band,bit.lshift,bit.rshift,a.lane,a.limit
+z=b('HGET',u,'p')local g=not z and b('HGET',m,'n:'..Q..':'..a.name)local m=g and b('HGET',m,'g:'..g)i.gid,i.raw=g or nil,m or nil
+local F,am=m and r(m,'"capacity":false',1,true)and not r(m,'"paused":true',1,true)and w(m,'"ackTimeoutMs":(%d+)'),A<16 and 16 or A>256 and 256 or A
 if m and not F then
 local e=q(m)i.policy=e
 local f,g=e.capacity,e.used or'0'local e=e.paused or(f and not e.slice and not e.credit and e.start==d-d%(e.seconds*1e3)and(#g>#f or(#g==#f and g>=f)))local c=e and not a.probe and t('HGET',c,'#bin')if e and not a.probe and(not c or c=='2')and not b('ZRANGEBYSCORE',o,'-inf',d,'LIMIT',0,1)[1]and not b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,1)[1]then
 v={}end end
 if F then
-i.links=b('HGET',h,'l'..P)or'[]'i.due=i.links=='[]'and b('ZRANGEBYSCORE',o,'-inf',d,'LIMIT',0,al)or nil
+i.links=b('HGET',h,'l'..Q)or'[]'i.due=i.links=='[]'and b('ZRANGEBYSCORE',o,'-inf',d,'LIMIT',0,am)or nil
 if not i.due or i.due[1]then
 F=nil end end
 if a.fair then
-local B,Q=KEYS[15],KEYS[16]if F then
+local C,R=KEYS[15],KEYS[16]if F then
 local a='['..g..'|3|'i.moved=b('ZRANGEBYLEX',n,a,a..string.format('%016d',d)..'~','LIMIT',0,math.max(256,2*A))if i.moved[1]then
 F=nil end end
-local R,G=F and b('HGET',Q,g),math.min(A,8)+1
-local C=F and b('ZRANGEBYLEX',B,'['..g..'|','('..g..'}','LIMIT',0,G)or{}if F and not C[1]then
+local M,G=F and b('HGET',R,g),math.min(A,8)+1
+local z=F and b('ZRANGEBYLEX',C,'['..g..'|','('..g..'}','LIMIT',0,G)or{}if F and not z[1]then
 local f=t('HGET',c,'#bin')or false
-local d,g=(not f or f=='2')and b('EXISTS',B)==0 and b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,al)if d and d[1]then
+local d,g=(not f or f=='2')and b('EXISTS',C)==0 and b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,am)if d and d[1]then
 d,g=L(b,c,j,d,f)end
 if d and(not d[1]or(e('HDEL',c)and e('ZREM',j)and e('HINCRBY',c)and(e('ZCARD',j)and e('DEL',c)and(not p or e('DEL',p))and(a.persist or(e('PEXPIREAT',c)and e('PEXPIREAT',j)and e('ZREVRANGE',j))))))then
 if g then
 g()end
 x=d[1]~=nil
 v=a.probe and A>1 and b('ZCARD',n)==0 and-11 or{}end elseif F then
-i.clock=R
-R=tonumber(R)or 1e12
-local at,au,av,ae,am,S,af,aw,an,ax,ao,ag,aG,ay,h,J,Z,az,aH,D,V,ah,z,x,_,ap=g..'|2|',#g+2,#g+18,#g+4,a.maxCost,{},{},{},{},{},{},{},{},{},0,A,0,{},{},1,0,1
+i.clock=M
+M=tonumber(M)or 1e12
+local au,aG,ae,af,an,S,ag,av,ao,aw,ap,ah,aH,ax,h,J,Z,ay,aI,D,V,ai,B,x,_,aq,az,aJ=g..'|2|',#g+2,#g+18,#g+4,a.maxCost,{},{},{},{},{},{},{},{},{},0,A,0,{},{},1,0,1
 local aA,aB
-local M,W,aQ,aI,aq,H,ai,aJ,A,X,I,N,aC,u,E,m,T,U,aj,aR={},1,#C<G and math.ceil(A/#C)or 1,1,false,false,false,false,{},0,0,{},{},{},{},0,0,0
-local Y,aD,ar=string.format('%d',d+F),a.worker and l(a.worker),a.seed
-local aK,aL,aS,aT,aU='",'..Y..','..(aD or'false'),'"'..g..'":"r"','{\n"lane":"'..P..'","refs":',tonumber(f(ar,3,8),16),'t:'..f(ar,1,2)..'%06x'..f(ar,9)local K,aa
-local ab,aM,as,aE='"]',aK..']',' 'local aN,aO,aP,aF,F,ac=nil,0,0,1,0,0
+local N,W,aS,aK,ar,H,aj,aL,A,X,I,O,aC,u,E,m,T,U,ak,aT={},1,#z<G and math.ceil(A/#z)or 1,1,false,false,false,false,{},0,0,{},{},{},{},0,0,0
+local Y,aD,as=string.format('%d',d+F),a.worker and l(a.worker),a.seed
+local aM,aN,aU,aV,aW='",'..Y..','..(aD or'false'),'"'..g..'":"r"','{\n"lane":"'..Q..'","refs":',tonumber(f(as,3,8),16),'t:'..f(as,1,2)..'%06x'..f(as,9)local K,aa
+local ab,aO,at,aE='"]',aM..']',' 'local aP,aQ,aR,aF,F,ac=nil,0,0,1,0,0
 repeat
 local o,j=h+1,{}while J>0 and h-o<255 do
-local d=C[D]if not d and G and#C==G then
-local a=C[G]G=math.min(J,256)+1
-C=b('ZRANGEBYLEX',B,'('..a,'('..g..'}','LIMIT',0,G)D,V=1,0
-d=C[1]if not d then
+local d=z[D]if not d and G and#z==G then
+local a=z[G]G=math.min(J,256)+1
+z=b('ZRANGEBYLEX',C,'('..a,'('..g..'}','LIMIT',0,G)D,V=1,0
+d=z[1]if not d then
 G=nil end end
-if d and D>V then
-local a=f(d,au,av-1)if a~=aA then
+if d and(D>V or az)then
+local a=f(d,aG,ae-1)if a~=aA then
 aA,aB=a,tonumber(a)end end
-local a,i,e,g,p,q=M[W]if a and(not d or a.tag<aB)then
+local a,i,e,g,p,q=N[W]if a and(not d or a.tag<aB)then
 W=W+1
 i,p,q=a.key,a.tag,a.open
-z,x=a.list,a.row
-e,g=z[x],z[x+1]V=D-1 elseif not d then
-aJ=true
+B,x=a.list,a.row
+e,g=B[x],B[x+1]V=D-1 elseif not d then
+aL=true
 break else
 a=nil
-i,p=f(d,av),aB
+i,p=f(d,ae),aB
 if D>V then
-local a,c=D,D+math.min(ah,J)-1
-while a<c and C[a+1]and r(C[a+1],aA,au,true)==au do
+local a,c=D,D+math.min(ai,J)-1
+while a<c and z[a+1]and f(z[a+1],aG,ae-1)==aA do
 a=a+1 end
-ap=a>D and 2*(a-D+1)or math.min(h>0 and 256 or 3,math.ceil(aQ/aI)+1)z=b('ZRANGEBYLEX',n,'['..at..i..'\001','('..at..f(C[a],av)..'\002','LIMIT',0,ap)V,x,ah=a,1,math.min(256,4*ah)local a=z[1]and r(z[1],'\001',1,true)_=a and f(z[1],ae,a-1)end
+local d=f(z[a],ae)az=false
+if a<c and not aJ then
+local b,e=a,d
+while b<c and z[b+1]do
+local a=f(z[b+1],ae)if a<=e then
+break end
+b,e=b+1,a end
+if b-D>2 then
+a,d,az=b,e,true end end
+aq=a>D and 2*(a-D+1)or math.min(h>0 and 256 or 3,math.ceil(aS/aK)+1)B=b('ZRANGEBYLEX',n,'['..au..i..'\001','('..au..d..'\002','LIMIT',0,aq)V,x,ai=a,1,math.min(256,4*ai)local a=B[1]and r(B[1],'\001',1,true)_=a and f(B[1],af,a-1)end
 local a=x
 while _ and _~=i do
 x=x+1
-local a=z[x]and r(z[x],'\001',1,true)_=a and f(z[x],ae,a-1)end
-e=z[x]g=e and z[x+1]if not g and#z==ap and a>1 then
+local a=B[x]and r(B[x],'\001',1,true)_=a and f(B[x],af,a-1)end
+e=B[x]g=e and B[x+1]if not g and#B==aq and a>1 then
 e=nil
-V,ah=D-1,1 elseif not e then
+V,ai,aJ=D-1,1,true elseif not e then
 H=true
 break else
 D=D+1
 if g then
-local a=r(g,'\001',1,true)_=f(g,ae,a-1)if _==i then
-q=#z==ap
+local a=r(g,'\001',1,true)_=f(g,af,a-1)if _==i then
+q=#B==aq
 if V<D then
-ah=1 end else
+ai=1 end else
 g=nil end end end end
 if e then
-local u,m=ae+#i,s(e,-37)==64
+local u,m=af+#i,s(e,-37)==64
 if K==nil then
 K=m and'2'or t('HGET',c,'#bin')or false
 if K and K~='2'then
 H=true
 break end end
-local l=f(e,r(e,':',u+18,true)+1,m and-39 or-38)local d,c,k=az[l],1
+local l=f(e,r(e,':',u+18,true)+1,m and-39 or-38)local d,c,k=ay[l],1
 if m then
-c=aH[l]if not c then
-d,c=w(l,'^(%d+)x(%d+)$')d,c=tonumber(d),tonumber(c)az[l]=d
-aH[l]=c end
-aI=c elseif not d then
-d=tonumber(l)az[l]=d end
-if c>J or am and Z+d>am and(m or Z>0)then
+c=aI[l]if not c then
+d,c=w(l,'^(%d+)x(%d+)$')d,c=tonumber(d),tonumber(c)ay[l]=d
+aI[l]=c end
+aK=c elseif not d then
+d=tonumber(l)ay[l]=d end
+if c>J or an and Z+d>an and(m or Z>0)then
 k=m and math.min(c,J)or 0
-if am and m then
-k=math.min(k,math.max(math.floor((am-Z)*c/d),Z>0 and 0 or 1))end
-aq=k<c
+if an and m then
+k=math.min(k,math.max(math.floor((an-Z)*c/d),Z>0 and 0 or 1))end
+ar=k<c
 if k==0 then
 break end
 d=d/c*k end
 Z=Z+d
 J=J-(k or c)h=h+1
 local l=f(e,-36)S[h]=e
-af[h]=i
-aw[h]=d
-an[h]=p
-ax[h]=l
+ag[h]=i
+av[h]=d
+ao[h]=p
+aw[h]=l
 if m then
-ay[h]=k or c
+ax[h]=k or c
 j[h-o+1]='P:@'..l else
 j[h-o+1]=K and struct.pack('>I4I2I2I2I6',tonumber(f(l,1,8),16),tonumber(f(l,10,13),16),tonumber(f(l,15,18),16),tonumber(f(l,20,23),16),tonumber(f(l,25),16))or's:'..l end
-if x>1 and z[x-1]==S[h-1]then
-aG[h]=true end
+if x>1 and B[x-1]==S[h-1]then
+aH[h]=true end
 if a then
-ag[h]=true
+ah[h]=true
 if g then
 if f(g,1,u)~=f(e,1,u)then
 g=nil end elseif q then
-local c=J>0 and math.min(256,math.ceil(J/c/math.min(#C,#M-W+2))+1)or 1
-local b=b('ZRANGEBYLEX',n,'('..e,'('..at..i..'\002','LIMIT',0,c)g=b[1]a.list=b
+local c=J>0 and math.min(256,math.ceil(J/c/math.min(#z,#N-W+2))+1)or 1
+local b=b('ZRANGEBYLEX',n,'('..e,'('..au..i..'\002','LIMIT',0,c)g=b[1]a.list=b
 a.row=0
 a.open=#b==c end elseif g then
-a={key=i,list=z,row=x,open=q}end
+a={key=i,list=B,row=x,open=q}end
 x=x+1
 if a then
-ao[h]=a
+ap[h]=a
 if g then
 a.row=a.row+1
 a.tag=p+1e3*d
-local b=#M
-if b<W or M[b].tag<=a.tag then
-M[b+1]=a else
+local b=#N
+if b<W or N[b].tag<=a.tag then
+N[b+1]=a else
 local c=W
 while c<b do
-local d=math.floor((c+b)/2)if M[d].tag<=a.tag then
+local d=math.floor((c+b)/2)if N[d].tag<=a.tag then
 c=d+1 else
 b=d end end
-table.insert(M,c,a)end
-ag[-h]=true end end
-if aq then
+table.insert(N,c,a)end
+ah[-h]=true end end
+if ar then
 break end end end
 if h<o then
 break end
@@ -597,14 +606,14 @@ if K and not aa then
 aa={n[i+2],n[i+3]}if n[i+1]~='2'then
 H=true
 break end end
-local p={'t:'..ar}if h>1 then
+local p={'t:'..as}if h>1 then
 for a=1,i do
-p[a]=(aT+(o+a-2)*10368889)%16777216 end
-p={struct.unpack(string.rep('c38',i),string.format(string.rep(aU,i),unpack(p)))}end
+p[a]=(aV+(o+a-2)*10368889)%16777216 end
+p={struct.unpack(string.rep('c38',i),string.format(string.rep(aW,i),unpack(p)))}end
 for c=o,h do
 local i,B=c-o+1
-local i,D,j,C=n[i],j[i],p[i],ay[c]if i and C then
-local x,c,o,h=S[c],f(j,3),ae+#af[c],aS
+local i,D,j,C=n[i],j[i],p[i],ax[c]if i and C then
+local x,c,o,h=S[c],f(j,3),af+#ag[c],aU
 local n,v,j=f(x,-37),s(i,1,2)if(v==126 or v==33)and j and j>0 and j<=64 then
 local y=2+16*j
 local t,z=y+1+(v==33 and 3*j or 0),f(c,1,14)..'8'..f(c,16,34)local p,F,c
@@ -617,10 +626,10 @@ local a=v==33 and tonumber((w(i,'^,"latest":(%d+),',c)))h=(v==126 or a and a<=d)
 c=h and r(i,',\t"ex":',h+2,true)h=c and r(i,',\n"groups":',c+2,true)local p,c,G,H,o=h and f(i,c+2,h-1)if p then
 c,G=w(p,'^"ex":(%w+),"at":(%w+),')end
 if c and(c=='false'or tonumber(c)>d)and G=='false'then
-H,o=r(i,aL,h+11,true)end
+H,o=r(i,aN,h+11,true)end
 if o then
 local a=tonumber(F)if X>0 and a>67108864-I then
-ai=true
+aj=true
 break end
 I=I+a
 local a,b='"root":"'..z..'","due":'..Y,f(i,3,y)u[m+1]=D
@@ -632,11 +641,11 @@ if c=='false'then
 U=U+j-1 end
 B=j
 local c=#A+1
-A[c]={'{'..p..','..a..'}',false,false,b,v==33 and f(i,y+1,t-1)}N[#N+1]=n
-aC[#N]=c
+A[c]={'{'..p..','..a..'}',false,false,b,v==33 and f(i,y+1,t-1)}O[#O+1]=n
+aC[#O]=c
 E[#E+1]=Y
-E[#E+1]=g..':'..n elseif r(i,aL,t,true)or s(i,t+1)==34 then
-local c=q(f(i,t))local h=c.bin and c.seq and c.lane==P and c.groups and c.groups[g]if h and c.bytes and(not c.ex or c.ex>d)and(v==126 or c.latest and c.latest<=d)and type(c.fair and c.fair.c)=='number'and not(c.separate or c.expired or c.patch or c.clock or c.ttl or c.map or c.times)then
+E[#E+1]=g..':'..n elseif r(i,aN,t,true)or s(i,t+1)==34 then
+local c=q(f(i,t))local h=c.bin and c.seq and c.lane==Q and c.groups and c.groups[g]if h and c.bytes and(not c.ex or c.ex>d)and(v==126 or c.latest and c.latest<=d)and type(c.fair and c.fair.c)=='number'and not(c.separate or c.expired or c.patch or c.clock or c.ttl or c.map or c.times)then
 local q,w=tonumber(Y),not c.sparse and j<=C
 if w then
 h=h=='r'and(c.fair and g..'|2|'..c.fair.k..'\001'..c.order..':'..string.format('%d',c.fair.c*(j-0))..'x'..(j-0)..':'..n or g..(c.at and'|1|'or'|0|')..c.order..':'..n)==x and{root=z,due=q,worker=a.worker}or nil
@@ -680,12 +689,12 @@ for a=1,#c.singles,48 do
 b[#b+1]={first=s(c.singles,a)-47,n=1,root=f(c.singles,a+1,a+34),due=tonumber(f(c.singles,a+35,a+47)),worker=c.owner}end
 c.singles=nil
 c.owner=nil end
-local function b(a,b)return a<=32 and O(ak(-1,a-1),ad(-1,32-math.min(b,32)))or 0,b>32 and O(ak(-1,math.max(a-32,1)-1),ad(-1,64-b))or 0 end
+local function b(a,b)return a<=32 and P(al(-1,a-1),ad(-1,32-math.min(b,32)))or 0,b>32 and P(al(-1,math.max(a-32,1)-1),ad(-1,64-b))or 0 end
 local f=h.parts
 local e=#f
 for a=1,e do
 local a=f[a]if a.due then
-local b,c=b(a.first,a.first+a.n-1)if O(h.lo or 0,b)~=0 or O(h.hi or 0,c)~=0 then
+local b,c=b(a.first,a.first+a.n-1)if P(h.lo or 0,b)~=0 or P(h.hi or 0,c)~=0 then
 h=nil
 break end
 p=p+a.n
@@ -699,7 +708,7 @@ f[e+1]={first=d+1,n=o-d,due=q,root=z,worker=a.worker}p=p+o-d end
 local s,q,C,D=h and{bin=true,kind=c.kind,fair=c.fair,at=c.at,ex=c.ex,root=z,due=q,enc=c.enc}if h and d then
 s.first,s.count=d+1,o-d end
 if h and d and o-d<j then
-q=P..(c.at and'|1|'or'|0|')..'r'..(a.shardIndex or 0)..n..c.seq
+q=Q..(c.at and'|1|'or'|0|')..'r'..(a.shardIndex or 0)..n..c.seq
 s.frame=q
 if(a.cache or c.reader)and e('HEXISTS',k)then
 C=b('HEXISTS',k,n)==1
@@ -709,7 +718,7 @@ for a,a in ipairs(a.cache or{})do
 D=D or a==q end end end
 if h then
 if X>0 and c.bytes>67108864-I then
-ai=true
+aj=true
 break end
 I=I+c.bytes
 local b,e,k=#A+1,l(s),f(i,3,y)if D then
@@ -719,8 +728,8 @@ A[b]={e,false,false,k,v==33 and f(i,y+1,t-1)}if q and a.flight and c.bytes<=6553
 c.reader=a.flight
 c.window=a.window
 A[b][6]=n end
-N[#N+1]=n
-aC[#N]=b end
+O[#O+1]=n
+aC[#O]=b end
 B=j
 if w then
 T=T+1-j
@@ -730,7 +739,7 @@ h.last=o
 if o==j then
 h.key=nil else
 h.key=(c.fair and g..'|2|'..c.fair.k..'\001'..c.order..':'..string.format('%d',c.fair.c*(j-o))..'x'..(j-o)..':'..n or g..(c.at and'|1|'or'|0|')..c.order..':'..n)end
-aj,aR=h.key~=x and h.key,h.key==x
+ak,aT=h.key~=x and h.key,h.key==x
 T=T+d-o+(h.key and 0 or 1)U=U+p-h.nt+(h.nt>0 and 1 or 0)-1
 h.nt=p
 B=o-d end
@@ -741,21 +750,21 @@ u[m+4]=f(i,1,2)..k..f(i,y+1,t-1)..l(c)m=m+4
 E[#E+1]=r
 E[#E+1]=g..':'..n end end end end elseif i then
 if not r(i,ab,-#ab,true)then
-ab=w(i,'",false,false,false,%d+%]$')or'"]'aM=aK..(#ab>2 and f(ab,20)or']')end
+ab=w(i,'",false,false,false,%d+%]$')or'"]'aO=aM..(#ab>2 and f(ab,20)or']')end
 local a=#i-#ab-37
-local e=a-#as+1
-if r(i,as,e,true)~=e then
+local e=a-#at+1
+if r(i,at,e,true)~=e then
 local b,c
-as,b,c=w(f(i,a-21,a),'(,([^,]+),(%a+),")$')aE=c=='true'if not(aE or c=='false')or b~='false'and(tonumber(b)or 0)<=d then
-as,a=' 'end end
+at,b,c=w(f(i,a-21,a),'(,([^,]+),(%a+),")$')aE=c=='true'if not(aE or c=='false')or b~='false'and(tonumber(b)or 0)<=d then
+at,a=' 'end end
 if a and s(i,44)==33 then
-local e=ax[c]if c>aP then
+local e=aw[c]if c>aR then
 local a=math.min(h,c+3,c+math.max(0,math.floor((67108864-I)/aF)-1))for b=c+1,K and a or c do
-if ay[b]then
+if ax[b]then
 a=b-1
 break end end
-aN=b('HMGET',k,unpack(ax,c,a))aO,aP=c-1,a end
-local d=aN[c-aO]if d then
+aP=b('HMGET',k,unpack(aw,c,a))aQ,aR=c-1,a end
+local d=aP[c-aQ]if d then
 local b=#d
 if b>aF then
 aF=b end
@@ -763,9 +772,9 @@ if aE then
 local a,c,d,e=s(d,11,14)b=math.max(b,((a*256+c)*256+d)*256+e)end
 I=I+b
 if I>67108864 and X>0 then
-ai=true
+aj=true
 break end
-local a,b=f(i,1,a-2)..',false,"'..f(j,3)..aM,g..':'..e
+local a,b=f(i,1,a-2)..',false,"'..f(j,3)..aO,g..':'..e
 u[m+1]=D
 u[m+2]=a
 u[m+3]=j
@@ -774,62 +783,64 @@ E[m/2+1]=Y
 E[m/2+2]=b
 m=m+4
 A[c]={f(a,45),d,e}B=1 end end end
-if ai then
+if aj then
 break end
 if not B then
 H=true
 break end
 X=X+B
 F=c
-if M[1]then
-if not ag[c]then
+if N[1]then
+if not ah[c]then
 ac=c end
-local a=ao[c]if a then
+local a=ap[c]if a then
 a.first=a.first or c
 a.last=c
 a.taken=(a.taken or 0)+1 end else
-ac=c end end until aq or H or ai or aJ or J==0
-if N[1]and F>0 then
-local b=b('HMGET',k,unpack(N))for a=1,#N do
+ac=c end end until ar or H or aj or aL or J==0
+if O[1]and F>0 then
+local b=b('HMGET',k,unpack(O))for a=1,#O do
 if b[a]then
 A[aC[a]][2]=b[a]else
 F=0 end end end
 if F>0 then
-local w,J=b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,al)if w[1]and not H then
+local w,J=b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,am)if w[1]and not H then
 w,J=L(b,c,j,w,K)end
-R=math.max(R,an[F])local z,D,q,h,r,l,f,L,x,G,s,C=F<h or aq or H or M[W]or C[D]or(G and#C==G and b('ZRANGEBYLEX',B,'('..C[G],'('..g..'}','LIMIT',0,1)[1]),{},{},{},{},{},0
-for a=1,F do
-local b=ao[a]if not b or b.last==a then
-local c,b=af[a],an[a]+1e3*aw[a]if b~=L then
-L,x=b,string.format('%016.0f',b)G,s=z and b>R and'p'..x,D[x]C=s and#s end
-local b=g..'|'..c
-if ag[-a]or aj and a==F then
-r[f+1]=b
-r[f+2]=x
-f=f+2
+M=math.max(M,ao[F])local z,D,q,h,r,l,s,L,x,G,f,B=F<h or ar or H or N[W]or z[D]or(G and#z==G and b('ZRANGEBYLEX',C,'('..z[G],'('..g..'}','LIMIT',0,1)[1]),{},{},{},{},{},0
+for b=1,F do
+local a=ap[b]if not a or a.last==b then
+local c,a=ag[b],ao[b]+1e3*av[b]if a~=L then
+L,x=a,string.format('%016.0f',a)G,f=z and a>M and'p'..x,nil end
+local d=g..'|'..c
+if ah[-b]or ak and b==F then
+r[s+1]=d
+r[s+2]=x
+s=s+2
 h[#h+1]='0'h[#h+1]=g..'|'..x..c elseif G then
-if not s then
-s,C={},0
-D[x]=s end
-r[f+1]=b
-r[f+2]=G
-f=f+2
-C=C+1
-s[C]=c else
-l[#l+1]=b end end end
+r[s+1]=d
+r[s+2]=G
+s=s+2
+if not f then
+local b,b=math.frexp(a-M)f=D[b]if not f then
+f={tag=a,value=x}D[b]=f elseif f.tag<a then
+f.tag,f.value=a,x end
+B=#f end
+B=B+1
+f[B]=c else
+l[#l+1]=d end end end
 local x,G
 for a=1,ac,ac>3 and ac-1 or 1 do
-if not ag[a]then
-q[#q+1]=g..'|'..string.format('%016.0f',an[a])..af[a]end end
+if not ah[a]then
+q[#q+1]=g..'|'..string.format('%016.0f',ao[a])..ag[a]end end
 if ac>3 then
 x,G=q[1],q[2]q={}end
-local C=not z and redis.acl_check_cmd('UNLINK',B,Q)and not b('ZRANGEBYLEX',B,'-','('..g..'|','LIMIT',0,1)[1]and not b('ZRANGEBYLEX',B,'['..g..'~','+','LIMIT',0,1)[1]if not C then
-for c,a in pairs(D or{})do
+local B=not z and redis.acl_check_cmd('UNLINK',C,R)and not b('ZRANGEBYLEX',C,'-','('..g..'|','LIMIT',0,1)[1]and not b('ZRANGEBYLEX',C,'['..g..'~','+','LIMIT',0,1)[1]if not B then
+for a,a in pairs(D or{})do
 for b=1,#a,128 do
-local d=table.concat(a,'\001',b,math.min(#a,b+127))h[#h+1]='0'h[#h+1]=g..'}'..c..(#a>b and'\001'or'')..d end end
-local c,j,d,f,a=z and 128 or 1e3,'['..g..'}','('..g..(z and'}'..string.format('%016.0f',R+1)or'~'),4
+local b=table.concat(a,'\001',b,math.min(#a,b+127))h[#h+1]='0'h[#h+1]=g..'}'..a.value..(#a>1 and'\001'or'')..b end end
+local c,j,d,f,a=z and 128 or 1e3,'['..g..'}','('..g..(z and'}'..string.format('%016.0f',M+1)or'~'),4
 repeat
-local d=b('ZRANGEBYLEX',B,j,d,'LIMIT',0,f)a=#d==f
+local d=b('ZRANGEBYLEX',C,j,d,'LIMIT',0,f)a=#d==f
 for d,d in ipairs(d)do
 if c<=0 then
 a=true
@@ -843,8 +854,8 @@ for b in string.gmatch(string.gsub(e,'\001','\001'..g..'|'),'[^\001]+')do
 a=a+1
 c[a]=b end
 h='p'..h
-local b=b('HMGET',Q,unpack(c))for a=1,a do
-if b[a]==h then
+local b=b('HMGET',R,unpack(c))for a=1,a do
+if b[a]and string.byte(b[a])==112 and b[a]<=h then
 l[#l+1]=c[a]end end end
 c=c-a
 j='('..d
@@ -852,10 +863,10 @@ f=string.byte(e)==1 and 4 or 128 end until not a or c<=0
 if not z and not a then
 l[#l+1]=g elseif X>0 then
 r[#r+1]=g
-r[#r+1]='0000000000000000000000000000000000000000000000000'..string.format('%016.0f',R)..string.sub(i.clock or'',66)end end
+r[#r+1]='0000000000000000000000000000000000000000000000000'..string.format('%016.0f',M)..string.sub(i.clock or'',66)end end
 local f,s,g={},{}for a=1,F+1 do
-local b=a<=F and ao[a]local c=b and b.taken>3
-if g and(a>F or c or not aG[a])then
+local b=a<=F and ap[a]local c=b and b.taken>3
+if g and(a>F or c or not aH[a])then
 if a-g>3 then
 f[#f+1]=g
 f[#f+1]=a-1 else
@@ -867,7 +878,7 @@ if b.last==a then
 f[#f+1]=b.first
 f[#f+1]=a end else
 g=g or a end end
-if w and e('HSET',c)and e('ZADD',o)and(not aj or e('ZADD',n))and(not(f[1]and s[1])or e('ZREM',n))and(C or(not x or e('ZREMRANGEBYLEX',B))and(not q[1]or e('ZREM',B))and(not h[1]or e('ZADD',B))and(not l[1]or e('HDEL',Q))and e('HSET',Q))and(not w[1]or H or(e('HDEL',c)and e('ZREM',j)and e('HINCRBY',c)))and(not H or(e('HDEL',c)and e('HDEL',k)and e('ZREM',o)and(e('ZCARD',j)and e('DEL',c)and(not p or e('DEL',p))and(a.persist or(e('PEXPIREAT',c)and e('PEXPIREAT',j)and e('ZREVRANGE',j))))and e('HSET',c)and e('HINCRBY',c)and e('ZADD',y)and e('ZADD',o)and e('ZADD',j)and e('ZREM',n)and e('ZADD',n)and e('ZREM',j)and(not p or(e('ZADD',p)and e('ZREM',p)and e('ZRANGEBYSCORE',p)))))and type(f[1]and t('ZREMRANGEBYLEX',n,'['..S[f[1]],'['..S[f[2]])or t('ZREM',n,unpack(s)))=='number'then
+if w and e('HSET',c)and e('ZADD',o)and(not ak or e('ZADD',n))and(not(f[1]and s[1])or e('ZREM',n))and(B or(not x or e('ZREMRANGEBYLEX',C))and(not q[1]or e('ZREM',C))and(not h[1]or e('ZADD',C))and(not l[1]or e('HDEL',R))and e('HSET',R))and(not w[1]or H or(e('HDEL',c)and e('ZREM',j)and e('HINCRBY',c)))and(not H or(e('HDEL',c)and e('HDEL',k)and e('ZREM',o)and(e('ZCARD',j)and e('DEL',c)and(not p or e('DEL',p))and(a.persist or(e('PEXPIREAT',c)and e('PEXPIREAT',j)and e('ZREVRANGE',j))))and e('HSET',c)and e('HINCRBY',c)and e('ZADD',y)and e('ZADD',o)and e('ZADD',j)and e('ZREM',n)and e('ZADD',n)and e('ZREM',j)and(not p or(e('ZADD',p)and e('ZREM',p)and e('ZRANGEBYSCORE',p)))))and type(f[1]and t('ZREMRANGEBYLEX',n,'['..S[f[1]],'['..S[f[2]])or t('ZREM',n,unpack(s)))=='number'then
 for a=3,#f,2 do
 b('ZREMRANGEBYLEX',n,'['..S[f[a]],'['..S[f[a+1]])end
 if f[1]and s[1]then
@@ -882,25 +893,25 @@ for a=1,#u,1e3 do
 b('HSET',c,unpack(u,a,math.min(#u,a+999)))end
 for a=1,#E,1e3 do
 b('ZADD',o,unpack(E,a,math.min(#E,a+999)))end
-if aj then
-b('ZADD',n,0,aj)end
-if C then
-b('UNLINK',B,Q)else
+if ak then
+b('ZADD',n,0,ak)end
+if B then
+b('UNLINK',C,R)else
 if x then
-b('ZREMRANGEBYLEX',B,'['..x,'['..G)end
+b('ZREMRANGEBYLEX',C,'['..x,'['..G)end
 for a=1,#q,1e3 do
-b('ZREM',B,unpack(q,a,math.min(#q,a+999)))end
+b('ZREM',C,unpack(q,a,math.min(#q,a+999)))end
 for a=1,#h,1e3 do
-b('ZADD',B,unpack(h,a,math.min(#h,a+999)))end
+b('ZADD',C,unpack(h,a,math.min(#h,a+999)))end
 for a=1,#l,1e3 do
-b('HDEL',Q,unpack(l,a,math.min(#l,a+999)))end
+b('HDEL',R,unpack(l,a,math.min(#l,a+999)))end
 for a=1,#r,1e3 do
-b('HSET',Q,unpack(r,a,math.min(#r,a+999)))end end
+b('HSET',R,unpack(r,a,math.min(#r,a+999)))end end
 if H then
 local c,a={},0
 for b=1,F do
-c[af[b]]=b
-a=a+aw[b]end
+c[ag[b]]=b
+a=a+av[b]end
 i.partial,i.old,i.layout={A,X,I,a,c},w,K
 i.tried,i.clock=true,nil else
 if J then
@@ -910,14 +921,14 @@ if a.leaseClock then
 A[#A+1]=d end end end end end else
 local ae=a.scheduled
 if F then
-local T=g..(ae and'|1|'or'|0|')local _,af,C,R='['..T,'['..T..string.format('%016d',d)..'~',b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,al)local B,u,I,K,aa,X,z,D,m,M,N,G,Y,U,ab,ag,S,h,Q,V,ac={},0,0,{},{},{},{},{},0,0,0,string.format('%d',d+F),a.worker and l(a.worker),a.seed,'{\n"lane":"'..P..'","refs":','"'..g..'":"r"','["'..g..'",','2'local J,H,Z,ah=false,false
+local T=g..(ae and'|1|'or'|0|')local _,af,C,R='['..T,'['..T..string.format('%016d',d)..'~',b('ZRANGEBYSCORE',j,'-inf',d,'LIMIT',0,am)local B,u,I,K,aa,X,z,D,m,M,N,G,Y,U,ab,ag,S,h,O,V,ac={},0,0,{},{},{},{},{},0,0,0,string.format('%d',d+F),a.worker and l(a.worker),a.seed,'{\n"lane":"'..Q..'","refs":','"'..g..'":"r"','["'..g..'",','2'local J,H,Z,ah=false,false
 local W=A>1 and math.ceil(A/64)or 1
 local E=b('ZRANGEBYLEX',n,_,af,'LIMIT',0,W)if E[1]and s(E[1],-37)~=64 then
 if A==1 or f(E[1],-42,-38)=='retry'then
 H=true
 local y=E[1]local i=f(y,-36)local m=f(y,-42,-38)~='retry'and t('HMGET',c,'#bin','s:'..i)if m and not m.err then
-h,Q=m[1]or false,true end
-if Q and(not h or h=='2')then
+h,O=m[1]or false,true end
+if O and(not h or h=='2')then
 local A=h and struct.pack('>I4I2I2I2I6',tonumber(f(i,1,8),16),tonumber(f(i,10,13),16),tonumber(f(i,15,18),16),tonumber(f(i,20,23),16),tonumber(f(i,25),16))or's:'..i
 local m,p=h and b('HGET',c,A)or m[2],U
 if m then
@@ -946,12 +957,12 @@ b('ZADD',o,G,z)if R then
 R()end
 v={{u,g,i}}if a.leaseClock then
 v[2]=d end end end end else
-h,Q=b('HGET',c,'#bin')or false,true
+h,O=b('HGET',c,'#bin')or false,true
 W=math.min(256,A)E=nil end end
 while not J and not H do
 E=E or b('ZRANGEBYLEX',n,_,af,'LIMIT',0,W)local j,n=#E,{}if j==0 then
-if not Q then
-h,Q=t('HGET',c,'#bin')or false,true
+if not O then
+h,O=t('HGET',c,'#bin')or false,true
 H=h and h~='2'end
 J=true
 break end
@@ -965,7 +976,7 @@ local i=t('HMGET',c,unpack(n))if i.err then
 H=true
 break end
 if not V then
-V={i[j+2],i[j+3]}H=h~=(i[j+1]or false)h,Q=i[j+1]or false,true
+V={i[j+2],i[j+3]}H=h~=(i[j+1]or false)h,O=i[j+1]or false,true
 if H then
 break end end
 local x={}for h=1,j do
@@ -982,10 +993,10 @@ local o='"body":"'..n..'","order":"'..f(p,#T+1,-39)..'"'local h
 if c and tonumber(E)==j and f(i,c,c+#o-1)==o then
 c=c+#o
 local a=t==33 and tonumber((w(i,'^,"latest":(%d+),',c)))h=(t==126 or a and a<=d)and r(i,',\t"ref":',c,true)end
-c=h and r(i,',\t"ex":',h+2,true)h=c and r(i,',\n"groups":',c+2,true)local E,c,H,Q,o=h and f(i,c+2,h-1)if E then
+c=h and r(i,',\t"ex":',h+2,true)h=c and r(i,',\n"groups":',c+2,true)local E,c,H,O,o=h and f(i,c+2,h-1)if E then
 c,H=w(E,'^"ex":(%w+),"at":(%w+),')end
 if c and(c=='false'or tonumber(c)>d)and(H=='false')~=ae then
-Q,o=r(i,ag,h+11,true)end
+O,o=r(i,ag,h+11,true)end
 if o then
 local a=tonumber(F)if u>0 and a>67108864-I then
 J=true
@@ -1004,7 +1015,7 @@ B[c]={'{'..E..','..a..'}',false,false,b,t==33 and f(i,v+1,x-1)}K[#K+1]=n
 aa[#K]=c
 D[#D+1]=G
 D[#D+1]=g..':'..n elseif r(i,ag,x,true)or s(i,x+1)==34 then
-local F,c=A-u,q(f(i,x))local h=c.bin and c.seq and c.lane==P and c.groups and c.groups[g]if h and c.bytes and(not c.ex or c.ex>d)and(t==126 or c.latest and c.latest<=d)and not c.fair and not(c.separate or c.expired or c.patch or c.clock or c.ttl or c.map or c.times)then
+local F,c=A-u,q(f(i,x))local h=c.bin and c.seq and c.lane==Q and c.groups and c.groups[g]if h and c.bytes and(not c.ex or c.ex>d)and(t==126 or c.latest and c.latest<=d)and not c.fair and not(c.separate or c.expired or c.patch or c.clock or c.ttl or c.map or c.times)then
 local r,E=tonumber(G),not c.sparse and j<=F
 if E then
 h=h=='r'and(c.fair and g..'|2|'..c.fair.k..'\001'..c.order..':'..string.format('%d',c.fair.c*(j-0))..'x'..(j-0)..':'..n or g..(c.at and'|1|'or'|0|')..c.order..':'..n)==p and{root=y,due=r,worker=a.worker}or nil
@@ -1051,12 +1062,12 @@ for a=1,#c.singles,48 do
 b[#b+1]={first=s(c.singles,a)-47,n=1,root=f(c.singles,a+1,a+34),due=tonumber(f(c.singles,a+35,a+47)),worker=c.owner}end
 c.singles=nil
 c.owner=nil end
-local function b(a,b)return a<=32 and O(ak(-1,a-1),ad(-1,32-math.min(b,32)))or 0,b>32 and O(ak(-1,math.max(a-32,1)-1),ad(-1,64-b))or 0 end
+local function b(a,b)return a<=32 and P(al(-1,a-1),ad(-1,32-math.min(b,32)))or 0,b>32 and P(al(-1,math.max(a-32,1)-1),ad(-1,64-b))or 0 end
 local f=h.parts
 local e=#f
 for a=1,e do
 local a=f[a]if a.due then
-local b,c=b(a.first,a.first+a.n-1)if O(h.lo or 0,b)~=0 or O(h.hi or 0,c)~=0 then
+local b,c=b(a.first,a.first+a.n-1)if P(h.lo or 0,b)~=0 or P(h.hi or 0,c)~=0 then
 h=nil
 break end
 q=q+a.n
@@ -1070,7 +1081,7 @@ f[e+1]={first=o+1,n=d-o,due=r,root=y,worker=a.worker}q=q+d-o end
 local A,r,F,G=h and{bin=true,kind=c.kind,fair=c.fair,at=c.at,ex=c.ex,root=y,due=r,enc=c.enc}if h and o then
 A.first,A.count=o+1,d-o end
 if h and o and d-o<j then
-r=P..(c.at and'|1|'or'|0|')..'r'..(a.shardIndex or 0)..n..c.seq
+r=Q..(c.at and'|1|'or'|0|')..'r'..(a.shardIndex or 0)..n..c.seq
 A.frame=r
 if(a.cache or c.reader)and e('HEXISTS',k)then
 F=b('HEXISTS',k,n)==1
@@ -1179,7 +1190,7 @@ B[aa[a]][2]=b[a]else
 f=true end end end
 if v then elseif f or u==0 and H then
 i.page=not f and not C[1]and A==1 and E
-if Q then
+if O then
 i.layout=h end
 i.old,i.tried=C,not f else
 if C[1]and not H then
@@ -1345,7 +1356,7 @@ local b=math.max(c,tonumber(string.sub(b or'',-16))or 0)a={clock=c,start=b,next=
 local b=f(k,#d+2)if i then
 c=f(i,2)z[#z+1]=d..'}'..c..b
 c=tonumber(c)end
-local f=a.clock+4e3*Z[e]j=math.min(a.start,f)if c and c>=j then
+local f=a.clock+4e3*Z[e]j=math.min(a.start,f)if c and c>a.clock and c>=j then
 j=c else
 a.next=math.max(a.next,math.min(a.next+Z[e],f))end
 local a=string.format('%016d',j)h[#h+1]='0'h[#h+1]=d..'|'..a..b
@@ -1477,7 +1488,7 @@ a=f(c,2)C=g..'}'..a..y
 a=tonumber(a)end
 local c=tonumber(b[2])or 1e12
 local e=math.max(c,tonumber(string.sub(b[2]or'',-16))or 0)local b,f=e,c+4e3*u
-d=math.min(e,f)if a and a>=d then
+d=math.min(e,f)if a and a>c and a>=d then
 d=a else
 b=math.max(b,math.min(b+u,f))end
 r=string.format('%016d',d)E='0000000000000000000000000000000000000000000000000'..string.format('%016d',c)..'.00000'..string.format('%016d',b)end end
@@ -1644,30 +1655,30 @@ if B then
 N[d]=B
 N[a]=m..':'..c end end end end
 local l,q,g={},{},{}if h and v==nil and u>0 then
-local i,k,d,c,o,n=t('HMGET',P,unpack(Q)),{}local a=-1
-for e=1,i.err and 0 or u do
-local j=i[e]if not j or s(j)==112 then
-local p,h,i=T[e]if(U[e]or m)~=d then
-d=U[e]or m
-c=k[d]if not c then
-local a=b('HGET',P,d)local b=tonumber(a)or 1e12
-local a=math.max(b,tonumber(string.sub(a or'',-16))or 0)c={clock=b,start=a,next=a}k[d]=c end end
+local d,k,i,a,o,n=t('HMGET',P,unpack(Q)),{}local c=-1
+for e=1,d.err and 0 or u do
+local j=d[e]if not j or s(j)==112 then
+local p,d,h=T[e]if(U[e]or m)~=i then
+i=U[e]or m
+a=k[i]if not a then
+local b=b('HGET',P,i)local c=tonumber(b)or 1e12
+local b=math.max(c,tonumber(string.sub(b or'',-16))or 0)a={clock=c,start=b,next=b}k[i]=a end end
 if j then
-h=f(j,2)q[#q+1]=d..'}'..h..p
-h=tonumber(h)end
-local b=c.clock+4e3*R[e]i=math.min(c.start,b)if h and h>=i then
-i=h else
-c.next=math.max(c.next,math.min(c.next+R[e],b))end
-if i~=o then
-o,n=i,string.format('%016d',i)end
-a=a+2
-l[a]='0'l[a+1]=d..'|'..n..p
-g[a]=Q[e]g[a+1]=n end end
-for c,b in pairs(k)do
-a=a+2
-g[a]=c
-g[a+1]='0000000000000000000000000000000000000000000000000'..string.format('%016d',b.clock)..'.00000'..string.format('%016d',b.next)end
-if i.err or(l[1]and not(e('HSET',P)and e('ZADD',O)and e('ZREM',O)))then
+d=f(j,2)q[#q+1]=i..'}'..d..p
+d=tonumber(d)end
+local b=a.clock+4e3*R[e]h=math.min(a.start,b)if d and d>a.clock and d>=h then
+h=d else
+a.next=math.max(a.next,math.min(a.next+R[e],b))end
+if h~=o then
+o,n=h,string.format('%016d',h)end
+c=c+2
+l[c]='0'l[c+1]=i..'|'..n..p
+g[c]=Q[e]g[c+1]=n end end
+for b,a in pairs(k)do
+c=c+2
+g[c]=b
+g[c+1]='0000000000000000000000000000000000000000000000000'..string.format('%016d',a.clock)..'.00000'..string.format('%016d',a.next)end
+if d.err or(l[1]and not(e('HSET',P)and e('ZADD',O)and e('ZREM',O)))then
 h=nil end end
 if v==nil and h and z==0 then
 v=E elseif v==nil and h and e('HSET',c)and e('HSET',k)and(not a.ttl or e('ZADD',o))and(G>0 or(e('PERSIST',c)and e('PERSIST',j)))then
@@ -3412,7 +3423,7 @@ a=tonumber(a)end
 local b
 if i>0 then
 b=(a and not h and a or math.max(a or 0,c.clock))-1e3*i else
-local d=c.clock+4e3*n[e]b=math.min(c.start,d)if a and a>=b then
+local d=c.clock+4e3*n[e]b=math.min(c.start,d)if a and a>c.clock and a>=b then
 b=a else
 c.next=math.max(c.next,math.min(c.next+n[e],d))end end
 if b~=o then
@@ -6367,7 +6378,7 @@ d=d+1
 g[d]=a end
 e='p'..e
 local b=b('HMGET',h,unpack(g))for a=1,d do
-if b[a]==e then
+if b[a]and string.byte(b[a])==112 and b[a]<=e then
 c[#c+1]=g[a]end end end end
 b('ZREM',d,unpack(e))i.bulk('HDEL',h,c)end end
 return{}end
@@ -6738,48 +6749,48 @@ local g,h=math.min(256,math.max(16,a.limit))if not X then
 h=select(2,J(g))end
 local j,S=ay(p,x)if not j or a.limit==0 then
 return{}end
-local A=a.fair and e..'|3|'or G(e,a.scheduled)local F,J='['..A,'['..A..N(d)..'~'if h then
+local A=a.fair and e..'|3|'or G(e,a.scheduled)local F,G='['..A,'['..A..N(d)..'~'if h then
 O(g,{A})end
 local x=X
 if not x and a.limit==1 and a.layout and not a.fair then
-x=b('ZRANGEBYLEX',n,F,J,'LIMIT',0,1)if#x==0 then
+x=b('ZRANGEBYLEX',n,F,G,'LIMIT',0,1)if#x==0 then
 return{}end end
 local j=am or W(a.lane,ad(p,a.limit))if j==0 then
-if I and(x or b('ZRANGEBYLEX',n,F,J,'LIMIT',0,1)[1]or(a.fair and b('ZRANGEBYLEX',n,'['..e..'|2|','('..A,'LIMIT',0,1)[1]))then
+if I and(x or b('ZRANGEBYLEX',n,F,G,'LIMIT',0,1)[1]or(a.fair and b('ZRANGEBYLEX',n,'['..e..'|2|','('..A,'LIMIT',0,1)[1]))then
 return ar()end
 return{}end
 local h,g,m={},0,0
 if i.partial then
 h,g,m=unpack(i.partial)end
-local y,I,E,M=a.seed
-local function G()if g==0 then
+local y,J,E,M=a.seed
+local function I()if g==0 then
 return y end
 if not E then
-I,E,M=string.sub(y,1,2),tonumber(string.sub(y,3,8),16),string.sub(y,9)end
-return string.format('%s%06x%s',I,(E+g*10368889)%16777216,M)end
+J,E,M=string.sub(y,1,2),tonumber(string.sub(y,3,8),16),string.sub(y,9)end
+return string.format('%s%06x%s',J,(E+g*10368889)%16777216,M)end
 local E,N
-local y,I,M=false,0,1
+local y,J,M=false,0,1
 local function V(f,e,d,c)if e and not a.decode then
 N=true
 return nil end
 local a=y and y[f]if not a then
-local e=d and math.min(#d,c+M-1,c+math.floor((C-m)/math.max(1,I))-1)if e and e>c then
+local e=d and math.min(#d,c+M-1,c+math.floor((C-m)/math.max(1,J))-1)if e and e>c then
 local b=b('HMGET',k,unpack(d,c,e))y=y or{}for a=c,e do
 y[d[a]]=b[a-c+1]end
 a=y[f]else
 a=b('HGET',k,f)end
 M=math.min(4,2*M)end
-I=math.max(I,a and#a or 0)if not a then
+J=math.max(J,a and#a or 0)if not a then
 E=true
 return nil end
 if j>1 then
 m=m+R(a,e)if m>C and g>0 then
 return nil end end
 return a end
-local I,M
-local function O(c,b)if not I then
-I=W(a.lane,ad(p,999999999))end
-if b+c<=I then
+local J,M
+local function O(c,b)if not J then
+J=W(a.lane,ad(p,999999999))end
+if b+c<=J then
 return true end
 local e=true
 local function f(a)if not a.capacity then
@@ -6793,7 +6804,7 @@ e=false end end
 local d,a,g=f(p),ab(a.lane)for a=1,#a do
 d=f(q(g[a]))and d end
 if d then
-I=b+c
+J=b+c
 return true end
 if b==0 and e then
 M=c end
@@ -6804,12 +6815,12 @@ return true end
 local a=tonumber(string.match(b,'#(%d+)#'))if not O(a,g+k)then
 return false end
 k=k+a-1
-j=math.min(j,math.max(g+1,I-k))return true end
+j=math.min(j,math.max(g+1,J-k))return true end
 local function ah(k,r)local j,i=v(e,k),w(k)local f=b('HGET',c,i)if r and f and string.byte(f,44)==33 then
 local a=q(string.sub(f,45))if a[6]and a[1]==e and(not a[4]or a[4]>d)then
 local b=V(k,a[5])if not b or not y(a[2])then
 return false end
-h[#h+1]=aV(j,k,r,i,f,a,G(),d+p.ackTimeoutMs,b)g=g+1
+h[#h+1]=aV(j,k,r,i,f,a,I(),d+p.ackTimeoutMs,b)g=g+1
 return end end
 local f,i=P(j,k,f)if f and f.state=='r'and not aD(j,f,i,p)then
 local m=not L[i.body]and V(i.body,i.enc)if m==nil or not y(i.kind)then
@@ -6817,7 +6828,7 @@ return false end
 b('ZREM',n,a.fair and r or f.key)f.key=nil
 f.state='i'f.attempt=f.attempt+1
 f.worker=a.worker
-f.receipt=G()f.due=d+p.ackTimeoutMs
+f.receipt=I()f.due=d+p.ackTimeoutMs
 if f~=i and f.attempt==1 and not i.pos and not i.parent and not f.joint then
 h[#h+1]=aU(j,k,e,i,f.receipt,f.due,m)else
 local a=l(f)b('HSET',c,aM(j,f),a,'t:'..f.receipt,j)if f==i and not i.pos then
@@ -6826,7 +6837,7 @@ Q(h,f,i,m)end
 b('ZADD',o,f.due,j)end
 g=g+1 end end
 if a.fair then
-return(function()local x,W,f,Q,k=f(1),f(2),string.sub,string.find,i.moved or b('ZRANGEBYLEX',n,F,J,'LIMIT',0,math.max(256,2*j))if#k>0 then
+return(function()local x,W,f,Q,k=f(1),f(2),string.sub,string.find,i.moved or b('ZRANGEBYLEX',n,F,G,'LIMIT',0,math.max(256,2*j))if#k>0 then
 local a,l,m,d={},{},{},{}for f=1,#k,256 do
 local g,h=math.min(#k,f+255),{}for b=f,g do
 local a=k[b]h[b-f+1]=string.byte(a,-37)==64 and'P:'..string.sub(a,-37)or w(string.sub(a,-36))end
@@ -6860,11 +6871,11 @@ if string.byte(n,18)==114 then
 m[c]=(m[c]or 0)+tonumber(b)end
 d[#d+1]='0'd[#d+1]=i.fairEntry(e,b,g,n,k)end end end
 i.bulk('ZREM',n,k)i.bulk('ZADD',n,d)i.join(a,l,m)i.clock=nil end
-i.clock=i.clock or b('HGET',W,e)local H,X,q,t,Y,B,J,Z,y,K,_=tonumber(i.clock)or 1e12,math.min(j,256)+1,{},1,true,nil,nil,nil,0,1,false
+i.clock=i.clock or b('HGET',W,e)local B,X,q,t,Y,F,H,Z,y,K,_=tonumber(i.clock)or 1e12,math.min(j,256)+1,{},1,true,nil,nil,nil,0,1,false
 local function ai()if t>#q and Y then
 q=b('ZRANGEBYLEX',x,#q>0 and'('..q[#q]or'['..e..'|','('..e..'}','LIMIT',0,X)t,Y,y=1,#q==X,0 end
 return q[t]end
-local F,k,A,P,aa={},{},0,0
+local G,k,A,P,aa={},{},0,0
 if i.partial then
 P,A,aa=i.partial[2],i.partial[4],i.partial[5]end
 local ab,R=0,false
@@ -6915,7 +6926,7 @@ while#r<128 and U>0 do
 local c
 while true do
 if ab>=1e3 and not R then
-local a,d,g,c={},{},'['..e..'|2|',{}for a,a in ipairs(F)do
+local a,d,g,c={},{},'['..e..'|2|',{}for a,a in ipairs(G)do
 d[a.key]=true end
 while#a<X do
 local b=b('ZRANGEBYLEX',n,g,'('..e..'|3|','LIMIT',0,1)[1]if not b then
@@ -6941,27 +6952,27 @@ if t>y and K>1 then
 while a<t+K-1 and q[a+1]and f(q[a+1],#e+2,#e+17)==h do
 a=a+1 end end
 if a>t then
-local g,c=2*(a-t+1),e..'|2|'B=b('ZRANGEBYLEX',n,'['..c..f(q[t],#e+18)..'\001','('..c..f(q[a],#e+18)..'\002','LIMIT',0,g)J,Z,y,_={},{},a,false
+local g,c=2*(a-t+1),e..'|2|'F=b('ZRANGEBYLEX',n,'['..c..f(q[t],#e+18)..'\001','('..c..f(q[a],#e+18)..'\002','LIMIT',0,g)H,Z,y,_={},{},a,false
 local d
-for a=1,#B do
-local b=f(B[a],#c+1,Q(B[a],'\001',1,true)-1)if b==d then
+for a=1,#F do
+local b=f(F[a],#c+1,Q(F[a],'\001',1,true)-1)if b==d then
 Z[b]=a else
-J[b]=a
+H[b]=a
 d=b end end
-if#B==g then
-while y>=t and not J[f(q[y],#e+18)]do
+if#F==g then
+while y>=t and not H[f(q[y],#e+18)]do
 y=y-1 end
 _=d end
 K=y==a and math.min(256,4*K)or 1 end
 local b,a=f(d,#e+18)local e=t>y
 if e or b==_ then
-a={member=d,key=b,tag=g,start=g,list=B,i=0,to=0,entry=false,turn=false,unused=0,kept=false,last=false,want=math.min(256,math.ceil(j/#q)+1)}else
-a={member=d,key=b,tag=g,start=g,list=B,i=0,to=0,entry=false}end
-if not e and J[b]then
-a.i,a.to=J[b]-1,Z[b]or J[b]end
+a={member=d,key=b,tag=g,start=g,list=F,i=0,to=0,entry=false,turn=false,unused=0,kept=false,last=false,want=math.min(256,math.ceil(j/#q)+1)}else
+a={member=d,key=b,tag=g,start=g,list=F,i=0,to=0,entry=false}end
+if not e and H[b]then
+a.i,a.to=H[b]-1,Z[b]or H[b]end
 if not e and a.want then
-a.last=B[a.to]end
-F[#F+1]=a
+a.last=F[a.to]end
+G[#G+1]=a
 t=t+1
 if aj(a)then
 if e then
@@ -6978,7 +6989,7 @@ local o,t=c.entry,#e+#c.key+5
 local q=Q(o,':',t+17,true)local d,k
 if string.byte(o,-37)==64 then
 d,k=string.match(o,'^(%d+)x(%d+)',q+1)d,k=tonumber(d),tonumber(k)local f=k>U or(a.maxCost and l+d>a.maxCost)if not f and(p.capacity or#D>0)then
-O(0,l)f=l+d>I end
+O(0,l)f=l+d>J end
 if f then
 if#r==0 then
 L=not(function()local k=c.entry
@@ -6997,14 +7008,14 @@ return false end
 if not a.decode then
 N=true
 return false end
-local a=l.claimSparse(d,e,p,string.sub(G(),1,14)..'8'..string.sub(G(),16,34),h,f)if not a then
+local a=l.claimSparse(d,e,p,string.sub(I(),1,14)..'8'..string.sub(I(),16,34),h,f)if not a then
 E=true
 return false end
 local e=d.groups[e]if a>0 then
 b=am(d,e.last-a,a)g=g+a
 A=A+b
 m=m+d.bytes
-H=math.max(H,c.tag)c.tag=c.tag+1e3*b end
+B=math.max(B,c.tag)c.tag=c.tag+1e3*b end
 if e.key then
 c.entry=e.key
 return a==0 and e.key~=k end
@@ -7036,9 +7047,9 @@ c.turn=P end
 ac(c)end
 if T and#r==0 then
 L=true end
-local j,t,B={},{},{}local w,O
+local j,t,D={},{},{}local w,O
 local k=#r>0 and b('HMGET',c,unpack(af))for c,o in ipairs(r)do
-local D,F,i,I=z[c],ad[c],k[c],ag[c]local P,q,k=g,false,F
+local F,G,i,H=z[c],ad[c],k[c],ag[c]local P,q,k=g,false,G
 local l,J
 if i and string.byte(i,44)==33 then
 l,J=Q(i,ae[c],45,true)end
@@ -7051,7 +7062,7 @@ if S[c]then
 if not a.decode then
 N=true
 k,q=0,true else
-local l,r,j=G(),f(o,-37),S[c]local l=f(l,1,14)..'8'..f(l,16,34)local f,v,t
+local l,r,j=I(),f(o,-37),S[c]local l=f(l,1,14)..'8'..f(l,16,34)local f,v,t
 if i then
 f,v,t=aC(i,o,r,e,p,#h+1,C-m,j,x,l,ae[c])end
 if f then
@@ -7074,8 +7085,8 @@ g=g+a
 m=m+c.bytes else
 E=true
 k,q=0,true end end end end elseif y and(y=='false'or tonumber(y)>d)then
-local b=V(I,K=='true',ag,c)if b then
-local d,e,a=v(e,I),G(),#i-J>2 and f(i,J+20)or']'local i,a,k,l=f(i,1,l-3)..',false,"'..e..at..a,#t,#B,#j+1
+local b=V(H,K=='true',ag,c)if b then
+local d,e,a=v(e,H),I(),#i-J>2 and f(i,J+20)or']'local i,a,k,l=f(i,1,l-3)..',false,"'..e..at..a,#t,#D,#j+1
 if M and M[c]and O==c-1 then
 w=w or{}w[l]=true end
 j[l]=o
@@ -7083,11 +7094,11 @@ O=c
 t[a+1]=af[c]t[a+2]=i
 t[a+3]='t:'..e
 t[a+4]=d
-B[k+1]=an
-B[k+2]=d
-h[#h+1]={f(i,45),b,I}g=g+1 else
+D[k+1]=an
+D[k+2]=d
+h[#h+1]={f(i,45),b,H}g=g+1 else
 q=true end else
-q=ah(I,o)==false end
+q=ah(H,o)==false end
 if q then
 L=true
 for a=c,#r do
@@ -7095,11 +7106,11 @@ z[a].unused=(z[a].unused or 0)+ad[a]z[a].kept=true end
 break end
 if g>P then
 A=A+k
-H=math.max(H,ap[c])if k~=F then
-D.unused=(D.unused or 0)+F-k end else
+B=math.max(B,ap[c])if k~=G then
+F.unused=(F.unused or 0)+G-k end else
 if not S[c]then
 j[#j+1]=o end
-D.unused=(D.unused or 0)+F end end
+F.unused=(F.unused or 0)+G end end
 if x then
 a5(x)end
 if w and redis.acl_check_cmd('ZREMRANGEBYLEX',n,'-','+')then
@@ -7112,39 +7123,42 @@ for a=c,a-1 do
 d[#d+1]=j[a]end end
 c=a end end
 j=d end
-i.bulk('ZREM',n,j)i.bulk('HSET',c,t)i.bulk('ZADD',o,B)if T and g>au then
+i.bulk('ZREM',n,j)i.bulk('HSET',c,t)i.bulk('ZADD',o,D)if T and g>au then
 L=true end end
-local j=R or ai()for a,a in ipairs(F)do
+local j=R or ai()for a,a in ipairs(G)do
 j=j or a.entry or a.kept end
 local f,a,c,d,k={},{},{},{},0
 local l,n,m
-for i,b in ipairs(F)do
+for i,b in ipairs(G)do
 local g,h=b.tag-1e3*(b.unused or 0),b.entry or b.kept
 if not h or g~=b.start then
 if k==i-1 and not R then
 k=i else
 f[#f+1]=b.member end
-if h or(j and g>H)then
+if h or(j and g>B)then
 if g~=n then
 n,m=g,z(g)end
 c[#c+1]=e..'|'..b.key
 c[#c+1]=(h and''or'p')..m
 if h then
 a[#a+1]='0'a[#a+1]=e..'|'..m..b.key else
-l=l or{}local a=l[m]or{}l[m]=a
+l=l or{}local a
+local c,c=math.frexp(g-B)a=l[c]if not a then
+a={tag=g,value=m}l[c]=a elseif a.tag<g then
+a.tag,a.value=g,m end
 a[#a+1]=b.key end else
 d[#d+1]=e..'|'..b.key end end end
 local m,n
 if k>3 and redis.acl_check_cmd('ZREMRANGEBYLEX',x,'-','+')then
-m,n=F[1].member,F[k].member else
+m,n=G[1].member,G[k].member else
 for a=1,k do
-f[#f+1]=F[a].member end end
+f[#f+1]=G[a].member end end
 local k=W
 local o=not j and redis.acl_check_cmd('UNLINK',x,k)and not b('ZRANGEBYLEX',x,'-','('..e..'|','LIMIT',0,1)[1]and not b('ZRANGEBYLEX',x,'['..e..'~','+','LIMIT',0,1)[1]if not o then
-for d,b in pairs(l or{})do
+for b,b in pairs(l or{})do
 for c=1,#b,128 do
-local f=table.concat(b,'\001',c,math.min(#b,c+127))a[#a+1]='0'a[#a+1]=e..'}'..d..(#b>c and'\001'or'')..f end end
-local h,m,n,l,a=j and 128 or 1e3,'['..e..'}','('..e..(j and'}'..string.format('%016.0f',H+1)or'~'),4
+local c=table.concat(b,'\001',c,math.min(#b,c+127))a[#a+1]='0'a[#a+1]=e..'}'..b.value..(#b>1 and'\001'or'')..c end end
+local h,m,n,l,a=j and 128 or 1e3,'['..e..'}','('..e..(j and'}'..string.format('%016.0f',B+1)or'~'),4
 repeat
 local c=b('ZRANGEBYLEX',x,m,n,'LIMIT',0,l)a=#c==l
 for c,c in ipairs(c)do
@@ -7161,7 +7175,7 @@ a=a+1
 c[a]=b end
 g='p'..g
 local b=b('HMGET',k,unpack(c))for a=1,a do
-if b[a]==g then
+if b[a]and string.byte(b[a])==112 and b[a]<=g then
 d[#d+1]=c[a]end end end
 h=h-a
 m='('..c
@@ -7169,7 +7183,7 @@ l=string.byte(f)==1 and 4 or 128 end until not a or h<=0
 if not j and not a then
 d[#d+1]=e elseif g>0 then
 c[#c+1]=e
-c[#c+1]='0000000000000000000000000000000000000000000000000'..string.format('%016.0f',H)..string.sub(i.clock or'',66)end end
+c[#c+1]='0000000000000000000000000000000000000000000000000'..string.format('%016.0f',B)..string.sub(i.clock or'',66)end end
 if o then
 b('UNLINK',x,k)else
 if m then
@@ -7194,7 +7208,7 @@ local k=q==0 and math.ceil(j/64)or(q==2 and g==0)and 64 or j-g
 local t=q==1 and g>0 and g>=16*#h and k>=16
 if t then
 k=math.ceil(k*#h/g)+1 end
-local f,i=false,x or b('ZRANGEBYLEX',n,F,J,'LIMIT',0,k)x=nil
+local f,i=false,x or b('ZRANGEBYLEX',n,F,G,'LIMIT',0,k)x=nil
 if not a.decode then
 local c=j-g
 for b,h in ipairs(i)do
@@ -7224,7 +7238,7 @@ if g>=j then
 break end
 if string.sub(i,-37,-37)=='@'then
 local q=string.sub(i,-37)local c=al or n and n[k]or b('HGET',c,'P:'..q)al=nil
-local b=G()local n=string.sub(b,1,14)..'8'..string.sub(b,16,34)local b,k,r
+local b=I()local n=string.sub(b,1,14)..'8'..string.sub(b,16,34)local b,k,r
 if c and a.decode and not B then
 b,k,r=aC(c,i,q,e,p,#h+1,C-m,j-g,l,n)end
 if b==false then

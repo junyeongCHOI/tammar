@@ -3,7 +3,8 @@
 // scheduled and returned events until a fair claim moves them into those queues.
 // A frame holds events of one customer: gid|2|key\1due:order:costxcount:@id. It takes its turn as a whole.
 // The ring keeps one tag per customer with work: the cost served so far, times TURN. The lowest tag goes next.
-// gid|tag+key has work. gid}tag+key and gid}tag+\1key\1key... are drained customers that keep their tags.
+// gid|tag+key has work. gid}tag+key is a drained customer that keeps its tag. gid}tag+\1key\1key... are several, each
+// with a tag of at most this one in the hash table.
 // Before a clock, to keep the tags in a hash table. Valkey would scan up to 512 values of at most 64 bytes for each customer.
 const CLOCK_ZEROS = '0'.repeat(49);
 /** How far a cost of 1 moves a customer that is served. A customer that joins moves the next one to join by its cost alone. */
@@ -20,10 +21,10 @@ export const clockValue = (clock: string, next: string) => `'${CLOCK_ZEROS}'..${
 export const readClock = (clock: string, next: string, saved: string) =>
   `local ${clock}=tonumber(${saved}) or 1000000000000 local ${next}=math.max(${clock},tonumber(string.sub(${saved} or '',-16)) or 0)`;
 /** Set tag for one of the customers that join together at start, and move next for those that join later.
- * A drained customer keeps a higher tag of its own. */
+ * A drained customer keeps a higher tag of its own until the clock passes it. */
 export const joinRing = (clock: string, start: string, next: string, cost: string, own: string) =>
   `local limit=${clock}+${TURNS_BEHIND * TURN}*${cost} tag=math.min(${start},limit)
-  if ${own} and ${own}>=tag then tag=${own} else ${next}=math.max(${next},math.min(${next}+${cost},limit)) end`;
+  if ${own} and ${own}>${clock} and ${own}>=tag then tag=${own} else ${next}=math.max(${next},math.min(${next}+${cost},limit)) end`;
 
 /** Send any number of arguments. */
 export const bulk = (command: string, key: string, args: string) =>
@@ -132,7 +133,7 @@ end
 end
 `;
 
-/** Add the customers of the drained ring member to names, if they still have its tag. count is how many it lists. */
+/** Add the customers of the drained ring member to names, if they have no higher tag by now. count is how many it lists. */
 const parked = (names: string, tags: string) => String.raw`
     local tag,keys,count=string.sub(member,#gid+2,#gid+17),string.sub(member,#gid+18),1
     if string.byte(keys)~=1 then ${names}[#${names}+1]=gid..'|'..keys
@@ -143,23 +144,30 @@ const parked = (names: string, tags: string) => String.raw`
         tag='p'..tag
         local old=call('HMGET',${tags},unpack(found))
         for i=1,count do
-            if old[i]==tag then ${names}[#${names}+1]=found[i] end
+            if old[i] and string.byte(old[i])==112 and old[i]<=tag then ${names}[#${names}+1]=found[i] end
         end
     end
 `;
 
-// Plan the ring after a claim. The members from low to high leave it, like drops. The drained customers, by tag, keep
-// their tags until the clock passes them. With no work left in any subscription, the tags and the ring vanish at once.
+/** Set group to that of the drained customers whose tags are about as far from the clock. */
+export const groupOf = (tag: string) => `local _,far=math.frexp(${tag}-clock)
+  group=drained[far]
+  if not group then group={tag=${tag},value=value} drained[far]=group
+  elseif group.tag<${tag} then group.tag,group.value=${tag},value end`;
+
+// Plan the ring after a claim. The members from low to high leave it, like drops. The drained customers keep their tags
+// until the clock passes them, in groups that it passes at about the same time. With no work left in any subscription,
+// the tags and the ring vanish at once.
 export const ringPlan = String.raw`
 local vanish=not busy and redis.acl_check_cmd('UNLINK',ring,tagKeys)
     and not call('ZRANGEBYLEX',ring,'-','('..gid..'|','LIMIT',0,1)[1]
     and not call('ZRANGEBYLEX',ring,'['..gid..'~','+','LIMIT',0,1)[1]
 if not vanish then
-    -- Up to 128 customers with one tag share a member.
-    for value,group in pairs(drained or {}) do
+    -- Up to 128 customers share a member with the highest of their tags.
+    for _,group in pairs(drained or {}) do
         for i=1,#group,128 do
             local keys=table.concat(group,'\001',i,math.min(#group,i+127))
-            adds[#adds+1]='0'; adds[#adds+1]=gid..'}'..value..(#group>i and '\001' or '')..keys
+            adds[#adds+1]='0'; adds[#adds+1]=gid..'}'..group.value..(#group>1 and '\001' or '')..keys
         end
     end
     local budget,from,till=busy and 128 or 1000,'['..gid..'}','('..gid..(busy and '}'..string.format('%016.0f',clock+1) or '~')
@@ -620,8 +628,8 @@ if p.fair then
                 if active then adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..c.key
                 else
                     drained=drained or {}
-                    local group=drained[value] or {}
-                    drained[value]=group
+                    local group
+                    ${groupOf('tag')}
                     group[#group+1]=c.key
                 end
             else forget[#forget+1]=gid..'|'..c.key end

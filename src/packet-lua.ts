@@ -133,7 +133,12 @@ local function addFair(batch,serial,keys)
             batch.groups=x.groups
             batch.initial=rawIds and x.initial
             if not x[4] then
-                for _,gid in ipairs(dest) do eventState.fair.note(gid,x[2]) end
+                local cost=x[3]
+                if type(cost)=='table' then
+                    cost=0
+                    for j=1,frame[2] do cost=cost+x[3][j] end
+                else cost=cost*frame[2] end
+                for _,gid in ipairs(dest) do eventState.fair.note(gid,x[2],cost) end
             end
             local _,expiry=newPacket(dest,order(),frame,i,first,keys,batch)
             local delta=(frame[2]-1)*#dest

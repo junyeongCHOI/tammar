@@ -2,10 +2,28 @@
 // Ready entries: gid|2|key\1due:order:cost:id is a customer's own queue. gid|3|due:order:id holds
 // scheduled and returned events until a fair claim moves them into those queues.
 // A frame holds events of one customer: gid|2|key\1due:order:costxcount:@id. It takes its turn as a whole.
-// The ring keeps one tag per customer with work: the cost served so far. The lowest tag goes next.
+// The ring keeps one tag per customer with work: the cost served so far, times TURN. The lowest tag goes next.
 // gid|tag+key has work. gid}tag+key and gid}tag+\1key\1key... are drained customers that keep their tags.
 // Before a clock, to keep the tags in a hash table. Valkey would scan up to 512 values of at most 64 bytes for each customer.
-export const CLOCK_ZEROS = '0'.repeat(49);
+const CLOCK_ZEROS = '0'.repeat(49);
+/** How far a cost of 1 moves a customer that is served. A customer that joins moves the next one to join by its cost alone. */
+export const TURN = 1000;
+/** How many of its own turns a customer that joins can be behind the clock. Without a bound, new customers could wait forever
+ * while thousands that always have work are served. */
+const TURNS_BEHIND = 4;
+
+// The clock of a subscription is the highest tag served. Its fraction is the tag for the next customer to join, too small
+// to change the number, so versions that know the clock alone read it right, and forget both together.
+/** The value of a clock from two texts of 16 digits. */
+export const clockValue = (clock: string, next: string) => `'${CLOCK_ZEROS}'..${clock}..'.00000'..${next}`;
+/** Declare the clock and the tag for the next customer to join. */
+export const readClock = (clock: string, next: string, saved: string) =>
+  `local ${clock}=tonumber(${saved}) or 1000000000000 local ${next}=math.max(${clock},tonumber(string.sub(${saved} or '',-16)) or 0)`;
+/** Set tag for one of the customers that join together at start, and move next for those that join later.
+ * A drained customer keeps a higher tag of its own. */
+export const joinRing = (clock: string, start: string, next: string, cost: string, own: string) =>
+  `local limit=${clock}+${TURNS_BEHIND * TURN}*${cost} tag=math.min(${start},limit)
+  if ${own} and ${own}>=tag then tag=${own} else ${next}=math.max(${next},math.min(${next}+${cost},limit)) end`;
 
 /** Send any number of arguments. */
 export const bulk = (command: string, key: string, args: string) =>
@@ -59,8 +77,9 @@ function eventState.currentEntry(f,gid)
     return f.at and not call('ZSCORE',R,entry) and eventState.frameEntry(f,gid,0) or entry
 end
 if p.fair then
--- Give each listed customer a place in the ring. Returned work lowers its tag by the unused cost.
-function eventState.join(names,refunds)
+-- Give each listed customer a place in the ring, behind those that joined before. costs has its first turn.
+-- Returned work instead lowers the tag by the unused cost.
+function eventState.join(names,costs,refunds)
     local ring,tags=idx(1),idx(2)
     local clocks,adds,drops,rows={},{},{},{}
     local lastTag,value
@@ -73,20 +92,23 @@ function eventState.join(names,refunds)
             local refund=refunds and refunds[name] or 0
             local parked=old and string.byte(old)==112
             if not old or parked or refund>0 then
-                local tag=clocks[gid]
-                if not tag then
+                local c=clocks[gid]
+                if not c then
                     local saved=call('HGET',tags,gid)
-                    tag=tonumber(saved) or 1000000000000
-                    clocks[gid]=tag
-                    if not saved then rows[#rows+1]=gid; rows[#rows+1]='${CLOCK_ZEROS}'..ts(tag) end
+                    ${readClock('clock', 'start', 'saved')}
+                    c={clock=clock,start=start,next=start}
+                    clocks[gid]=c
                 end
                 local key=string.sub(name,#gid+2)
                 if old then
                     if parked then old=string.sub(old,2) end
                     drops[#drops+1]=gid..(parked and '}' or '|')..old..key
-                    tag=parked and math.max(tonumber(old),tag) or tonumber(old)
+                    old=tonumber(old)
                 end
-                if refund>0 then tag=tag-refund end
+                local tag
+                if refund>0 then
+                    tag=(old and not parked and old or math.max(old or 0,c.clock))-${TURN}*refund
+                else ${joinRing('c.clock', 'c.start', 'c.next', 'costs[name]', 'old')} end
                 if tag~=lastTag then lastTag,value=tag,ts(tag) end
                 local n=#adds
                 adds[n+1]='0'; adds[n+2]=gid..'|'..value..key
@@ -94,6 +116,9 @@ function eventState.join(names,refunds)
                 rows[n+1]=name; rows[n+2]=value
             end
         end
+    end
+    for gid,c in pairs(clocks) do
+        rows[#rows+1]=gid; rows[#rows+1]=${clockValue('ts(c.clock)', 'ts(c.next)')}
     end
     eventState.bulk('ZREM',ring,drops)
     eventState.bulk('ZADD',ring,adds)
@@ -152,7 +177,7 @@ if not vanish then
         end
     until not more or budget<=0
     if not busy and not more then forget[#forget+1]=gid
-    elseif claimed>0 then rows[#rows+1]=gid; rows[#rows+1]='${CLOCK_ZEROS}'..string.format('%016.0f',clock) end
+    elseif claimed>0 then rows[#rows+1]=gid; rows[#rows+1]='${CLOCK_ZEROS}'..string.format('%016.0f',clock)..string.sub(eventState.clock or '',66) end
 end
 `;
 export const ringWrite = String.raw`
@@ -170,22 +195,22 @@ export const fairPublish = String.raw`
 local fair
 if p.fair and not p.validateOnly and (op=='e:publish' or op=='e:pack') then
     if not eventState.fairAllowed() then return redis.error_reply('NOPERM fair ring permissions required') end
-    local names={}
+    local names,costs={},{}
     fair={}
     local count=0
-    function fair.note(gid,key)
+    function fair.note(gid,key,cost)
         local name=gid..'|'..key
-        if not names[name] then count=count+1; names[name]=gid; names[count]=name end
+        if not names[name] then count=count+1; names[name]=gid; names[count]=name; costs[name]=cost end
     end
     -- Pass a cost, or false for none, and a key that are known already.
     function fair.entry(gid,kind,at,order,id,cost,key)
         if cost==nil then cost,key=eventState.fairParts(kind) end
         if not cost then return prefix(gid,at)..order..':'..id end
         if at then return gid..'|3|'..order..':'..id end
-        fair.note(gid,key)
+        fair.note(gid,key,cost)
         return eventState.fairEntry(gid,cost,key,order,id)
     end
-    function fair.join() eventState.join(names) end
+    function fair.join() eventState.join(names,costs) end
 end
 `;
 
@@ -320,7 +345,7 @@ if added>0 then
     cost=costOf(f,v.last-added,added)
     claimed=claimed+added; spent=spent+cost; bytes=bytes+f.bytes
     clock=math.max(clock,c.tag)
-    c.tag=c.tag+cost
+    c.tag=c.tag+${TURN}*cost
 end
 if v.key then c.entry=v.key; return added==0 and v.key~=entry end
 advance(c)
@@ -336,7 +361,7 @@ if p.fair then
     local sub,find=string.sub,string.find
     local moved=eventState.moved or call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,math.max(256,2*n))
     if #moved>0 then
-        local names,refunds,adds={},{},{}
+        local names,costs,refunds,adds={},{},{},{}
         for i=1,#moved,256 do
             local last=math.min(#moved,i+255)
             local fields={}
@@ -355,7 +380,10 @@ if p.fair then
                         local ready=eventState.frameEntry(f,gid,v and v.last or 0)
                         if v then v.key=ready; save(fields[j-i+1],f) end
                         local name=gid..'|'..f.fair.k
-                        if not names[name] then names[name]=gid; names[#names+1]=name end
+                        if not names[name] then
+                            names[name]=gid; names[#names+1]=name
+                            costs[name]=tonumber(string.match(ready,'(%d+)x%d+:@[^@]*$'))
+                        end
                         adds[#adds+1]='0'; adds[#adds+1]=ready
                     end
                     sig=nil
@@ -369,7 +397,7 @@ if p.fair then
                 elseif d and e and d.state=='r' then cost,key=eventState.fairParts(e.kind) end
                 if cost then
                     local name=gid..'|'..key
-                    if not names[name] then names[name]=gid; names[#names+1]=name end
+                    if not names[name] then names[name]=gid; names[#names+1]=name; costs[name]=tonumber(cost) end
                     if string.byte(order,18)==114 then refunds[name]=(refunds[name] or 0)+tonumber(cost) end
                     adds[#adds+1]='0'; adds[#adds+1]=eventState.fairEntry(gid,cost,key,order,id)
                 end
@@ -377,10 +405,11 @@ if p.fair then
         end
         eventState.bulk('ZREM',R,moved)
         eventState.bulk('ZADD',R,adds)
-        eventState.join(names,refunds)
+        eventState.join(names,costs,refunds)
         eventState.clock=nil
     end
-    local clock=tonumber(eventState.clock or call('HGET',tags,gid)) or 1000000000000
+    eventState.clock=eventState.clock or call('HGET',tags,gid)
+    local clock=tonumber(eventState.clock) or 1000000000000
     -- Customers in tag order. Loaded lazily, because a page of n+1 usually fills the claim.
     local size=math.min(n,256)+1
     local page,at,rest={},1,true
@@ -498,7 +527,7 @@ if p.fair then
             if list==c.list and place==c.i-1 then joins=joins or {}; joins[i]=true end
             list,place=c.list,c.i
             sigs[i]=count and 'P:@'..id or skey(id)
-            c.tag=c.tag+cost
+            c.tag=c.tag+${TURN}*cost
             turns=turns+1
             if c.i<c.to or c.want then c.turn=turns end
             advance(c)
@@ -580,7 +609,7 @@ if p.fair then
     local drops,adds,rows,forget,front={},{},{},{},0
     local drained,seen,value
     for i,c in ipairs(touched) do
-        local tag=c.tag-(c.unused or 0)
+        local tag=c.tag-${TURN}*(c.unused or 0)
         local active=c.entry or c.kept
         if not active or tag~=c.start then
             -- The page began with the first customers, so those that all leave their places are one range.

@@ -309,7 +309,7 @@ local reply=(function()
             ..((encoded==true or encoded and encoded[i]) and packed or plain)..place..compactTail
         entries[a]='0'
         entries[b]=queue..key..'\001'..stamp..place..':'..cost..':'..id
-        fair.note(gid,key)
+        fair.note(gid,key,cost)
     end
     eventState.bulk('HSET',B,bodies)
     eventState.bulk('HSET',S,records)

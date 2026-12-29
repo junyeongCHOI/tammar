@@ -1,5 +1,5 @@
 import { EVENT_PAGE_BYTES } from './events.js';
-import { bulk, CLOCK_ZEROS, ringPlan, ringWrite } from './fair-lua.js';
+import { bulk, clockValue, joinRing, readClock, ringPlan, ringWrite, TURN } from './fair-lua.js';
 import { MAX_MS } from './types.js';
 
 // Straight-line code for the ordinary shapes of a request, run before the full script builds its functions.
@@ -1154,7 +1154,7 @@ if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10
         local ex=p.ttl and string.format('%d',due+p.ttl)
         local order=string.format('%016d:%016d0001',due,serial)
         -- A keyed event also needs a place in the ring, unless its customer has one.
-        local name,place,clock,drop,tags,ring,allowed=nil,nil,nil,nil,nil,nil,true
+        local name,place,clocks,drop,tags,ring,allowed=nil,nil,nil,nil,nil,nil,true
         if cost and not at and not dest[2] then
             ring,tags,name=KEYS[15],KEYS[16],gid..'|'..key
             local found=pcall('HMGET',tags,name,gid)
@@ -1162,13 +1162,17 @@ if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10
             allowed=not found.err
             if allowed and (not old or byte(old)==112) then
                 allowed=ok('HSET',tags) and ok('ZADD',ring) and ok('ZREM',ring)
-                clock=found[2] or false
-                place=tonumber(clock) or 1000000000000
+                local own,tag
                 if old then
-                    drop=gid..'}'..sub(old,2)..key
-                    place=math.max(tonumber((sub(old,2))),place)
+                    own=sub(old,2)
+                    drop=gid..'}'..own..key
+                    own=tonumber(own)
                 end
-                place=string.format('%016d',place)
+                ${readClock('clock', 'start', 'found[2]')}
+                local after=start
+                ${joinRing('clock', 'start', 'after', 'cost', 'own')}
+                place=string.format('%016d',tag)
+                clocks=${clockValue("string.format('%016d',clock)", "string.format('%016d',after)")}
             end
         end
         if not dest[2] and allowed then
@@ -1183,8 +1187,7 @@ if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10
                 if place then
                     if drop then call('ZREM',ring,drop) end
                     call('ZADD',ring,0,gid..'|'..place..key)
-                    if clock then call('HSET',tags,name,place)
-                    else call('HSET',tags,gid,'${CLOCK_ZEROS}0001000000000000',name,place) end
+                    call('HSET',tags,gid,clocks,name,place)
                 end
                 reply={1}
             end
@@ -1225,7 +1228,7 @@ if a and not a.err and (not a[1] or a[1]=='2') and #(a[2] or '')<14 then
     local tail=(p.grace or 0)>0 and '",false,false,false,'..p.grace..']' or '"]'
     local mask,records,ready,stored,timers={},{'seq',next},{},{},{}
     -- The customers of the request, with the subscription of each unless all have the same.
-    local names,keys,owners,seen,added,m={},{},{},{},0,0
+    local names,keys,turns,owners,seen,added,m={},{},{},{},{},0,0
     local dest,kind,gid,ex,late=only
     ${knownEvent}
     if rows then
@@ -1269,7 +1272,7 @@ if a and not a.err and (not a[1] or a[1]=='2') and #(a[2] or '')<14 then
                 if not seen[key] then
                     seen[key]=true
                     m=m+1
-                    keys[m]=key; names[m]=who..key
+                    keys[m]=key; names[m]=who..key; turns[m]=cost or costs[i]
                 end
                 if ex then timers[y]=ex; timers[z]=gid..':'..id end
             end
@@ -1320,43 +1323,48 @@ if a and not a.err and (not a[1] or a[1]=='2') and #(a[2] or '')<14 then
                     if not seen[name] then
                         seen[name]=true
                         m=m+1
-                        names[m]=name; keys[m]=key; owners[m]=gid
+                        names[m]=name; keys[m]=key; turns[m]=cost; owners[m]=gid
                     end
                 end
                 if ex then timers[y]=ex; timers[z]=gid..':'..id end
             end
         end
     end
-    -- Customers without a place in the ring join it at the clock of their subscription.
+    -- Customers without a place in the ring join it behind those that joined before.
     local adds,drops,places={},{},{}
     if ready and reply==nil and m>0 then
         local waiting=pcall('HMGET',tags,unpack(names))
-        local clocks,owner,clock,front={}
-        local k,j=-1,0
+        local clocks,owner,c,lastTag,value={}
+        local k=-1
         for i=1,waiting.err and 0 or m do
             local old=waiting[i]
             if not old or byte(old)==112 then
-                local key,tag=keys[i]
+                local key,own,tag=keys[i]
                 if (owners[i] or gid)~=owner then
                     owner=owners[i] or gid
-                    clock=clocks[owner]
-                    if not clock then
+                    c=clocks[owner]
+                    if not c then
                         local saved=call('HGET',tags,owner)
-                        clock=string.format('%016d',saved or 1000000000000)
-                        if not saved then places[j+1]=owner; places[j+2]='${CLOCK_ZEROS}'..clock; j=j+2 end
-                        clocks[owner]=clock
+                        ${readClock('clock', 'start', 'saved')}
+                        c={clock=clock,start=start,next=start}
+                        clocks[owner]=c
                     end
-                    front=owner..'|'..clock
                 end
-                k=k+2
                 if old then
-                    drops[#drops+1]=owner..'}'..sub(old,2)..key
-                    tag=string.format('%016d',math.max(tonumber((sub(old,2))),tonumber(clock)))
+                    own=sub(old,2)
+                    drops[#drops+1]=owner..'}'..own..key
+                    own=tonumber(own)
                 end
-                adds[k]='0'; adds[k+1]=tag and owner..'|'..tag..key or front..key
-                places[j+1]=names[i]; places[j+2]=tag or clock
-                j=j+2
+                ${joinRing('c.clock', 'c.start', 'c.next', 'turns[i]', 'own')}
+                if tag~=lastTag then lastTag,value=tag,string.format('%016d',tag) end
+                k=k+2
+                adds[k]='0'; adds[k+1]=owner..'|'..value..key
+                places[k]=names[i]; places[k+1]=value
             end
+        end
+        for owner,c in pairs(clocks) do
+            k=k+2
+            places[k]=owner; places[k+1]=${clockValue("string.format('%016d',c.clock)", "string.format('%016d',c.next)")}
         end
         if waiting.err or (adds[1] and not (ok('HSET',tags) and ok('ZADD',ring) and ok('ZREM',ring))) then ready=nil end
     end
@@ -1470,7 +1478,7 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
     local mark,tail=digests and '#' or '@','","enc":true,\t"ex":'
     local fields,stored,ready,timers,b={},{},{},{},0
     local first,extra,timed=1,0,0
-    local types,clocks,names,ring,tags={},{},{},KEYS[15],KEYS[16]
+    local types,clocks,names,turns,ring,tags={},{},{},{},KEYS[15],KEYS[16]
     local groups,quoted,at,due,dueText
     for i=1,valid and #frames+lone or 0 do
         local frame,row,member=frames[i],rows and rows[i]
@@ -1505,6 +1513,7 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
         local order=dueText..':'..serial..place
         local data=ARGV[3+i]
         local cost=row and row[3]
+        local turn=cost
         local id,entry
         if frame then
             id='@'..frame[1]
@@ -1545,6 +1554,7 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
             b=b+2
             extra=extra+(n-1)*#dest
             if ex then timed=timed+(n-1)*#dest end
+            turn=cost
             if cost then cost=string.format('%d',cost)..'x'..n end
         else
             local v=sub(ARGV[3],16*first-15,16*first)
@@ -1562,14 +1572,14 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
             if row and not at then
                 ready[k+2]=gid..'|2|'..row[2]..'\001'..order..':'..cost..':'..id
                 local name=gid..'|'..row[2]
-                if not names[name] then names[name]=gid; names[#names+1]=name end
+                if not names[name] then names[name]=gid; names[#names+1]=name; turns[#names]=turn end
             else ready[k+2]=gid..(row and '|3|' or at and '|1|' or '|0|')..order..':'..id end
             ready[k+1]='0'
             if ex then timers[#timers+1]=ex; timers[#timers+1]=gid..':'..id end
         end
         first=last+1
     end
-    -- Customers without a place in the ring join it at the clock of their subscription.
+    -- Customers without a place in the ring join it behind those that joined before.
     local adds,drops,places={},{},{}
     if valid and names[1] then
         local found=pcall('HMGET',tags,unpack(names))
@@ -1577,22 +1587,27 @@ if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '
             local name,old=names[i],found[i]
             if not old or byte(old)==112 then
                 local gid=names[name]
-                local tag=clocks[gid]
-                if not tag then
-                    tag=call('HGET',tags,gid)
-                    if not tag then places[#places+1]=gid; places[#places+1]='${CLOCK_ZEROS}0001000000000000' end
-                    tag=tonumber(tag) or 1000000000000
-                    clocks[gid]=tag
+                local c,own,tag=clocks[gid]
+                if not c then
+                    local saved=call('HGET',tags,gid)
+                    ${readClock('clock', 'start', 'saved')}
+                    c={clock=clock,start=start,next=start}
+                    clocks[gid]=c
                 end
                 local key=sub(name,#gid+2)
                 if old then
-                    drops[#drops+1]=gid..'}'..sub(old,2)..key
-                    tag=math.max(tonumber((sub(old,2))),tag)
+                    own=sub(old,2)
+                    drops[#drops+1]=gid..'}'..own..key
+                    own=tonumber(own)
                 end
+                ${joinRing('c.clock', 'c.start', 'c.next', 'turns[i]', 'own')}
                 local value=string.format('%016d',tag)
                 adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
                 places[#places+1]=name; places[#places+1]=value
             end
+        end
+        for gid,c in pairs(clocks) do
+            places[#places+1]=gid; places[#places+1]=${clockValue("string.format('%016d',c.clock)", "string.format('%016d',c.next)")}
         end
         valid=not found.err and (not adds[1] or (ok('HSET',tags) and ok('ZADD',ring) and ok('ZREM',ring)))
     end
@@ -1801,7 +1816,7 @@ elseif timeout then
                 if c then
                     owners[count]=c
                     if after then
-                        c.row=c.row+1; c.tag=place+cost
+                        c.row=c.row+1; c.tag=place+${TURN}*cost
                         local last=#active
                         if last<front or active[last].tag<=c.tag then active[last+1]=c
                         else
@@ -1909,7 +1924,7 @@ elseif timeout then
         for i=1,done do
             local c=owners[i]
             if not c or c.last==i then
-                local key,place=keys[i],tags[i]+costs[i]
+                local key,place=keys[i],tags[i]+${TURN}*costs[i]
                 if place~=last then
                     last,value=place,string.format('%016.0f',place)
                     parked,group=busy and place>clock and 'p'..value,drained[value]
@@ -1967,7 +1982,8 @@ elseif timeout then
                 local served,spent={},0
                 for i=1,done do served[keys[i]]=i; spent=spent+costs[i] end
                 eventState.partial,eventState.old,eventState.layout={out,claimed,bytes,spent,served},old,layout
-                eventState.tried=true
+                -- The full script reads the clock written above again.
+                eventState.tried,eventState.clock=true,nil
             else
                 if clean then clean() end
                 reply=out

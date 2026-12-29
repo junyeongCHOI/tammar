@@ -17,6 +17,7 @@ await queue.releaseEvents(1, 'workers', unprocessed.map(event => event.receipt))
 ```
 
 - **Cost.** `cost` is the size of an event, a whole number from 1 to 1,000,000. The default is 1. Shares follow the total cost, not the number of events. A customer with events of cost 10 gets one event for every ten that a customer with events of cost 1 gets.
+- **Order.** Customers with events of the same cost go in the order their work arrived, and one that waits for its next turn is not held up by others that keep arriving. A customer that arrives waits for a few turns at most of those that always have work, so one with small events can pass an earlier one with large events.
 - **Idle customers.** The others use the share of a customer without waiting events. An idle customer does not save up credit for later.
 - **Cost without a key.** An event can have a `cost` and no `fairKey`. Every ordinary read then returns it like any other event.
 - **Rate limits.** Limits of consumer groups, shared groups and quotas count the cost, whether or not the event has a key. With a capacity of 1,000 per second, a subscription claims events with a total cost of 1,000 each second. An event larger than the whole limit waits for an unused window and then takes all of it. Releasing or retrying an event does not refund the limit.

@@ -244,7 +244,7 @@ local function dueError(key)
     if head[1] then dueWork=true end
 end
 local function eventKeysError(sweep,ttl)
-    publicationBodies=redis.pcall('HLEN',B)
+    publicationBodies=eventState.bodies or redis.pcall('HLEN',B)
     if type(publicationBodies)=='table' then return publicationBodies end
     return keyError('ZCARD',R)
         or (not sweep and ttl and keyError('ZCARD',T))
@@ -531,7 +531,7 @@ end
 local counters
 if layout==nil then
     if op=='e:pack' and redis.acl_check_cmd('HMGET',S,'seq') then
-        counters=call('HMGET',S,'seq','ready','timers','history','#bin')
+        counters=eventState.counters or call('HMGET',S,'seq','ready','timers','history','#bin')
         layout=counters[5]
     else layout=call('HGET',S,'#bin') end
     if layout and layout~='2' then return err('unsupported ID layout') end
@@ -1827,7 +1827,7 @@ if op=='e:pack' then
         end
         return result
     end
-    if layout and not remember and not p.validateOnly and not p.separate
+    if layout and not remember and not p.validateOnly and not p.separate and not eventState.known
         -- Wider routes update ready entries directly and need the read-first path.
         and (not dest or #dest<=${MAX_FANOUT}) and #p.frames<=96 and publicationBodies>0
         and redis.acl_check_cmd('HSETEX',S,'FNX','FIELDS',1,'x','x') then

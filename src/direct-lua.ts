@@ -1,5 +1,6 @@
 import { EVENT_PAGE_BYTES } from './events.js';
 import { CLOCK_ZEROS } from './fair-lua.js';
+import { MAX_MS } from './types.js';
 
 // Straight-line code for the ordinary shapes of a request, run before the full script builds its functions.
 // Whatever it does not recognize is left to the full script, before any write or with what is left to do.
@@ -571,24 +572,24 @@ else
 end
 `;
 
-// The subscriptions of the lane for kind, from the usual forms of a route. dest is nil for the others.
-const publishRoute = String.raw`
-local dest
+// The usual forms of a route: every type for one subscription, the filters of all, or a list for each.
+const readRoute = String.raw`
 local route=call('HGET',C,'route:'..p.lane)
-if route then
-    local only=match(route,'^%[%["(%d+)"%],%["%*"%]%]$')
-    if only then dest={only}
-    else
-        local r=decode(route)
-        if r and r[1] and (r[2] or r[3]) then
-            dest={}
-            for i=1,r[3] and #r[1] or 1 do
-                for _,f in ipairs(r[3] and r[3][i] or r[2]) do
-                    if f=='*' or f==kind or (sub(f,-2)=='.*' and sub(kind,1,#f-1)==sub(f,1,-2)) then
-                        if r[3] then dest[#dest+1]=r[1][i] else dest=r[1] end
-                        break
-                    end
-                end
+local only=route and match(route,'^%[%["(%d+)"%],%["%*"%]%]$')
+only=only and {only}
+local filters=route and not only and decode(route)
+if filters and not (filters[1] and filters[2]) then filters=false end
+`;
+
+// Set dest to the subscriptions for kind.
+const matchRoute = String.raw`
+if filters then
+    dest={}
+    for i=1,filters[3] and #filters[1] or 1 do
+        for _,f in ipairs(filters[3] and filters[3][i] or filters[2]) do
+            if f=='*' or f==kind or (sub(f,-2)=='.*' and sub(kind,1,#f-1)==sub(f,1,-2)) then
+                if filters[3] then dest[#dest+1]=filters[1][i] else dest=filters[1] end
+                break
             end
         end
     end
@@ -608,7 +609,9 @@ if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10
         cost,key=match(kind,'^(%d+)#(.+)$',first and first+1 or 1)
         kind=first and sub(kind,1,first-1) or kind
     end
-    ${publishRoute}
+    ${readRoute}
+    local dest=only
+    ${matchRoute}
     local id,at=x[1],x[4]
     local a=gate and dest and dest[1] and #dest<=64 and pcall('HMGET',S,'#bin','seq','s:'..id)
     local field=a and (a[1]=='2' and ${rawId('id')} or not a[1] and 's:'..id)
@@ -659,6 +662,200 @@ if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10
 end
 `;
 
+// Frames of new events of one type, or of one customer each. The guarded write refuses all of them if any ID is known.
+const publishFrames = String.raw`
+local bodies=pcall('HLEN',B)
+local frames,count,rows=p.frames,p.vector,p.fair
+if bodies==0 then singleRoute=call('HGET',F,'p') end
+local a=type(bodies)=='number' and not singleRoute and pcall('HMGET',S,'seq','ready','timers','history','#bin')
+if a and a.err then a=nil end
+eventState.bodies,eventState.counters=a and bodies,a
+-- The first frames of an empty shard choose its layout.
+local fresh=a and bodies==0 and not a[5] and not a[1] and call('HLEN',S)==0
+local seq=a and (a[1] or fresh and '0')
+if seq and (fresh or a[5]=='2') and #seq<14 and #(a[2] or '')<14 and #(a[3] or '')<14 and match(seq,'^%d+$')
+    and #frames<=96 and count<=1000 and #ARGV[3]==16*count and not find(ARGV[2],'\\',1,true) then
+    ${publishGate}
+    local digests=p.digestVector and ARGV[#ARGV-(p.mins and 1 or 0)]
+    local raw=p.mins and ARGV[#ARGV]
+    local lone=rows and #rows-#frames or 0
+    local valid=gate and #ARGV==3+#frames+lone+(raw and 1 or 0)+(digests and 1 or 0)
+        and (digests and #digests==32*count or not digests and p.grace==0)
+        and (not raw or (p.at and #raw==3*count and #p.mins==#frames and #p.maxes==#frames))
+        and type(pcall('ZCARD',R))=='number' and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+    ${readRoute}
+    local dest,kind=only,p.kind
+    if valid and not rows then ${matchRoute} end
+    valid=valid and (only or filters) and (rows or (dest[1] and #dest<=16))
+    local keys={struct.unpack(string.rep(string.rep('c16',16),math.floor(count/16))..string.rep('c16',count%16),ARGV[3])}
+    keys[count+1]=nil
+    if valid and not p.unique then
+        local seen={}
+        for i=1,count do
+            local key=keys[i]
+            if seen[key] then valid=false; break end
+            seen[key]=true
+        end
+    end
+    local next=string.format('%d',seq+1)
+    local serial=string.format('%016d',seq+1)
+    local mark,tail=digests and '#' or '@','","enc":true,\t"ex":'
+    local fields,stored,ready,timers,b={},{},{},{},0
+    local first,extra,timed=1,0,0
+    local types,clocks,names,ring,tags={},{},{},KEYS[15],KEYS[16]
+    local groups,quoted,at,due,dueText
+    for i=1,valid and #frames+lone or 0 do
+        local frame,row,member=frames[i],rows and rows[i]
+        local n=frame and frame[2] or 1
+        local last=first+n-1
+        local ttl,known=p.ttl
+        if n<1 or n>64 or n%1~=0 or last>count then valid=false; break end
+        if frame and frame[3]~=nil then ttl=frame[3] end
+        if ttl and (type(ttl)~='number' or ttl<1 or ttl>${MAX_MS} or ttl%1~=0) then valid=false; break end
+        if row then
+            kind,at=row[1],row[4]
+            known=types[kind]
+            if known then dest,groups,quoted=known[1],known[2],known[3]
+            else
+                dest=only
+                ${matchRoute}
+            end
+            if not dest[1] or #dest>16 or row[5] or (not frame and dest[2]) or find(kind,'#',1,true) then valid=false; break end
+        elseif raw then at=p.mins[i]
+        else at=p.at end
+        if not groups or (row and not known) then
+            quoted=encode(kind)
+            groups={}
+            for j=1,#dest do groups[j]='"'..dest[j]..'":"r"' end
+            groups=',\n"groups":{'..table.concat(groups,',')..'}}'
+            if row then types[kind]={dest,groups,quoted} end
+        end
+        if (at or now)~=due then due=at or now; dueText=string.format('%016d',due) end
+        local ex=ttl and string.format('%d',due+ttl)
+        if ex and due+ttl<=now then valid=false; break end
+        local place=string.format('%04d',first)
+        local order=dueText..':'..serial..place
+        local data=ARGV[3+i]
+        local cost=row and row[3]
+        local id,entry
+        if frame then
+            id='@'..frame[1]
+            local ref=mark..next..place
+            fields[b+1]='packet-reference:'..ref
+            fields[b+2]=digests and id..sub(digests,32*first-31,32*last) or id
+            b=b+3
+            for j=first,last do
+                fields[b]=keys[j]
+                fields[b+1]=ref
+                b=b+2
+            end
+            b=b-1
+            local size,w,x,y,z=#data,byte(data,11,14)
+            size=math.max(size,((w*256+x)*256+y)*256+z)
+            local latest=raw and p.maxes[i]
+            local spread=''
+            if latest then
+                local u,v,w=byte(raw,3*last-2,3*last)
+                if latest-due~=1024*u+4*v+bit.rshift(w,6) then valid=false; break end
+                if latest~=due then spread=sub(raw,3*first-2,3*last) end
+            end
+            if row then
+                member=',"fair":'..encode({k=row[2],c=cost})
+                if type(cost)=='table' then
+                    local sum=0
+                    for j=1,n do sum=sum+cost[j] end
+                    cost=sum
+                else cost=cost*n end
+            end
+            fields[b+1]='P:'..id
+            fields[b+2]=(spread~='' and '!' or '~')..string.char(n)..sub(ARGV[3],16*first-15,16*last)..spread
+                ..'{\n"lane":"'..p.lane..'","refs":'..#dest..',\t"n":'..n..',"bytes":'..size..',"body":"'..id..'","order":"'..order..'"'
+                ..(spread~='' and ',"latest":'..string.format('%d',latest) or '')..',\t"ref":"'..ref..'","grace":'..p.grace
+                ..',"due":'..string.format('%d',due)..',"seq":"'..serial..place..tail..(ex or 'false')
+                ..',"at":'..(at and string.format('%d',at) or 'false')..',"kind":'..quoted..(member or '')
+                ..(spread~='' and ttl and ',"ttl":'..ttl or '')..',"bin":true'..groups
+            b=b+2
+            extra=extra+(n-1)*#dest
+            if ex then timed=timed+(n-1)*#dest end
+            if cost then cost=string.format('%d',cost)..'x'..n end
+        else
+            local v=sub(ARGV[3],16*first-15,16*first)
+            local a,b2,c,d,e,f=struct.unpack('>I4I2I2I2I4I2',v)
+            id=string.format('%08x-%04x-%04x-%04x-%08x%04x',a,b2,c,d,e,f)
+            fields[b+1]=keys[first]
+            fields[b+2]=row[7]..'!["'..dest[1]..'","'..kind..'#'..cost..'#'..row[2]..'",'..(at or 'false')..','..(ex or 'false')
+                ..(row[6] and ',true,"' or ',false,"')..order..(p.grace>0 and '",false,false,false,'..p.grace..']' or '"]')
+            b=b+2
+        end
+        stored[2*i-1]=id; stored[2*i]=data
+        for j=1,#dest do
+            local gid=dest[j]
+            local k=#ready
+            if row and not at then
+                ready[k+2]=gid..'|2|'..row[2]..'\001'..order..':'..cost..':'..id
+                local name=gid..'|'..row[2]
+                if not names[name] then names[name]=gid; names[#names+1]=name end
+            else ready[k+2]=gid..(row and '|3|' or at and '|1|' or '|0|')..order..':'..id end
+            ready[k+1]='0'
+            if ex then timers[#timers+1]=ex; timers[#timers+1]=gid..':'..id end
+        end
+        first=last+1
+    end
+    -- Customers without a place in the ring join it at the clock of their subscription.
+    local adds,drops,places={},{},{}
+    if valid and names[1] then
+        local found=pcall('HMGET',tags,unpack(names))
+        for i=1,found.err and 0 or #names do
+            local name,old=names[i],found[i]
+            if not old or byte(old)==112 then
+                local gid=names[name]
+                local tag=clocks[gid]
+                if not tag then
+                    tag=call('HGET',tags,gid)
+                    if not tag then places[#places+1]=gid; places[#places+1]='${CLOCK_ZEROS}0001000000000000' end
+                    tag=tonumber(tag) or 1000000000000
+                    clocks[gid]=tag
+                end
+                local key=sub(name,#gid+2)
+                if old then
+                    drops[#drops+1]=gid..'}'..sub(old,2)..key
+                    tag=math.max(tonumber((sub(old,2))),tag)
+                end
+                local value=string.format('%016d',tag)
+                adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
+                places[#places+1]=name; places[#places+1]=value
+            end
+        end
+        valid=not found.err and (not adds[1] or (ok('HSET',tags) and ok('ZADD',ring) and ok('ZREM',ring)))
+    end
+    local old,stale,shrink=valid and first==count+1 and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(count,128)),{},0
+    if old then
+        ${planForget('true')}
+    end
+    if old and ok('HSET',S) and ok('HSET',B) and ok('ZADD',R) and (not timers[1] or ok('ZADD',T))
+        and (bodies>0 or (ok('PERSIST',S) and ok('PERSIST',H)))
+        and (not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S))) then
+        local wrote=pcall('HSETEX',S,'FNX','FIELDS',b/2,unpack(fields))
+        if wrote==1 then
+            if bodies==0 then call('PERSIST',S); call('PERSIST',H) end
+            ${bulk('HSET', 'B', 'stored')}
+            ${bulk('ZADD', 'R', 'ready')}
+            ${bulk('ZADD', 'T', 'timers')}
+            ${bulk('ZREM', 'ring', 'drops')}
+            ${bulk('ZADD', 'ring', 'adds')}
+            ${bulk('HSET', 'tags', 'places')}
+            local counters={'seq',next}
+            if fresh then counters[3]='#bin'; counters[4]='2' end
+            if extra>0 then counters[#counters+1]='ready'; counters[#counters+1]=(a[2] or 0)+extra end
+            if timed>0 then counters[#counters+1]='timers'; counters[#counters+1]=(a[3] or 0)+timed end
+            call('HSET',S,unpack(counters))
+            ${forget}
+            reply=1
+        elseif wrote==0 then eventState.known=true end
+    end
+end
+`;
+
 export const directLua = String.raw`
 if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     eventState.gate=p.layout
@@ -677,10 +874,16 @@ if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p
         ${claimPage}
     end
     if reply~=nil and not freed then return reply end
-elseif op=='e:publish' and not A and #p.items==1 and not p.packed and not p.validateOnly and not p.requiredGroups and not p.rows then
+elseif op=='e:publish' and not A and not p.rows and #p.items==1 and not p.packed and not p.validateOnly and not p.requiredGroups then
     local byte,sub,find,match=string.byte,string.sub,string.find,string.match
     local pcall,ok=redis.pcall,redis.acl_check_cmd
     ${publishOne}
+    if reply then return reply end
+elseif op=='e:pack' and not A and p.frames and not p.validateOnly and not p.routes and not p.restore and not p.separate
+    and not p.times and not p.coalesce and not p.requiredGroups then
+    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
+    local pcall,ok=redis.pcall,redis.acl_check_cmd
+    ${publishFrames}
     if reply then return reply end
 end
 `;

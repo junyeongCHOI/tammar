@@ -64,10 +64,10 @@ if (emptyClaim or op=='e:stats' or op=='e:sweep') and not p.rev and not p.ticket
     if not singleRoute and type(bin)~='table' and (not A or eventState.canDispatch(ok)) then
         if bin and bin~='2' then return redis.error_reply('ERR unsupported ID layout') end
         if op=='e:stats' then return eventState.stats() end
-        if eventState.canSettle(ok,true)
-            and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
-            and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
-            if op=='e:sweep' then return 0 end
+        local due=redis.pcall('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)
+        if not due.err and not due[1] then due=redis.pcall('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1) end
+        if op=='e:sweep' and not due.err and not due[1] then return 0 end
+        if op=='e:claim' and not due.err and not due[1] and eventState.canSettle(ok,true) then
             -- Missing permissions fall back to the normal claim checks.
             if ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
                 and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x') then
@@ -279,7 +279,7 @@ local reply=(function()
     local fields
     if rawIds then fields={struct.unpack(string.rep('c16',n),ARGV[3])}; fields[n+1]=nil
     else ${prefixed('fields', "'s:'", 'ids')} end
-    local known=call('HMGET',S,unpack(fields))
+    local known=eventState.prior or call('HMGET',S,unpack(fields))
     for i=1,n do
         if known[i] then return end
         ones[i]=1
@@ -792,7 +792,7 @@ if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p
         firstPacket=key and call('HGET',S,'P:'..key) or nil
         if firstPacket and string.byte(firstPacket,2)==p.limit then
             local open
-            g=decode(firstPolicy)
+            g=eventState.policy or decode(firstPolicy)
             open,policy=activePolicy(g,firstPolicy)
             if not open then return {} end
             firstLimit=allowance(p.lane,available(g,p.limit))
@@ -1317,6 +1317,8 @@ local function sweep(limit,bounded)
     local work,more=expireDue(due,limit,base,base)
     return math.min(limit,work)+#old-base,more
 end
+-- The events of this request are stored. What had expired before them remains.
+if eventState.published then sweep(eventState.added); return eventState.published end
 -- After a mass expiry, other groups' leases can precede a poll's own for many polls. If nothing is
 -- ready under the poll's prefixes, expire its own leases first. Without prefixes, p.groups name them.
 local function reclaim(limit,prefixes)
@@ -1938,7 +1940,7 @@ if op=='e:publish' then
         local ids={}
         for i=1,#items do ids[i]=rawIds and skey(items[i][1]) or items[i][1] end
         if rawIds then priorKeys=ids else ${prefixed('priorKeys', "'s:'", 'ids')} end
-        priorRows=call('HMGET',S,unpack(priorKeys))
+        priorRows=priorRows or call('HMGET',S,unpack(priorKeys))
     end
     local probes,framesToCheck,bytes={},{},0
     local lastOwner,lastExpiry
@@ -2099,7 +2101,7 @@ local gid=firstGroup or call('HGET',C,'n:'..p.lane..':'..p.name)
 local raw=firstPolicy or eventState.raw or gid and call('HGET',C,'g:'..gid)
 if not raw then return err('unknown consumer group') end
 -- Full-range receipts carry their deadline. Only individual ACKs need the retry policy.
-local g=op~='e:ack' and decode(raw)
+local g=op~='e:ack' and (eventState.policy or decode(raw))
 
 local sent={}
 local function emit(out,d,e,data)

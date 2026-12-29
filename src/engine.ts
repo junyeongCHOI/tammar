@@ -260,6 +260,20 @@ if op=='m:due' then
     local expected=p.layout
     ${checkDeadlines}
 end
+-- Background ticks with empty indexes need no budget or delivery helpers.
+-- A pending shard edit still runs the normal coordination and recovery path.
+local dueTimers,dueHistory
+if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.blocked
+    and (not p.layout or call('HGET',KEYS[5],'#gate')==p.layout) then
+    if op=='g:maintain' then
+        dueTimers=call('ZRANGEBYSCORE',KEYS[9],'-inf',now,'LIMIT',0,p.background and 16 or 1)
+        if #dueTimers==0 then return nil end
+    else
+        dueTimers=call('ZRANGEBYSCORE',KEYS[11],'-inf',now,'LIMIT',0,p.limit)
+        dueHistory=call('ZRANGEBYSCORE',KEYS[13],'-inf',now,'LIMIT',0,p.limit)
+        if #dueTimers==0 and #dueHistory==0 then return 0 end
+    end
+end
 local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
 local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
 local singleRoute
@@ -268,20 +282,6 @@ local freed=false
 local publishEpoch,verifiedLane
 -- A request answered without the full script leaves its reply here, or what it found in eventState.
 local eventState,reply={}
--- Background ticks with empty indexes need no budget or delivery helpers.
--- A pending shard edit still runs the normal coordination and recovery path.
-local dueTimers,dueHistory
-if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.blocked
-    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
-    if op=='g:maintain' then
-        dueTimers=call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,p.background and 16 or 1)
-        if #dueTimers==0 then return nil end
-    else
-        dueTimers=call('ZRANGEBYSCORE',LT,'-inf',now,'LIMIT',0,p.limit)
-        dueHistory=call('ZRANGEBYSCORE',LR,'-inf',now,'LIMIT',0,p.limit)
-        if #dueTimers==0 and #dueHistory==0 then return 0 end
-    end
-end
 `;
 
 const commonState = String.raw`

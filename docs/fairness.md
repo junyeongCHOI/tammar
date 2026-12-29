@@ -64,15 +64,15 @@ namespace can hold both kinds.
 
 | Server time per event | Publish | Read | ACK | Memory |
 | --- | --- | --- | --- | --- |
-| No key, packed | 0.6 µs | 0.4 µs | 0.3 µs | 304 B |
-| `strictFair`, or one event per customer and command | 1.9–2.7 µs | 3.7–5.3 µs | 1.5–1.6 µs | 700–860 B |
-| 4 events per customer and command | 2.6 µs | 2.2 µs | 2.0 µs | 526 B |
-| 8 events per customer and command | 1.5 µs | 1.3 µs | 1.1 µs | 410 B |
-| 64 events per customer and command | 0.7 µs | 0.6 µs | 0.3 µs | 314 B |
+| No key, packed | 0.6 µs | 0.3 µs | 0.1 µs | 304 B |
+| `strictFair`, or one event per customer and command | 3.0 µs | 4.3 µs | 2.3 µs | 700–860 B |
+| 4 events per customer and command | 2.8 µs | 2.3 µs | 0.9 µs | 526 B |
+| 8 events per customer and command | 1.7 µs | 1.3 µs | 0.5 µs | 410 B |
+| 64 events per customer and command | 0.6 µs | 0.4 µs | 0.2 µs | 314 B |
 
 Measured with commands of 1,000 events, random 200-byte payloads and Valkey 9.2 on one
-machine. Smaller reads cost more: with a limit of 10, a read costs 12 µs per event with
-frames of 64 and 13 µs with `strictFair`.
+machine. Smaller reads cost more: with a limit of 10, a read costs 6 µs per event with
+frames of 64 and 10 µs with `strictFair`.
 
 Frames help when customers publish several events per command. Prefer
 `publishEvents` and `consumeEvents` over single calls. With several shards, event

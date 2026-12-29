@@ -43,6 +43,10 @@ async function open(t, options, consumer) {
     return Object.fromEntries(await Promise.all(found.map(async key =>
       [key.slice(key.lastIndexOf(':') + 1), key.endsWith('fair') ? await redis.zcard(key) : await redis.hlen(key)])))
   }
+  q.ringKey = async () => (await redis.keys('*tammar:' + namespace + '*:fair'))[0]
+  // How many entries wait, a bundle being one.
+  q.entries = async () => (await Promise.all((await redis.keys('*tammar:' + namespace + '*:ready')).map(key => redis.zcard(key))))
+    .reduce((sum, size) => sum + size, 0)
   return q
 }
 const ack = (q, rows) => rows.length && q.ackEvents(lane, group, rows.map(row => row.receipt))
@@ -351,6 +355,240 @@ both('many unregistered customers each get a turn and leave nothing behind', asy
   assert.deepEqual(await q.ring(), {})
 })
 
+test('one read gives everyone a turn, then those with more work another', async t => {
+  for (const waiting of [100, 256, 257, 258, 513]) {
+    const q = await open(t)
+    const events = Array.from({ length: waiting }, (_, i) => job('c' + String(i).padStart(3, '0')))
+    const more = events.slice(0, 60).map(event => job(event.fairKey))
+    for (const batch of [events.slice(0, 500), events.slice(500), more]) if (batch.length) await q.publishEvents(lane, batch)
+    const rows = await q.consumeEvents(lane, group, waiting + 40, fair)
+    assert.deepEqual(keys(rows), keys([...events, ...more.slice(0, 40)]))
+    await ack(q, rows)
+    assert.deepEqual(keys(await drain(q)), keys(more.slice(40)))
+    assert.deepEqual(await q.ring(), {})
+  }
+})
+
+test('of two customers with the same share, the one already served in this read goes last', async t => {
+  const q = await open(t)
+  await q.publishEvents(lane, [job('b', 2), ...many(3, 'a')])
+  assert.deepEqual(keys(await q.consumeEvents(lane, group, 2, fair)), ['a', 'b'])
+  await q.publishEvents(lane, [job('b')])
+  assert.deepEqual(keys(await q.consumeEvents(lane, group, 3, fair)), ['a', 'b', 'a'])
+})
+
+both('customers are served in the order they joined', async t => {
+  const q = await open(t)
+  const names = Array.from({ length: 60 }, (_, i) => 'c' + (99 - i))
+  // One event, several of one customer, and next to events of a customer that already waits.
+  for (const [i, name] of names.entries()) {
+    if (i % 3 === 0) await q.publishEvent(lane, job(name, 1 + i))
+    else await q.publishEvents(lane, [...many(i % 3 === 1 ? 1 : 3, name, 1 + i), ...many(i % 2, names[0], 9)])
+  }
+  const rows = []
+  while (rows.length < 250) {
+    const part = await q.consumeEvents(lane, group, 7, fair)
+    if (!part.length) break
+    rows.push(...part)
+    await ack(q, part)
+  }
+  assert.deepEqual([...new Set(keys(rows))], names)
+  assert.deepEqual(await q.ring(), {})
+})
+
+both('customers that keep joining hold up nobody', async t => {
+  for (const cost of [1, 500]) {
+    const q = await open(t)
+    await q.publishEvent(lane, job('z', cost))
+    await q.publishEvents(lane, many(200, 'z', cost))
+    let joined = 0, served = 0
+    const waits = []
+    for (let i = 0; i < 24; i++) {
+      await q.publishEvents(lane, Array.from({ length: 300 }, () => job('a' + (9999 - joined++), cost)))
+      const rows = await q.consumeEvents(lane, group, 200, fair)
+      for (const row of rows) if (row.fairKey === 'z') served++; else waits.push(joined - (9999 - +row.fairKey.slice(1)))
+      await ack(q, rows)
+    }
+    assert.ok(served > 2 && served < 400, `${served} of the first customer at cost ${cost}`)
+    // Nobody that joined later went first, apart from those of the same publish.
+    assert.ok(Math.max(...waits) <= joined - (waits.length - 300), 'waited for ' + Math.max(...waits))
+  }
+})
+
+test('drained customers with different tags share members and keep their own places', async t => {
+  const q = await open(t), redis = new Redis(url)
+  t.after(() => redis.disconnect())
+  // Keys that go up, go down or do neither, so that one read of the queues covers many customers or one.
+  const names = Array.from({ length: 300 }, (_, i) => (i < 100 ? 'a' + (100 + i) : i < 200 ? 'b' + (900 - i) : 'c' + i * 7919 % 1000))
+  for (const [i, name] of names.entries()) await q.publishEvent(lane, job(name, 1 + i % 3))
+  // Every tag of a drained customer needs a member that forgets it, not before its time.
+  const places = async () => {
+    const ring = await q.ringKey(), tags = await redis.hgetall(ring + 'Keys'), listed = new Map(), drained = []
+    for (const member of await redis.zrange(ring, 0, -1)) {
+      if (member[1] !== '}') continue
+      drained.push(member)
+      for (const key of member.slice(18).split('\x01').filter(Boolean)) listed.set(key, 'p' + member.slice(2, 18))
+    }
+    for (const [name, tag] of Object.entries(tags)) if (tag[0] === 'p') assert.ok(tag <= listed.get(name.slice(2)), name)
+    return { tags, drained }
+  }
+  const seen = []
+  const read = async limit => { const rows = await q.consumeEvents(lane, group, limit, fair); seen.push(...keys(rows)); await ack(q, rows) }
+  await read(129)
+  let { tags, drained } = await places()
+  assert.deepEqual(seen, names.slice(0, 129))
+  assert.equal(Object.values(tags).filter(tag => tag[0] === 'p').length, 129)
+  assert.ok(drained.length <= 6, drained.length + ' members')
+  // One that comes back takes its own place, not that of its group, and is not forgotten with the group.
+  const before = tags['1|' + names[0]]
+  await q.publishEvent(lane, job(names[0]))
+  ;({ tags } = await places())
+  assert.equal('p' + tags['1|' + names[0]], before)
+  while (seen.length < 301) { await read(50); if (seen.length < 301) await places() }
+  assert.deepEqual(seen, [...names, names[0]])
+  assert.deepEqual(await q.consumeEvents(lane, group, 1, fair), [])
+  assert.deepEqual(await q.ring(), {})
+})
+
+test('a customer that joins waits for a few turns of the others at most', async t => {
+  const q = await open(t)
+  await q.publishEvents(lane, many(10, 'busy'))
+  for (let i = 0; i < 6; i++) await q.publishEvents(lane, Array.from({ length: 1000 }, (_, j) => job('c' + i + j)))
+  await q.publishEvent(lane, job('late'))
+  const order = keys(await drain(q, 1000))
+  const before = order.slice(0, order.indexOf('late')).filter(key => key === 'busy').length
+  assert.ok(before >= 3 && before <= 5, before + ' turns')
+})
+
+test('returned work does not wait for the customers that joined since', async t => {
+  for (const how of ['releaseEvents', 'failEvents']) for (const waiting of [0, 1]) {
+    const q = await open(t, undefined, { maxRetries: 3, retryDelayMs: 0 })
+    await q.publishEvents(lane, [...many(1 + waiting, 'z', 3), job('zz')])
+    const [row] = await q.consumeEvents(lane, group, 1, fair)
+    await q.publishEvents(lane, Array.from({ length: 50 }, (_, i) => job('a' + i)))
+    await q[how](lane, group, [row.receipt], 'no')
+    assert.equal((await q.consumeEvents(lane, group, 1, fair))[0].fairKey, 'z', how)
+  }
+})
+
+test('every way to publish gives customers the same places', async t => {
+  const redis = new Redis(url)
+  t.after(() => redis.disconnect())
+  for (const strict of [true, false]) {
+    // A backslash in the request leaves it to the full script.
+    const places = await Promise.all(['/', '\\'].map(async last => {
+      const q = await open(t, { strictFair: strict })
+      const seen = []
+      for (const cost of [1, 7]) {
+        await q.publishEvents(lane, [job('x', 2), ...many(3, 'y', cost), job('z', cost), job(last)])
+        await q.publishEvents(lane, [...many(5, 'y'), ...['d', 'c'].map(key => job(key, cost)), job(last)])
+        await q.publishEvent(lane, job(cost + last, cost))
+        await ack(q, await q.consumeEvents(lane, group, 4, fair))
+        const ring = await q.ringKey()
+        assert.ok(ring)
+        seen.push(await redis.zrange(ring, 0, -1), await redis.hget(ring + 'Keys', '1'))
+      }
+      return JSON.stringify(seen).replaceAll('\\\\', '/')
+    }))
+    assert.equal(places[0], places[1])
+  }
+})
+
+both('versions that only know the clock can work on the same data', async t => {
+  const q = await open(t), redis = new Redis(url)
+  t.after(() => redis.disconnect())
+  const all = []
+  for (let i = 0; i < 12; i++) {
+    const names = Array.from({ length: 40 }, (_, j) => `${i % 4}-${j}`)
+    await q.publishEvents(lane, names.flatMap(name => many(1 + i % 3, name, 1 + i)))
+    const ring = await q.ringKey()
+    // They read the clock as a number, move customers by the bare cost and write the clock alone.
+    const [read, padded] = await redis.eval(`
+      local saved=redis.call('HGET',KEYS[2],'1')
+      local clock=string.format('%016.0f',tonumber(saved))
+      if ARGV[1]~='0' then
+        redis.call('HSET',KEYS[2],'1',string.rep('0',49)..clock)
+        for i,member in ipairs(redis.call('ZRANGEBYLEX',KEYS[1],'[1|','(1}','LIMIT',0,9)) do
+          local key,tag=string.sub(member,19),string.format('%016.0f',tonumber(string.sub(member,3,18))+i)
+          redis.call('ZREM',KEYS[1],member); redis.call('ZADD',KEYS[1],0,'1|'..tag..key); redis.call('HSET',KEYS[2],'1|'..key,tag)
+        end
+      end
+      return {clock,string.format('%016d',saved)}`, 2, ring, ring + 'Keys', i % 2)
+    assert.equal(read, padded)
+    assert.match(read, /^\d{16}$/)
+    const rows = await q.consumeEvents(lane, group, 50, fair)
+    if (i % 5 === 4) assert.equal(await q.releaseEvents(lane, group, rows.map(row => row.receipt)), rows.length)
+    else { all.push(...rows); await ack(q, rows) }
+  }
+  all.push(...await drain(q))
+  assert.equal(new Set(all.map(row => row.eventId)).size, 960)
+  assert.equal(all.length, 960)
+  assert.deepEqual(await q.ring(), {})
+})
+
+for (const strict of [true, false]) test(`many customers in one publish or ACK, ${strict ? 'strict' : 'bundled'}`, async t => {
+  const q = await open(t, { strictFair: strict, completionGraceMs: 60000 })
+  const text = i => String(i).repeat(i % 3 ? 5 : 400)
+  const events = Array.from({ length: 700 }, (_, i) =>
+    ({ ...job(i % 50 ? 'c' + i : '"\\가#|' + i, 1 + i % 3), payload: Buffer.from(text(i)), ...i % 90 === 1 && { type: 'other' } }))
+  // One type, one cost, several types, and one changed event.
+  assert.equal(await q.publishEvents(lane, events.filter(event => event.type === 'job.run' && event.cost === 1), 60000), 234)
+  assert.equal(await q.publishEvents(lane, events), 700 - 234)
+  assert.equal(await q.publishEvents(lane, events), 0)
+  await assert.rejects(q.publishEvents(lane, [job('new'), { ...events[5], cost: 9 }]), /conflict/)
+  await assert.rejects(q.publishEvents(lane, [job('new'), { ...events[5], fairKey: 'c6' }]), /conflict/)
+  const rows = [...await q.consumeEvents(lane, group, 300, fair), ...await q.consumeEvents(lane, group, 500, fair)]
+  assert.deepEqual(rows.map(row => row.eventId).sort(), events.map(event => event.eventId).sort())
+  const sent = new Map(events.map(event => [event.eventId, event]))
+  for (const row of rows) {
+    const { fairKey, cost, type, payload } = sent.get(row.eventId)
+    assert.deepEqual([row.fairKey, row.cost, row.type, row.attempt, row.payload.toString()], [fairKey, cost, type, 1, payload.toString()])
+  }
+  const receipts = rows.map(row => row.receipt)
+  assert.equal(await q.releaseEvents(lane, group, receipts.slice(0, 10)), 10)
+  assert.equal(await q.ackEvents(lane, group, receipts), 690)
+  assert.equal(await q.ackEvents(lane, group, [...receipts.slice(10, 600), randomUUID()]), 590)
+  assert.equal(await q.publishEvents(lane, events), 0)
+  const last = await drain(q)
+  assert.deepEqual(last.map(row => [row.eventId, row.attempt]).sort(), rows.slice(0, 10).map(row => [row.eventId, 1]).sort())
+  const stats = await q.storageStats()
+  assert.deepEqual([stats.ready, stats.bodies, stats.timers], [0, 0, 0])
+  assert.deepEqual(await q.ring(), {})
+})
+
+both('a read finds the work left after thousands of customers expired', async t => {
+  const q = await open(t)
+  const customers = (from, n) => Array.from({ length: n }, (_, i) => job('c' + (from + i)))
+  for (let i = 0; i < 4000; i += 1000) await q.publishEvents(lane, customers(i, 1000), 300)
+  await sleep(320)
+  while (await q.maintainConsumerEvents());
+  await q.publishEvents(lane, [...customers(3900, 300), ...many(70, 'late')])
+  const all = []
+  for (const limit of [1, 100, 300]) {
+    const rows = await q.consumeEvents(lane, group, limit, fair)
+    assert.ok(rows.length >= Math.min(limit, 200), `${rows.length} of ${limit}`)
+    all.push(...rows)
+  }
+  await ack(q, all)
+  all.push(...await drain(q))
+  assert.equal(new Set(all.map(row => row.eventId)).size, 370)
+  assert.equal(all.length, 370)
+  for (let i = 0; i < 6; i++) await q.consumeEvents(lane, group, 1, fair)
+  assert.deepEqual(await q.ring(), {})
+})
+
+test('one event reaches more than 64 subscriptions', async t => {
+  const q = await open(t)
+  await Promise.all(Array.from({ length: 65 }, (_, i) => q.createConsumerGroup(lane, 'more' + i)))
+  for (const fairKey of [undefined, 'a']) {
+    const event = job(fairKey)
+    assert.equal(await q.publishEvent(lane, event), true)
+    assert.equal(await q.publishEvent(lane, event), false)
+    const rows = await q.consumeEvents(lane, 'more64', 5, { fair: !!fairKey })
+    assert.deepEqual(rows.map(row => row.eventId), [event.eventId])
+  }
+})
+
 test('processEvents passes fair reads through', async t => {
   const q = await open(t)
   await q.publishEvents(lane, [...many(10, 'a', 2), ...many(10, 'b', 2)])
@@ -429,6 +667,58 @@ test('bundles take turns as a whole, and shares follow their total cost', async 
   const rest = await drain(q, 1000)
   assert.equal(rest.length, 1000 - 192)
   assert.equal((await q.storageStats()).ready, 0)
+})
+
+for (const shards of [1, 3]) test(`the new events of a partly repeated publish are bundled as well, ${shards} shards`, async t => {
+  const q = await bundled(t, { completionGraceMs: 60000, ...shards > 1 && { shards: Array(shards).fill(url) } })
+  const events = [...many(200, 'a'), ...many(200, 'b', 2), job('c')]
+  await q.publishEvents(lane, events.filter((_, i) => i % 40 === 0))
+  const before = await q.entries()
+  await assert.rejects(q.publishEvents(lane, [...events, { ...events[0], cost: 9 }].slice(1)), /conflict/)
+  assert.equal(await q.entries(), before)
+  assert.equal(await q.publishEvents(lane, events), 390)
+  assert.ok(await q.entries() - before <= 20, 'stored one by one')
+  assert.equal(await q.publishEvents(lane, events), 0)
+  const rows = await drain(q)
+  assert.deepEqual(rows.map(row => row.eventId).sort(), events.map(event => event.eventId).sort())
+  assert.equal(await q.publishEvents(lane, events), 0)
+})
+
+test('an ACK counts the receipts that were settled before', async t => {
+  for (const settled of [1, 2]) {
+    const q = await open(t, { completionGraceMs: 60000 })
+    await q.publishEvents(lane, Array.from({ length: 40 }, (_, i) => job('k' + i)))
+    const rows = await q.consumeEvents(lane, group, 40, fair)
+    assert.equal(await ack(q, rows.slice(0, settled)), settled)
+    assert.equal(await ack(q, rows), 40)
+    assert.equal(await ack(q, rows), 40)
+  }
+})
+
+test('deleting a subscription forgets the customers that were served together', async t => {
+  const q = await open(t)
+  await q.publishEvents(lane, [...['a', 'b', 'c', 'd', 'e'].map(key => job(key, 3)), ...many(10, 'z')], 40)
+  await q.consumeEvents(lane, group, 6, fair).then(rows => ack(q, rows))
+  await sleep(60)
+  await q.maintainConsumerEvents()
+  // Six customers and the clock. The five that are done share a member of the ring.
+  assert.deepEqual(await q.ring(), { fair: 2, fairKeys: 7 })
+  await q.deleteConsumerGroup(lane, group)
+  assert.deepEqual(await q.ring(), {})
+})
+
+test('a repeated event next to new bundles is not stored again for several subscriptions', async t => {
+  const q = await bundled(t)
+  await q.createConsumerGroup(lane, 'second')
+  const known = job('lone')
+  await q.publishEvents(lane, [known, ...many(3, 'a')])
+  assert.equal(await q.publishEvents(lane, [...many(3, 'a'), job('b'), known]), 4)
+  await assert.rejects(q.publishEvents(lane, [...many(3, 'a'), { ...known, cost: 7 }]), /conflict/)
+  for (const name of [group, 'second']) {
+    const rows = await q.consumeEvents(lane, name, 100, fair)
+    assert.equal(rows.length, 8)
+    assert.equal(new Set(rows.map(row => row.eventId)).size, 8)
+  }
 })
 
 test('small reads split a bundle and still alternate', async t => {
@@ -613,7 +903,7 @@ test('bundles come back after the shard loses its data', async t => {
   assert.ok(rows.every(row => costs.get(row.eventId) === row.fairKey + row.cost))
 })
 
-for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4]) test(`random use of bundles loses and repeats nothing, ${shards} shards, seed ${seed}`, async t => {
+for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4, 5, 6]) test(`random use of ${seed > 4 ? 'many customers' : 'bundles'} loses and repeats nothing, ${shards} shards, seed ${seed}`, async t => {
   let state = seed * 7919
   const random = n => (state = (state * 48271) % 2147483647) % n
   const q = await bundled(t, { completionGraceMs: seed % 2 ? 0 : 60000, ...shards > 1 && { shards: Array(shards).fill(url) } },
@@ -652,7 +942,7 @@ for (const shards of [1, 3]) for (const seed of [1, 2, 3, 4]) test(`random use o
     const events = Array.from({ length: random(4) }, () => {
       const key = 'c' + random(6), cost = random(2) ? 1 + random(9) : undefined
       return Array.from({ length: 1 + random(90) }, () => {
-        const event = job(key, cost ?? 1 + random(9), random(5) ? undefined : { scheduledAt: new Date(1700000000000) })
+        const event = job(seed > 4 ? 'c' + random(300) : key, cost ?? 1 + random(9), random(5) ? undefined : { scheduledAt: new Date(1700000000000) })
         return { ...event, payload: Buffer.from(event.eventId) }
       })
     }).flat()

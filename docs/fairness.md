@@ -17,6 +17,7 @@ await queue.releaseEvents(1, 'workers', unprocessed.map(event => event.receipt))
 ```
 
 - **Cost.** `cost` is the size of an event, a whole number from 1 to 1,000,000. The default is 1. Shares follow the total cost, not the number of events. A customer with events of cost 10 gets one event for every ten that a customer with events of cost 1 gets.
+- **Order.** Customers with events of the same cost go in the order their work arrived, and one that waits for its next turn is not held up by others that keep arriving. A customer that arrives waits for a few turns at most of those that always have work, so one with small events can pass an earlier one with large events.
 - **Idle customers.** The others use the share of a customer without waiting events. An idle customer does not save up credit for later.
 - **Cost without a key.** An event can have a `cost` and no `fairKey`. Every ordinary read then returns it like any other event.
 - **Rate limits.** Limits of consumer groups, shared groups and quotas count the cost, whether or not the event has a key. With a capacity of 1,000 per second, a subscription claims events with a total cost of 1,000 each second. An event larger than the whole limit waits for an unused window and then takes all of it. Releasing or retrying an event does not refund the limit.
@@ -64,15 +65,16 @@ namespace can hold both kinds.
 
 | Server time per event | Publish | Read | ACK | Memory |
 | --- | --- | --- | --- | --- |
-| No key, packed | 0.6 µs | 0.4 µs | 0.3 µs | 304 B |
-| `strictFair`, or one event per customer and command | 4.3–6.0 µs | 7.6–11.5 µs | 4.2–4.4 µs | 700–860 B |
-| 4 events per customer and command | 3.0 µs | 3.2 µs | 2.1 µs | 526 B |
-| 8 events per customer and command | 1.9 µs | 1.9 µs | 1.2 µs | 410 B |
-| 64 events per customer and command | 0.7 µs | 0.6 µs | 0.3 µs | 314 B |
+| No key, packed | 0.6 µs | 0.3 µs | 0.1 µs | 304 B |
+| `strictFair`, or one event per customer and command | 3.3 µs | 5 µs | 2.3 µs | 700–860 B |
+| 4 events per customer and command | 2.8 µs | 2.3 µs | 0.9 µs | 526 B |
+| 8 events per customer and command | 1.7 µs | 1.3 µs | 0.5 µs | 410 B |
+| 64 events per customer and command | 0.6 µs | 0.4 µs | 0.2 µs | 314 B |
 
 Measured with commands of 1,000 events, random 200-byte payloads and Valkey 9.2 on one
-machine. Smaller reads cost more: with a limit of 10, a read costs 12 µs per event with
-frames of 64 and 18 µs with `strictFair`.
+machine. Smaller reads cost more: with a limit of 10, a read costs 6 µs per event with
+frames of 64 and 11 µs with `strictFair`. Reading customers that arrived one at a time costs
+up to 2 µs more per event, and less if their keys go up in the order they arrived.
 
 Frames help when customers publish several events per command. Prefer
 `publishEvents` and `consumeEvents` over single calls. With several shards, event

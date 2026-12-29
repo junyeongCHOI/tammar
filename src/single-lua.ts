@@ -118,7 +118,7 @@ call('HSET',f,'left',a[4]-1,'t'..ARGV[3],'A'..now..row..ARGV[4]..string.char(#AR
 return now..a[1]..row
 `;
 
-const forgetShared = String.raw`
+export const turnOne = gate + String.raw`
 local function forgetShared(f,previous,id,history)
     if #history==74 then
         redis.call('HDEL',f,previous,id,'a'..id,'t'..string.sub(history,2,37),'t'..string.sub(history,39,74))
@@ -128,9 +128,6 @@ local function forgetShared(f,previous,id,history)
     for i=1,#history,37 do keys[#keys+1]='t'..string.sub(history,i+1,i+36) end
     redis.call('HDEL',f,unpack(keys))
 end
-`;
-
-export const turnOne = gate + forgetShared + String.raw`
 local previous='t'..ARGV[2]
 local balance='~'..ARGV[1]
 local a=call('HMGET',f,'@'..ARGV[1],'first','end','left','shape',previous,balance)
@@ -203,34 +200,6 @@ if multi then
 end
 call('HSET',f,'left',a[4]-1,'t'..ARGV[3],slot..now..row..worker..string.char(#worker))
 return now..a[1]..row
-`;
-
-// A live compact receipt needs no budget setup or packet decoding.
-export const directAck = String.raw`
-if op=='e:ack' and #p.ids==1 then
-    singleRoute=call('HGET',F,'p')
-    if singleRoute and (not p.layout or call('HGET',G,'#gate')==p.layout)
-        and now<tonumber(call('HGET',F,'end')) then
-        local reply=call('HGET',F,'@'..p.lane..(string.byte(singleRoute)==83 and '|1|' or '|0|')..p.name)
-        if reply then
-            local token=p.ids[1]
-            local field='t'..token
-            local v=call('HGET',F,field)
-            if not v then return 0 end
-            if #reply==22 then call('HDEL',F,field,string.sub(v,28,63)); return 1 end
-            local slot=string.sub(reply,1,1)
-            if string.sub(v,1,2)=='+'..slot then return p.turn and 0 or 1 end
-            if string.sub(v,1,1)~=slot then return 0 end
-            local id=string.sub(v,15,50)
-            local history=call('HGET',F,'a'..id) or ''
-            if #history==37*(tonumber(call('HGET',F,'shape'))-1) then
-                ${forgetShared}
-                forgetShared(F,field,id,history)
-            else call('HSET',F,field,'+'..slot,'a'..id,history..slot..token) end
-            return 1
-        end
-    end
-end
 `;
 
 // Grant at most the smallest shared balance. Subscriber balances are independent.

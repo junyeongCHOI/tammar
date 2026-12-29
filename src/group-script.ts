@@ -1,45 +1,5 @@
+import { only } from './only-lua.js';
 import { drainSingle } from './single-lua.js';
-export const counterLua = String.raw`
--- Store unsigned counts as decimal strings. Only the low nine digits and
--- a bounded request ever enter Lua arithmetic together.
-local function parts(v)
-    if #v<=9 then return 0,tonumber(v) end
-    return tonumber(string.sub(v,1,-10)),tonumber(string.sub(v,-9))
-end
-local function plus(v,n)
-    if #v<=9 then return tostring(tonumber(v)+n) end
-    local hi,lo=parts(v)
-    lo=lo+n
-    if lo>=1000000000 then hi=hi+1; lo=lo-1000000000 end
-    if lo<0 then hi=hi-1; lo=lo+1000000000 end
-    if hi==0 then return tostring(lo) end
-    return string.format('%.0f%09d',hi,lo)
-end
-local function spare(capacity,used,limit)
-    if not capacity then return limit end
-    -- Canonical decimal strings compare exactly even beyond the safe integer range.
-    if limit==1 then return (#capacity>#used or (#capacity==#used and capacity>used)) and 1 or 0 end
-    if #capacity<=9 and #used<=9 then
-        local left=tonumber(capacity)-tonumber(used)
-        if left<=0 then return 0 end
-        return left<limit and left or limit
-    end
-    local ch,cl=parts(capacity)
-    local uh,ul=parts(used)
-    if ch>uh+1 then return limit end
-    if ch<uh then return 0 end
-    return math.min(limit,math.max(0,(ch-uh)*1000000000+cl-ul))
-end
-local function window(q)
-    local width=q.seconds*1000
-    return now-now%width
-end
-local function roll(q,start)
-    q.start=start; q.used='0'; q.reserve=0
-    q.credit=nil; q.exhausted=nil; q.drained=nil; q.growth=nil; q.jointMax=nil
-end
-`;
-
 // Why a subscription cannot be declared again with other settings.
 export const consumerConflict = String.raw`
 local function consumerConflict(g,filters,config)
@@ -151,7 +111,7 @@ export const groupBudgetLua = String.raw`
 -- During a simple edit, dispatch can still serve unrelated lanes.
 local editing
 local function bindings(lane)
-    local value=call('HGET',G,'l'..lane)
+    local value=lane==p.lane and eventState.links or call('HGET',G,'l'..lane)
     return value and decode(value) or {}
 end
 -- Within one script, identical balances stay identical when every lane charges
@@ -180,65 +140,6 @@ local function coalesce(names,rows,indexed)
 end
 -- One atomic poll can visit both modes of several lanes sharing the same quotas.
 local budgetLanes,budgetRows,budgetWrites,templates
-local function loadBudgets(hints,plain,linksOnly)
-    local lanes,fields,rows={},{},{}
-    for _,hint in ipairs(hints) do
-        local lane=plain and hint or string.sub(hint,2)
-        if not lanes[lane] then
-            lanes[lane]=#fields+1
-            fields[#fields+1]='l'..lane
-        end
-    end
-    local links=call('HMGET',G,unpack(fields))
-    local lists={}
-    fields={}
-    for lane,index in pairs(lanes) do
-        local raw=links[index] or ''
-        local names=lists[raw]
-        if not names then
-            names=raw~='' and decode(raw) or {}
-            if #names>512 then return end
-            for i,name in ipairs(names) do
-                local key='q'..name
-                names[i]=key
-                if not rows[key] then fields[#fields+1]=key; rows[key]=true end
-            end
-            -- Bound the total preload even when campaigns have disjoint policies.
-            if #fields>1024 then return end
-            lists[raw]=names
-        end
-        lanes[lane]=names
-    end
-    if linksOnly then return lanes end
-    local paused=editing and rows[editing] and {[editing]=true}
-    local budgetCount=#fields
-    if #fields>0 then
-        local raw=call('HMGET',G,unpack(fields))
-        for i,key in ipairs(fields) do
-            local value=raw[i]
-            rows[key]=value
-            if (op=='e:dispatch' or p.scan) and value and string.find(value,'"state":"PAUSED"',1,true) then
-                paused=paused or {}
-                paused[key]=true
-            end
-        end
-    end
-    if not plain and budgetCount>=8 and not paused then
-        local raw,names=next(lists)
-        if not next(lists,raw) then coalesce(names,rows,true) end
-    end
-    budgetLanes,budgetRows,budgetWrites=lanes,rows,{}
-    templates=not plain and budgetCount>=8 and {}
-    if paused then
-        local skip={}
-        for lane,names in pairs(lanes) do
-            for _,key in ipairs(names) do
-                if paused[key] then skip[lane]=true; break end
-            end
-        end
-        return skip
-    end
-end
 local function policies(lane)
     local names=bindings(lane)
     local n=#names
@@ -280,7 +181,44 @@ local function canPublish(lane)
     return true
 end
 
-${counterLua}
+-- Store unsigned counts as decimal strings. Only the low nine digits and
+-- a bounded request ever enter Lua arithmetic together.
+local function parts(v)
+    if #v<=9 then return 0,tonumber(v) end
+    return tonumber(string.sub(v,1,-10)),tonumber(string.sub(v,-9))
+end
+local function plus(v,n)
+    if #v<=9 then return tostring(tonumber(v)+n) end
+    local hi,lo=parts(v)
+    lo=lo+n
+    if lo>=1000000000 then hi=hi+1; lo=lo-1000000000 end
+    if lo<0 then hi=hi-1; lo=lo+1000000000 end
+    if hi==0 then return tostring(lo) end
+    return string.format('%.0f%09d',hi,lo)
+end
+local function spare(capacity,used,limit)
+    if not capacity then return limit end
+    -- Canonical decimal strings compare exactly even beyond the safe integer range.
+    if limit==1 then return (#capacity>#used or (#capacity==#used and capacity>used)) and 1 or 0 end
+    if #capacity<=9 and #used<=9 then
+        local left=tonumber(capacity)-tonumber(used)
+        if left<=0 then return 0 end
+        return left<limit and left or limit
+    end
+    local ch,cl=parts(capacity)
+    local uh,ul=parts(used)
+    if ch>uh+1 then return limit end
+    if ch<uh then return 0 end
+    return math.min(limit,math.max(0,(ch-uh)*1000000000+cl-ul))
+end
+local function window(q)
+    local width=q.seconds*1000
+    return now-now%width
+end
+local function roll(q,start)
+    q.start=start; q.used='0'; q.reserve=0
+    q.credit=nil; q.exhausted=nil; q.drained=nil; q.growth=nil; q.jointMax=nil
+end
 local needsCredit=false
 local function available(q,requested)
     local n=spare(q.credit or q.slice or q.capacity,q.used,requested)
@@ -298,29 +236,6 @@ local function eligible(q,spent)
     if current and q.jointMax==0 then return false end
     local cap=current and q.exhausted and (q.credit or q.slice) or q.capacity
     return spare(cap,current and q.used or '0',spent+1)>spent
-end
--- Only a short joint claim needs the global bound. Independent readers can spend the remainder.
-local function canBorrow(lane,width,subscriber,pending)
-    if subscriber and not eligible(subscriber,pending or 0) then return false end
-    local names,rows
-    if p.scan and budgetRows then names,rows=budgetLanes[lane],budgetRows
-    else names,rows=policies(lane) end
-    for i,key in ipairs(names) do
-        local raw=rows[rows==budgetRows and key or i]
-        local q
-        if type(raw)=='table' then
-            -- A compact row only holds its shard slice. Restore the total with this turn's charges.
-            q=raw.prefix and decode(raw.prefix..plus(raw.used,raw.delta)..'"}') or raw
-        else q=raw and decode(raw) end
-        if not q or (p.scan and not eligible(q,0)) then return false end
-        if q and q.capacity then
-            local start=window(q)
-            local current=q.start==start
-            if current and (q.exhausted or (q.jointMax and q.jointMax<width)) then return false end
-            if spare(q.capacity,current and q.used or '0',width)<width then return false end
-        end
-    end
-    return true
 end
 -- A single exhausted dimension blocks borrowing for the whole lane.
 local function blocked(names,rows,first)
@@ -492,6 +407,94 @@ local function charge(lane,count)
     end
     if updates then writeCharges(policiesToCharge,updates) end
 end
+
+${only("singleRoute~=false or op=='e:prime'", drainSingle)}
+`;
+
+// Only a poll over several lanes loads their budgets together.
+export const pollBudgetLua = String.raw`
+local function loadBudgets(hints,plain,linksOnly)
+    local lanes,fields,rows={},{},{}
+    for _,hint in ipairs(hints) do
+        local lane=plain and hint or string.sub(hint,2)
+        if not lanes[lane] then
+            lanes[lane]=#fields+1
+            fields[#fields+1]='l'..lane
+        end
+    end
+    local links=call('HMGET',G,unpack(fields))
+    local lists={}
+    fields={}
+    for lane,index in pairs(lanes) do
+        local raw=links[index] or ''
+        local names=lists[raw]
+        if not names then
+            names=raw~='' and decode(raw) or {}
+            if #names>512 then return end
+            for i,name in ipairs(names) do
+                local key='q'..name
+                names[i]=key
+                if not rows[key] then fields[#fields+1]=key; rows[key]=true end
+            end
+            -- Bound the total preload even when campaigns have disjoint policies.
+            if #fields>1024 then return end
+            lists[raw]=names
+        end
+        lanes[lane]=names
+    end
+    if linksOnly then return lanes end
+    local paused=editing and rows[editing] and {[editing]=true}
+    local budgetCount=#fields
+    if #fields>0 then
+        local raw=call('HMGET',G,unpack(fields))
+        for i,key in ipairs(fields) do
+            local value=raw[i]
+            rows[key]=value
+            if (op=='e:dispatch' or p.scan) and value and string.find(value,'"state":"PAUSED"',1,true) then
+                paused=paused or {}
+                paused[key]=true
+            end
+        end
+    end
+    if not plain and budgetCount>=8 and not paused then
+        local raw,names=next(lists)
+        if not next(lists,raw) then coalesce(names,rows,true) end
+    end
+    budgetLanes,budgetRows,budgetWrites=lanes,rows,{}
+    templates=not plain and budgetCount>=8 and {}
+    if paused then
+        local skip={}
+        for lane,names in pairs(lanes) do
+            for _,key in ipairs(names) do
+                if paused[key] then skip[lane]=true; break end
+            end
+        end
+        return skip
+    end
+end
+-- Only a short joint claim needs the global bound. Independent readers can spend the remainder.
+local function canBorrow(lane,width,subscriber,pending)
+    if subscriber and not eligible(subscriber,pending or 0) then return false end
+    local names,rows
+    if p.scan and budgetRows then names,rows=budgetLanes[lane],budgetRows
+    else names,rows=policies(lane) end
+    for i,key in ipairs(names) do
+        local raw=rows[rows==budgetRows and key or i]
+        local q
+        if type(raw)=='table' then
+            -- A compact row only holds its shard slice. Restore the total with this turn's charges.
+            q=raw.prefix and decode(raw.prefix..plus(raw.used,raw.delta)..'"}') or raw
+        else q=raw and decode(raw) end
+        if not q or (p.scan and not eligible(q,0)) then return false end
+        if q and q.capacity then
+            local start=window(q)
+            local current=q.start==start
+            if current and (q.exhausted or (q.jointMax and q.jointMax<width)) then return false end
+            if spare(q.capacity,current and q.used or '0',width)<width then return false end
+        end
+    end
+    return true
+end
 local function saveBudgets()
     local updates={}
     for name,q in pairs(budgetWrites) do
@@ -507,12 +510,9 @@ local function saveBudgets()
     end
     writeCharges(budgetRows,updates)
 end
-
-${drainSingle}
 `;
 
-export const groupLua = String.raw`
-if p.blocked then return redis.error_reply('ERR '..p.blocked) end
+export const denialLua = String.raw`
 -- A short poll is valid only for the same policies and shard transfer.
 local function eligibilityVersion()
     if p.layout then
@@ -534,10 +534,38 @@ if (op=='e:pages' and p.ids) or p.coalesced then
     singleRoute=call('HGET',F,'p')
     if singleRoute then return -4 end
 end
-if op~='g:maintain' and op~='l:tick' then
-    local early=syncSingle()
-    if early~=nil then return early end
-end
+`;
+
+// Apply the edits of a revision to every shard at once.
+const stagedLua = String.raw`
+    if not staged then return applyGroup(op,p) end
+    local answers={}
+    for i,item in ipairs(p.items or {p}) do
+        item.rev=p.rev
+        item.layout=p.layout
+        local value=applyGroup(item.op or op,item)
+        answers[i]=type(value)=='table' and '!'..value.err or value
+    end
+    for _,item in ipairs(p.adjust) do
+        local q=staged[item.key]
+        if q then adjustPolicy(q,item) end
+    end
+    -- Store the policy changes with their replay marker and individual replies.
+    local reply=p.items and encode(answers) or answers[1]
+    local fields={'#applied',p.rev,'#reply',reply}
+    if p.open and not string.find(reply,'!',1,true) then
+        fields[5]='#gate'; fields[6]=p.layout; fields[7]='#done'; fields[8]=p.rev
+    end
+    for key,q in pairs(staged) do
+        fields[#fields+1]=key
+        fields[#fields+1]=encode(q)
+    end
+    call('HSET',G,unpack(fields))
+    return reply
+`;
+
+// A shard checks a deletion with its peers before any of them applies it.
+export const groupLua = (sharded: boolean) => String.raw`
 if string.sub(op,1,2)=='g:' then
     local function policy(key)
         local value=call('HGET',G,'q'..key)
@@ -564,10 +592,10 @@ if string.sub(op,1,2)=='g:' then
         if p.totals~=nil then rows[#p.keys+1]=call('HGET',G,'#done') or '0' end
         return rows
     end
-    local staged=(op=='g:batch' or (op=='g:rate' and p.rev)) and {}
+    ${sharded ? "local staged=(op=='g:batch' or (op=='g:rate' and p.rev)) and {}" : ''}
     local function savePolicy(key,q)
-        if staged then staged['q'..key]=q
-        elseif p.change then call('HSET',G,'q'..key,encode(q),'#policy',p.change)
+        ${sharded ? "if staged then staged['q'..key]=q return end" : ''}
+        if p.change then call('HSET',G,'q'..key,encode(q),'#policy',p.change)
         else call('HSET',G,'q'..key,encode(q)) end
     end
     local function sleepDue(q)
@@ -716,12 +744,10 @@ if string.sub(op,1,2)=='g:' then
         if op=='g:maintain' then return tickGroups(p.limit,p.background) end
         if op=='g:delete' or op=='g:deleteQuota' or op=='g:deleteConsumer' then
             local identity=p.removal
-            if not p.rev then
-            ${removalLua}
-                local reason
-                reason,identity=removalBlocked(op,p)
-                if reason then return invalid(reason) end
-            end
+            ${sharded ? '' : String.raw`${removalLua}
+            local reason
+            reason,identity=removalBlocked(op,p)
+            if reason then return invalid(reason) end`}
             if not identity then return invalid('Missing deletion preflight') end
             local function clearRetention(id)
                 if not call('HGET',G,'#retention:'..id) then return end
@@ -844,7 +870,7 @@ if string.sub(op,1,2)=='g:' then
         if op=='g:state' and q.state==p.state then return 'true' end
         local resume=op=='g:rate' and p.resume and q.state~='ACTIVE'
         if op=='g:rate' and not resume and q.capacity==nullable(p.capacity) and q.seconds==p.seconds then
-            if staged then savePolicy(key,q) end
+            ${sharded ? 'if staged then savePolicy(key,q) end' : ''}
             return 'true'
         end
         if q.state=='CANCELLED' then return invalid('Group cancelled') end
@@ -874,29 +900,6 @@ if string.sub(op,1,2)=='g:' then
         savePolicy(key,q)
         return 'true'
     end
-    if not staged then return applyGroup(op,p) end
-    local answers={}
-    for i,item in ipairs(p.items or {p}) do
-        item.rev=p.rev
-        item.layout=p.layout
-        local value=applyGroup(item.op or op,item)
-        answers[i]=type(value)=='table' and '!'..value.err or value
-    end
-    for _,item in ipairs(p.adjust) do
-        local q=staged[item.key]
-        if q then adjustPolicy(q,item) end
-    end
-    -- Store the policy changes with their replay marker and individual replies.
-    local reply=p.items and encode(answers) or answers[1]
-    local fields={'#applied',p.rev,'#reply',reply}
-    if p.open and not string.find(reply,'!',1,true) then
-        fields[5]='#gate'; fields[6]=p.layout; fields[7]='#done'; fields[8]=p.rev
-    end
-    for key,q in pairs(staged) do
-        fields[#fields+1]=key
-        fields[#fields+1]=encode(q)
-    end
-    call('HSET',G,unpack(fields))
-    return reply
+    ${sharded ? stagedLua : 'return applyGroup(op,p)'}
 end
 `;

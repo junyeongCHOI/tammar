@@ -591,10 +591,6 @@ export class Queue extends LegacyQueue {
       if (names) route.push(names);
       return route;
     });
-    if (keyed && this.packFair) {
-      const packed = await this.commitFair(lane, b, bodies(), typeAt, timeAt, guard, validateOnly);
-      if (packed) return packed;
-    }
     let hashes: Buffer | undefined;
     const signatures = () => (hashes ??= signFrames(b.frames ?? [b.bodies], count,
       lane, b.commonType ?? typeAt, timestamp, uniform, bodies));
@@ -698,6 +694,15 @@ export class Queue extends LegacyQueue {
       return result;
     };
     if (b.fresh && !validateOnly) return commitFresh(b.fresh);
+    if (keyed && this.packFair) {
+      const packed = await this.commitFair(lane, b, bodies(), typeAt, timeAt, guard, validateOnly);
+      if (packed) return packed;
+      if (packed === false) {
+        const fresh = await checkItems();
+        if (validateOnly || !fresh.includes(true)) return fresh;
+        if (b.fresh) return commitFresh(b.fresh);
+      }
+    }
     let plain = 0;
     // A frame of one event costs more than its own record.
     if (this.pack && this.frame && packable && (this.fanoutGroups || count >= 2 * (routes ? b.frames!.length : 1)) &&
@@ -824,11 +829,14 @@ export class Queue extends LegacyQueue {
     );
   }
 
-  /** Give each customer's events frames of their own. Resolves to nothing if they need individual handling. */
+  /**
+   * Give each customer's events frames of their own. Resolves to false if some of them are stored already,
+   * and to nothing if they need individual handling.
+   */
   private async commitFair(
     lane: string, b: Batch, bodies: Buffer[], typeAt: (i: number) => string, timeAt: (i: number) => number | false,
     guard: (type: string) => string[] | undefined, validateOnly?: boolean
-  ): Promise<boolean[] | undefined> {
+  ): Promise<boolean[] | false | undefined> {
     const count = b.ids.length;
     const groups = new Map<string, { type: string; key: string; at: number | false; rows: number[]; costs: number[]; names?: Set<string> }>();
     for (let i = 0; i < count; i++) {
@@ -848,7 +856,7 @@ export class Queue extends LegacyQueue {
     if (validateOnly) {
       const fair = [...groups.values()].map((g): FairEntry => [g.type, g.key, 1, g.at, g.names ? [...g.names] : false]);
       const ok = await this.engine.run('e:pack', publication({ lane, ids: b.ids, packedIds: b.packedIds, validateOnly, fair }, required), [], fairIndexes);
-      return ok === 1 ? [] : undefined;
+      return ok === 1 ? [] : Array.isArray(ok) ? false : undefined;
     }
     const frames: Buffer[] = [], sizes: [string, number][] = [], fair: FairEntry[] = [], order: number[] = [];
     const lone: [number, FairEntry][] = [];
@@ -886,7 +894,7 @@ export class Queue extends LegacyQueue {
       lane, ids: order.map(i => b.ids[i]), ttl: b.ttl ?? false, frames: sizes, fair,
       signatures: this.engine.grace ? Buffer.concat(order.map(i => Buffer.from(sign(i), 'base64url'))) : undefined,
     }, required), frames, fairIndexes);
-    return accepted === 1 ? new Array<boolean>(count).fill(true) : undefined;
+    return accepted === 1 ? new Array<boolean>(count).fill(true) : Array.isArray(accepted) ? false : undefined;
   }
 
   // Only selectBodies may expose bytes from a cached frame.

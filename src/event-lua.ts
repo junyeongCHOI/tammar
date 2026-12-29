@@ -2,13 +2,15 @@ import { persistLua, progressLua, restoreLua } from './persist-lua.js';
 import { retireEvents } from './retention-lua.js';
 import { MAX_MS } from './types.js';
 import { primeSingle } from './single-lua.js';
-import { EVENT_PAGE_BYTES, PAGE_FRAMES } from './events.js';
+import { PAGE_FRAMES } from './events.js';
 import { MAX_FANOUT } from './fanout.js';
 import { dispatchLua } from './dispatch-lua.js';
 import { jointLua } from './joint-lua.js';
 import { consumerConflict } from './group-script.js';
 import { fairClaim, fairHelpers, fairPublish } from './fair-lua.js';
+import { bulk, claimPage, prefixed, sizes } from './page-lua.js';
 import { frameLua, leaseLua, packetLua } from './packet-lua.js';
+import { NOT_CONSUMING, only } from './only-lua.js';
 import { publicationChecks, publicationDigests } from './publication-lua.js';
 
 // Renaming takes about 2 us per event, so a full state blocks the server for under 10 ms once.
@@ -58,14 +60,14 @@ if (emptyClaim or op=='e:stats' or op=='e:sweep') and not p.rev and not p.ticket
     and not p.blocked and not p.coalesced and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     singleRoute=call('HGET',F,'p')
     local ok=redis.acl_check_cmd
-    if not singleRoute and ok('HGET',S,'#bin') and (not A or eventState.canDispatch(ok)) then
-        local bin=call('HGET',S,'#bin')
+    local bin=not singleRoute and redis.pcall('HGET',S,'#bin')
+    if not singleRoute and type(bin)~='table' and (not A or eventState.canDispatch(ok)) then
         if bin and bin~='2' then return redis.error_reply('ERR unsupported ID layout') end
         if op=='e:stats' then return eventState.stats() end
-        if eventState.canSettle(ok,true)
-            and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
-            and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
-            if op=='e:sweep' then return 0 end
+        local due=redis.pcall('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)
+        if not due.err and not due[1] then due=redis.pcall('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1) end
+        if op=='e:sweep' and not due.err and not due[1] then return 0 end
+        if op=='e:claim' and not due.err and not due[1] and eventState.canSettle(ok,true) then
             -- Missing permissions fall back to the normal claim checks.
             if ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
                 and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x') then
@@ -148,21 +150,16 @@ function ackShared(token,gid)
         end
     end
 end
-if op=='e:ack' and #p.ids==1 and not singleRoute and not A and string.byte(p.ids[1],15)==52
-    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
-    local reply=ackShared(p.ids[1])
-    if reply then return reply end
-end
 `;
 
 export const sharedAck = String.raw`
--- Single writes never sweep pending deliveries. Dispatch still checks its index permissions.
+-- Events of one type for a customer each come as columns. Only their IDs are needed until they are stored.
+if p.rows then p.items={struct.unpack(string.rep('c36',#p.rows.keys),p.rows.ids)}; p.items[#p.rows.keys+1]=nil end
 local singlePublish=op=='e:publish' and #p.items==1
-local eventState={}
 function eventState.rawId(id)
-    local a,b,c,d,e,f=string.match(id,'^(........)%-(....)%-(....)%-(....)%-(........)(....)$')
-    return struct.pack('>I4I2I2I2I4I2',tonumber(a,16),tonumber(b,16),tonumber(c,16),
-        tonumber(d,16),tonumber(e,16),tonumber(f,16))
+    local sub=string.sub
+    return struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),tonumber(sub(id,15,18),16),
+        tonumber(sub(id,20,23),16),tonumber(sub(id,25),16))
 end
 local ackRecords,ackShared=eventState
 if not singlePublish or A then
@@ -240,6 +237,101 @@ local function fits(cost,spent)
 end
 `;
 
+const eventChecks = String.raw`
+local function dueError(key)
+    local head=redis.pcall('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)
+    if head.err then return head end
+    if head[1] then dueWork=true end
+end
+local function eventKeysError(sweep,ttl)
+    publicationBodies=eventState.bodies or redis.pcall('HLEN',B)
+    if type(publicationBodies)=='table' then return publicationBodies end
+    return keyError('ZCARD',R)
+        or (not sweep and ttl and keyError('ZCARD',T))
+        or (sweep and (dueError(T) or dueError(H) or keyError('ZCARD',D)))
+        or (A and keyError('ZCARD',A))
+end
+local function packetCounters()
+    if counters then return unpack(counters,1,4) end
+    if redis.acl_check_cmd('HMGET',S,'seq') then
+        return unpack(call('HMGET',S,'seq','ready','timers','history'))
+    end
+    return call('HGET',S,'seq'),call('HGET',S,'ready'),call('HGET',S,'timers'),call('HGET',S,'history')
+end
+`;
+
+const deadDelivery = String.raw`
+local function deadDelivery(id,raw,record)
+    if raw==nil then raw=call('HGET',S,'e:'..id) end
+    if raw and string.byte(raw)==64 then return packets().expiredDelivery(raw,gid,id) end
+    return delivery(row(gid,id),id,nil,raw,record)
+end
+`;
+
+// Store new events of one type for a customer each. Anything else, such as a known ID, is left to the
+// general path, one item at a time.
+const publishRows = String.raw`
+local reply=(function()
+    local rows,ids=p.rows,p.items
+    local keys,n,ones=rows.keys,#ids,{}
+    local dest=recipients(publishedRoute,rows.type,p.lane)
+    if #dest~=1 or escapes or (p.requiredGroups and not includesGroups(dest,p.requiredGroups,p.lane)) then return end
+    local fields
+    if rawIds then fields={struct.unpack(string.rep('c16',n),ARGV[3])}; fields[n+1]=nil
+    else ${prefixed('fields', "'s:'", 'ids')} end
+    local known=eventState.prior or call('HMGET',S,unpack(fields))
+    for i=1,n do
+        if known[i] then return end
+        ones[i]=1
+    end
+    if p.validateOnly then return ones end
+    local serial=redis.pcall('HINCRBY',S,'seq',1)
+    if type(serial)=='table' then return serial end
+    rememberRoute(p.lane,remembered or publishedRoute.update)
+    wake(B,S,H,nil,publicationBodies)
+    local gid,expiry=dest[1],p.ttl and string.format('%.0f',now+p.ttl)
+    local stamp=stampMs(now)..':'..ts(serial)
+    local count,costs,encoded=string.rep('%04d',n),rows.costs,rows.enc
+    for i=1,n do known[i]=i end
+    local places={struct.unpack(string.rep('c4',n),string.format(count,unpack(known)))}
+    local signatures={struct.unpack(string.rep('c43',n),rows.sigs)}
+    local head,queue='!["'..gid..'","'..rows.type..'#',gid..'|2|'
+    local plain='",false,'..(expiry or 'false')..',false,"'..stamp
+    local packed='",false,'..(expiry or 'false')..',true,"'..stamp
+    local bodies,records,entries={},{},{}
+    for i=1,n do
+        local id,key,place=ids[i],keys[i],places[i]
+        local cost=rows.cost or costs[i]
+        local a,b=2*i-1,2*i
+        bodies[a]=id; bodies[b]=ARGV[3+i]
+        records[a]=fields[i]
+        records[b]=signatures[i]..head..cost..'#'..key
+            ..((encoded==true or encoded and encoded[i]) and packed or plain)..place..compactTail
+        entries[a]='0'
+        entries[b]=queue..key..'\001'..stamp..place..':'..cost..':'..id
+        fair.note(gid,key,cost)
+    end
+    eventState.bulk('HSET',B,bodies)
+    eventState.bulk('HSET',S,records)
+    eventState.bulk('ZADD',R,entries)
+    if expiry then
+        local timers
+        ${prefixed('timers', "gid..':'", 'ids')}
+        for i=n,1,-1 do timers[2*i]=timers[i]; timers[2*i-1]=expiry end
+        eventState.bulk('ZADD',T,timers)
+    end
+    fair.join()
+    sweep(n)
+    return ones
+end)()
+if reply then return reply end
+for i,id in ipairs(p.items) do
+    local rows=p.rows
+    p.items[i]={id,string.sub(rows.sigs,43*i-42,43*i),rows.type..'#'..(rows.cost or rows.costs[i])..'#'..rows.keys[i],
+        false,i,false,rows.enc==true or rows.enc and rows.enc[i] or false}
+end
+`;
+
 // All index changes, quota charges and state transitions run in one slot.
 // S contains metadata only; B owns each body or compressed frame exactly once.
 export const eventLua = String.raw`
@@ -250,13 +342,7 @@ if p.denied and ((op=='e:ready' and #p.lanes==0)
         and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then return {} end
     if op=='e:pages' and p.denied[4] then return -6 end
 end
-local pageBytes=${EVENT_PAGE_BYTES}
-local function bodySize(data,enc)
-    if not enc then return #data end
-    local a,b,c,d=string.byte(data,11,14)
-    return math.max(#data,((a*256+b)*256+c)*256+d)
-end
-local function config(k)
+${sizes}local function config(k)
     local v=call('HGET',C,k)
     if v then return decode(v) end
 end
@@ -377,12 +463,13 @@ if not singlePublish then
     ${claimHelpers}
 end
 if not singlePublish or p.fair then
+    ${bulk}
     ${fairHelpers}
 end
 ${fairPublish}
 -- With no overdue timers, a new shared delivery needs only a lease and a charge.
-local firstDue,firstGroup,layout
-if op=='e:claim' and p.limit==1 and p.decode and not p.fair and (not p.previous or string.byte(p.previous,15)==52)
+local firstDue,firstGroup,layout=eventState.page,eventState.gid,eventState.layout
+if op=='e:claim' and p.limit==1 and not eventState.tried and p.decode and not p.fair and (not p.previous or string.byte(p.previous,15)==52)
     and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
     and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
     firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
@@ -444,7 +531,7 @@ end
 local counters
 if layout==nil then
     if op=='e:pack' and redis.acl_check_cmd('HMGET',S,'seq') then
-        counters=call('HMGET',S,'seq','ready','timers','history','#bin')
+        counters=eventState.counters or call('HMGET',S,'seq','ready','timers','history','#bin')
         layout=counters[5]
     else layout=call('HGET',S,'#bin') end
     if layout and layout~='2' then return err('unsupported ID layout') end
@@ -615,38 +702,20 @@ if op=='e:publish' or op=='e:pack' or op=='e:prime' or op=='e:renew' then
     end
     ${primeSingle}
 end
-${publicationChecks}
 -- Only publication can change the body count between preflight and wake.
 local publicationBodies
 -- These probes also prove whether the publication sweep has any work.
 local dueWork=false
-local function dueError(key)
-    local head=redis.pcall('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)
-    if head.err then return head end
-    if head[1] then dueWork=true end
-end
-local function eventKeysError(sweep,ttl)
-    publicationBodies=redis.pcall('HLEN',B)
-    if type(publicationBodies)=='table' then return publicationBodies end
-    return keyError('ZCARD',R)
-        or (not sweep and ttl and keyError('ZCARD',T))
-        or (sweep and (dueError(T) or dueError(H) or keyError('ZCARD',D)))
-        or (A and keyError('ZCARD',A))
-end
-local function packetCounters()
-    if counters then return unpack(counters,1,4) end
-    if redis.acl_check_cmd('HMGET',S,'seq') then
-        return unpack(call('HMGET',S,'seq','ready','timers','history'))
-    end
-    return call('HGET',S,'seq'),call('HGET',S,'ready'),call('HGET',S,'timers'),call('HGET',S,'history')
-end
+${only(NOT_CONSUMING, publicationChecks + eventChecks)}
 -- One subscriber fits in the deduplication field. Return that field and its ready entry.
-local function compact(gid,x,due,ex,order)
-    order=stampMs(due)..':'..order
-    local a=p.grace>0 and {gid,x[3],x[4],ex,x[7],order,false,false,false,p.grace}
-        or {gid,x[3],x[4],ex,x[7],order}
-    return x[2]..'!'..encode(a),
-        fair and fair.entry(gid,x[3],x[4],order,x[1]) or prefix(gid,x[4])..order..':'..x[1]
+-- A request without backslashes has no names to escape.
+local compactTail=(p.grace or 0)>0 and '",false,false,false,'..p.grace..']' or '"]'
+local escapes=string.find(ARGV[2],'\\',1,true)
+local function compact(gid,x,ex,order,cost,key)
+    local kind=escapes and string.sub(encode(x[3]),2,-2) or x[3]
+    return x[2]..'!["'..gid..'","'..kind..'",'..(x[4] or 'false')..','..(ex or 'false')
+        ..(x[7] and ',true,"' or ',false,"')..order..compactTail,
+        fair and fair.entry(gid,x[3],x[4],order,x[1],cost,key) or prefix(gid,x[4])..order..':'..x[1]
 end
 eventState.fair,eventState.compact,eventState.share=fair,compact,share
 if singlePublish and not p.validateOnly then
@@ -660,7 +729,7 @@ end
 if singlePublish and not p.validateOnly and not A and not p.packed then
     local x=p.items[1]
     local id=x[1]
-    publishedRoute,remembered=routing(p.lane)
+    publishedRoute,remembered=routing(p.lane,eventState.route)
     local dest=recipients(publishedRoute,x[3],p.lane)
     local sigKey=skey(id)
     if #dest>0 and #dest<=64 and call('HEXISTS',S,sigKey)==0 then
@@ -682,7 +751,7 @@ if singlePublish and not p.validateOnly and not A and not p.packed then
         if #dest>1 then
             share(id,x[2],{kind=x[3],at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[7]},dest,due,ts(serial)..'0001')
         else
-            local record,entry=compact(gid,x,due,ex,ts(serial)..'0001')
+            local record,entry=compact(gid,x,ex,stampMs(due)..':'..ts(serial)..'0001')
             call('HSET',S,sigKey,record)
             call('ZADD',R,0,entry)
             if ex then call('ZADD',T,ex,row(gid,id)) end
@@ -690,6 +759,9 @@ if singlePublish and not p.validateOnly and not A and not p.packed then
         if fair then fair.join() end
         return {1}
     end
+end
+if op=='e:publish' and not eventState.bulk then
+    ${bulk}
 end
 
 -- Wide packets keep one JSON object. Literal newlines isolate the member map
@@ -702,38 +774,39 @@ ${leaseLua}
 -- sparse delivery and publication helpers. A short/partial frame still uses
 -- the ordinary page loop, with the same first candidate and timer snapshot.
 local firstPacket,firstPolicy,firstLimit
-if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair
+if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair and not eventState.tried
     and not p.previous and not p.ids then
     local ok=redis.acl_check_cmd
-    if canSettle(ok,true) and ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
-        and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')
+    if ok('HGET',G,'x') and ok('HMGET',G,'x') and ok('HGET',C,'x') and ok('ZRANGEBYLEX',R,'-','+')
+        and ok('ZRANGEBYSCORE',T,'-inf',now) and ok('ZRANGEBYSCORE',H,'-inf',now)
         and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
         and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
-        firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
-        firstPolicy=firstGroup and call('HGET',C,'g:'..firstGroup)
+        firstGroup=firstGroup or call('HGET',C,'n:'..p.lane..':'..p.name)
+        firstPolicy=eventState.raw or firstGroup and call('HGET',C,'g:'..firstGroup)
         if not firstPolicy then return err('unknown consumer group') end
         local pre='['..prefix(firstGroup,p.scheduled)
         firstDue=call('ZRANGEBYLEX',R,pre,pre..stampMs(now)..'~','LIMIT',0,1)
         local entry=firstDue[1]
         if not entry then return {} end
-        if string.byte(entry,-37)==64 then
-            local key=string.sub(entry,-37)
-            firstPacket=call('HGET',S,'P:'..key)
-            if firstPacket and string.byte(firstPacket,2)==p.limit then
-                local g=decode(firstPolicy)
-                local open,policy=activePolicy(g,firstPolicy)
-                if not open then return {} end
-                local n=allowance(p.lane,available(g,p.limit))
-                if n==0 then return needsCredit and shortage() or {} end
-                firstLimit=n
-                if n==p.limit then
-                    local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
-                    local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,n,nil,root)
-                    if reply then
-                        chargeClaim(firstGroup,g,policy,n)
-                        return {reply}
-                    end
-                end
+        local key,g,policy=string.byte(entry,-37)==64 and string.sub(entry,-37)
+        firstPacket=key and call('HGET',S,'P:'..key) or nil
+        if firstPacket and string.byte(firstPacket,2)==p.limit then
+            local open
+            g=eventState.policy or decode(firstPolicy)
+            open,policy=activePolicy(g,firstPolicy)
+            if not open then return {} end
+            firstLimit=allowance(p.lane,available(g,p.limit))
+            if firstLimit==0 then return needsCredit and shortage() or {} end
+        end
+        -- Permissions matter once there is something to lease.
+        if not (canSettle(ok,true) and ok('HGET',B,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')) then
+            firstDue,firstPacket,firstPolicy,firstLimit=nil,nil,nil,nil
+        elseif firstLimit==p.limit then
+            local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
+            local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,firstLimit,nil,root)
+            if reply then
+                chargeClaim(firstGroup,g,policy,firstLimit)
+                return {reply}
             end
         end
     end
@@ -1095,7 +1168,7 @@ end
 
 -- The common ACK needs no policy decode or retry permissions. Expired leases
 -- and partial packets still go through the full settlement path below.
-if op=='e:ack' and #p.ids==1 and string.byte(p.ids[1],15)==52 then
+if op=='e:ack' and #p.ids==1 and not eventState.done and string.byte(p.ids[1],15)==52 then
     local token=p.ids[1]
     local k=call('HGET',S,'t:'..token)
     local gid=call('HGET',C,'n:'..p.lane..':'..p.name)
@@ -1229,11 +1302,13 @@ local function expireDue(due,limit,work,slow)
     return work,#due>=limit
 end
 local function sweep(limit,bounded)
-    local due=call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,limit)
+    local due=eventState.due or call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,limit)
+    eventState.due=nil
     -- Free old history before leases expand into records. Due leases keep half of a bounded pass.
     local share=bounded and math.min(256,limit) or limit
     if bounded then share=math.max(math.floor(share/2),share-#due) end
-    local old=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,share)
+    local old=eventState.old or call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,share)
+    eventState.old=nil
     if #old>0 then
         freed=true
         packets().forgetExpired(old)
@@ -1242,6 +1317,8 @@ local function sweep(limit,bounded)
     local work,more=expireDue(due,limit,base,base)
     return math.min(limit,work)+#old-base,more
 end
+-- The events of this request are stored. What had expired before them remains.
+if eventState.published then sweep(eventState.added); return eventState.published end
 -- After a mass expiry, other groups' leases can precede a poll's own for many polls. If nothing is
 -- ready under the poll's prefixes, expire its own leases first. Without prefixes, p.groups name them.
 local function reclaim(limit,prefixes)
@@ -1555,7 +1632,7 @@ elseif op=='e:publish' and p.validateOnly then
     if invalid then return invalid end
     if not counterValue(call('HGET',S,'seq')) then return err('invalid publication counter') end
 end
-${progressLua}
+${only(NOT_CONSUMING, progressLua)}
 if op=='e:pack' then
     local dest,remember
     if p.routes then
@@ -1644,7 +1721,7 @@ if op=='e:pack' then
     elseif p.fair then
         if not canPublish(p.lane) or p.separate or (not p.validateOnly and not eventState.fairAllowed()) then return 0 end
         local route,types
-        route,remember=routing(p.lane)
+        route,remember=routing(p.lane,eventState.route)
         types={}
         for _,x in ipairs(p.fair) do
             local first=types[x[1]]
@@ -1663,7 +1740,7 @@ if op=='e:pack' then
     else
         if not canPublish(p.lane) then return err('lane closed to publishing') end
         local route
-        route,remember=routing(p.lane)
+        route,remember=routing(p.lane,eventState.route)
         dest=recipients(route,p.kind,p.lane)
         remember=remember or route.update
         if p.requiredGroups and not includesGroups(dest,p.requiredGroups,p.lane) then
@@ -1753,7 +1830,7 @@ if op=='e:pack' then
         end
         return result
     end
-    if layout and not remember and not p.validateOnly and not p.separate
+    if layout and not remember and not p.validateOnly and not p.separate and not eventState.known
         -- Wider routes update ready entries directly and need the read-first path.
         and (not dest or #dest<=${MAX_FANOUT}) and #p.frames<=96 and publicationBodies>0
         and redis.acl_check_cmd('HSETEX',S,'FNX','FIELDS',1,'x','x') then
@@ -1779,7 +1856,8 @@ if op=='e:pack' then
     local old=not fresh and call('HMGET',S,unpack(keys))
     for index=1,old and count or 0 do
         if old[index] then
-            if p.restore or p.fair then return 0 end
+            if p.fair then return {} end
+            if p.restore then return 0 end
             if index==1 and old[count] and rawIds and p.validateOnly and not p.frames
                 and (not p.routes or p.sizes) then return packets().replay(old,keys) end
             if p.routes or p.separate or not p.frames then return 0 end
@@ -1850,28 +1928,42 @@ ${persistLua}
 ${restoreLua}
 if op=='e:publish' then
     if not canPublish(p.lane) then return err('lane closed to publishing') end
-    if not publishedRoute then publishedRoute,remembered=routing(p.lane) end
-    local route,mask,seen,frames,expired={},{},{},{},{}
+    if not publishedRoute then publishedRoute,remembered=routing(p.lane,eventState.route) end
+    if p.rows then
+        ${publishRows}
+    end
+    local route,mask,seen,frames,expired,dests,costs,keys={},{},{},{},{},{},{},{}
     local added=0
-    local priorRows,priorKeys
-    if #p.items>1 then
-        priorKeys={}
-        for i,x in ipairs(p.items) do priorKeys[i]=skey(x[1]) end
-        priorRows=call('HMGET',S,unpack(priorKeys))
+    local priorRows,priorKeys=eventState.prior
+    local items=p.items
+    if #items>1 then
+        local ids={}
+        for i=1,#items do ids[i]=rawIds and skey(items[i][1]) or items[i][1] end
+        if rawIds then priorKeys=ids else ${prefixed('priorKeys', "'s:'", 'ids')} end
+        priorRows=priorRows or call('HMGET',S,unpack(priorKeys))
     end
     local probes,framesToCheck,bytes={},{},0
     local lastOwner,lastExpiry
+    local required=p.requiredGroups
     -- Validate the complete request before mutating the queue. Lua errors do not roll back writes.
-    for i,x in ipairs(p.items) do
+    for i=1,#items do
+        local x=items[i]
         local id,sig,kind=x[1],x[2],x[3]
-        if includesGroups and (p.requiredGroups or x[9]) then
-            local dest=route[kind]
+        -- Every customer has a kind of its own, but they share the recipients of the type.
+        local base=kind
+        if fair then
+            local cost,key,mark=eventState.fairParts(kind)
+            costs[i],keys[i]=cost or false,key
+            if mark then base=string.sub(kind,1,mark-1) end
+        end
+        if (required or x[9]) and includesGroups then
+            local dest=route[base]
             if not dest then
                 dest=recipients(publishedRoute,kind,p.lane)
                 if p.requiredGroups and not includesGroups(dest,p.requiredGroups,p.lane) then
                     return err('required consumer group missing or not subscribed')
                 end
-                if #dest>0 then route[kind]=dest end
+                if #dest>0 then route[base]=dest end
             end
             if x[9] and not includesGroups(dest,x[9],p.lane) then
                 return err('required consumer group missing or not subscribed')
@@ -1920,11 +2012,13 @@ if op=='e:publish' then
             elseif string.sub(prior,1,43)~=sig then return err('conflicting event ID') end
             mask[i]=0
         else
-            if not route[kind] then
-                local dest=recipients(publishedRoute,kind,p.lane)
+            local dest=route[base]
+            if not dest then
+                dest=recipients(publishedRoute,kind,p.lane)
                 if #dest==0 then return err('no subscriber for event type') end
-                route[kind]=dest
+                route[base]=dest
             end
+            dests[i]=dest
             if x[6] then frames[x[5]]=(frames[x[5]] or 0)+1 end
             added=added+1; mask[i]=1
         end
@@ -1948,30 +2042,39 @@ if op=='e:publish' then
     for h in pairs(expired) do packets().forgetHistory(h) end
     local stored={}
     local bodies,records,entries,timers={},{},{},{}
-    for i,x in ipairs(p.items) do
+    local bodyCount,recordCount=0,0
+    local commonTtl,dispatched,offset=p.ttl,A,p.vector and 3 or 2
+    local lastDue,lastStamp,lastEx,expiry
+    for i=1,#items do
         if mask[i]==1 then
-            local id,sig,kind,at,ix,pos=unpack(x)
-            local dest=route[kind]
+            local x=items[i]
+            local id,sig,kind,at,ix,pos=x[1],x[2],x[3],x[4],x[5],x[6]
+            local dest=dests[i]
             local due=at or now
+            if due~=lastDue then lastDue,lastStamp=due,stampMs(due)..':'..serial end
             local key=pos and (p.batch..':'..ix) or id
-            if not stored[key] then
-                bodies[#bodies+1]=key; bodies[#bodies+1]=body(ix)
-                if pos then call('HSET',S,'f:'..key,frames[ix]) end
-                stored[key]=true
+            if not pos or not stored[key] then
+                bodies[bodyCount+1]=key; bodies[bodyCount+2]=ARGV[offset+ix]
+                bodyCount=bodyCount+2
+                if pos then call('HSET',S,'f:'..key,frames[ix]); stored[key]=true end
             end
             -- Slot 10 overrides the common lifetime, false for none.
             local ttl=x[10]
-            if ttl==nil then ttl=p.ttl end
+            if ttl==nil then ttl=commonTtl end
             local ex=ttl and due+ttl or false
-            local keyed=fair and string.find(kind,'#%d+#.')
-            local e={lane=A and not keyed and p.lane or nil,kind=kind,at=at,ex=ex,refs=#dest,body=key,pos=pos,grace=p.grace,enc=x[7]}
-            local order=serial..string.format('%04d',i)
-            if #dest==1 and not pos and (not A or keyed) then
-                local n=#records
-                records[n+1]=skey(id)
-                records[n+2],entries[n+2]=compact(dest[1],x,due,ex,order)
-                entries[n+1]=0
-                if ex then timers[#timers+1]=ex; timers[#timers+1]=row(dest[1],id) end
+            local keyed=dispatched and costs[i]
+            local lone=#dest==1 and not pos and (not dispatched or keyed)
+            local order=lone and string.format('%s%04d',lastStamp,i) or serial..string.format('%04d',i)
+            local e=not lone and {lane=A and not keyed and p.lane or nil,kind=kind,at=at,ex=ex,refs=#dest,body=key,
+                pos=pos,grace=p.grace,enc=x[7]}
+            if lone then
+                local n=recordCount
+                recordCount=n+2
+                if ex and ex~=lastEx then lastEx,expiry=ex,string.format('%.0f',ex) end
+                records[n+1]=priorKeys and priorKeys[i] or skey(id)
+                records[n+2],entries[n+2]=compact(dest[1],x,ex and expiry,order,costs[i],keys[i])
+                entries[n+1]='0'
+                if ex then timers[#timers+1]=expiry; timers[#timers+1]=row(dest[1],id) end
             elseif #dest==1 then
                 e.gid=dest[1]; e.id=id; e.attempt=0
                 ready(row(e.gid,id),e,e,due,order,sig)
@@ -1985,20 +2088,20 @@ if op=='e:publish' then
             end
         end
     end
-    flushArgs('HSET',B,bodies)
-    flushArgs('HSET',S,records)
-    flushArgs('ZADD',R,entries)
-    flushArgs('ZADD',T,timers)
+    eventState.bulk('HSET',B,bodies)
+    eventState.bulk('HSET',S,records)
+    eventState.bulk('ZADD',R,entries)
+    eventState.bulk('ZADD',T,timers)
     if fair then fair.join() end
     if added>1 then sweep(added) end
     return mask
 end
 
 local gid=firstGroup or call('HGET',C,'n:'..p.lane..':'..p.name)
-local raw=firstPolicy or gid and call('HGET',C,'g:'..gid)
+local raw=firstPolicy or eventState.raw or gid and call('HGET',C,'g:'..gid)
 if not raw then return err('unknown consumer group') end
 -- Full-range receipts carry their deadline. Only individual ACKs need the retry policy.
-local g=op~='e:ack' and decode(raw)
+local g=op~='e:ack' and (eventState.policy or decode(raw))
 
 local sent={}
 local function emit(out,d,e,data)
@@ -2058,18 +2161,9 @@ if op=='e:claim' then
         end
         return {}
     end
-    local out,claimed,bytes={},0,0
-    local seed=p.seed
-    local function token()
-        if claimed==0 then return seed end
-        local h=redis.sha1hex(seed..':'..claimed)
-        if p.shardIndex then h=string.sub(seed,1,2)..string.sub(h,3) end
-        return string.sub(h,1,8)..'-'..string.sub(h,9,12)..'-4'..string.sub(h,14,16)..'-a'..
-            string.sub(h,18,20)..'-'..string.sub(h,21,32)
-    end
-    local missing,unreadable
-    local extra=0
+    ${claimPage}
     ${claimCosts}
+    local extra=0
     -- Later events only get what an expensive one leaves.
     local function admit(kind)
         if p.fair or not string.find(kind,'#',1,true) then return true end
@@ -2078,17 +2172,6 @@ if op=='e:claim' then
         extra=extra+cost-1
         n=math.min(n,math.max(claimed+1,units-extra))
         return true
-    end
-    local function readBody(key,enc)
-        if enc and not p.decode then unreadable=true; return nil end
-        local data=call('HGET',B,key)
-        -- False is reserved for a body already present in this reply.
-        if not data then missing=true; return nil end
-        if n>1 then
-            bytes=bytes+bodySize(data,enc)
-            if bytes>pageBytes and claimed>0 then return nil end
-        end
-        return data
     end
     local function take(id,key)
         local k=row(gid,id)
@@ -2128,7 +2211,7 @@ if op=='e:claim' then
     local expanded=0
     -- Even a small claim can fit in one packet. Avoid reading a full page of
     -- headers for it. The next pass covers short packets and single events.
-    local first=p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
+    local first=claimed==0 and p.decode and ((rawIds and n>1) or (p.layout and n>=64)) and 0 or 1
     for page=first,2 do
         local limit=page==0 and math.ceil(n/64) or (page==2 and claimed==0) and 64 or n-claimed
         -- Estimate the remaining packets from page zero, then fall back to singles.
@@ -2229,11 +2312,7 @@ if op=='e:claim' then
     elseif missing and not p.previous and not p.ids then return err('missing event body') end
     return out
 end
-local function deadDelivery(id,raw,record)
-    if raw==nil then raw=call('HGET',S,'e:'..id) end
-    if raw and string.byte(raw)==64 then return packets().expiredDelivery(raw,gid,id) end
-    return delivery(row(gid,id),id,nil,raw,record)
-end
+${only(NOT_CONSUMING, deadDelivery)}
 ${retireEvents}
 if op=='e:dead' then
     local frames={}
@@ -2303,12 +2382,12 @@ if op=='e:dead' then
     return out
 end
 if op=='e:ack' or op=='e:fail' then
-    local done=0
+    local done=eventState.done or 0
     if op=='e:ack' and (#p.ids>1 or rawIds) and #p.ids<=${PAGE_FRAMES} and string.byte(p.ids[1],35)==35 then
         local n=settleBlocks(gid,#p.ids==1)
         if n then
             if #p.ids>1 then sweep(math.min(#p.ids,128)) end
-            return n
+            return done+n
         end
     end
     if #p.ids>1 then edits,editCount={},0 end

@@ -158,6 +158,29 @@ export function splitFair(event: { type: string; fairKey?: string; cost?: number
   event.cost = Number(type.slice(first + 1, second));
 }
 
+/** New events of one type for a customer each. The script stores such columns faster than separate items. */
+export function publishColumns({ items, fair, packed }: { items: unknown[][]; fair?: boolean; packed?: boolean }) {
+  if (!fair || packed || items.length < 2) return;
+  const ids: string[] = [], costs: string[] = [], keys: string[] = [], enc: boolean[] = [];
+  let sigs = '', type: string | undefined;
+  for (const [id, sig, kind, at, , pos, encoded, verified, ...rest] of items as [string, string, string, ...unknown[]][]) {
+    const first = kind.indexOf('#'), second = kind.indexOf('#', first + 1);
+    if (first < 0 || second + 1 === kind.length || at !== false || pos || verified || rest.length) return;
+    if (type === undefined) type = kind.slice(0, first);
+    else if (first !== type.length || !kind.startsWith(type)) return;
+    ids.push(id);
+    sigs += sig;
+    costs.push(kind.slice(first + 1, second));
+    keys.push(kind.slice(second + 1));
+    enc.push(encoded === true);
+  }
+  // Duplicate IDs need the error of the general path.
+  if (new Set(ids).size !== ids.length) return;
+  const common = <T>(values: T[]) => values.every((value) => value === values[0]) ? values[0] : undefined;
+  const cost = common(costs);
+  return { ids, rows: { ids: ids.join(''), sigs, type, keys, cost, costs: cost === undefined ? costs : undefined, enc: common(enc) ?? enc } };
+}
+
 export function eventFilters(filters: readonly string[]): string[] {
   if (!Array.isArray(filters) || filters.length > 256) throw new RangeError('Expected 0..256 event filters');
   for (const filter of filters) {

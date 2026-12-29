@@ -1,12 +1,8 @@
 import { MAX_FANOUT } from './fanout.js';
-import { consumerConflict, counterLua, removalLua } from './group-script.js';
+import { consumerConflict, removalLua } from './group-script.js';
 
 // Configuration changes fence all shards. Transfers only serialize other edits.
-export const controlLua = String.raw`
-local function consumerField(a,name)
-    local id=call('HGET',C,'n:'..a.lane..':'..(name or a.name))
-    return id and 'g:'..id
-end
+export const gateLua = String.raw`
 -- Gate zero fences a cross-hash payment until its exact values are installed.
 local function pay(plan)
     if plan.layout~=p.layout then error('shard topology mismatch') end
@@ -25,7 +21,7 @@ if op=='e:publish' or op=='e:pack' or op=='l:put' then
     gate=fields[1]
     publishEpoch=fields[2] or '0'
     if fields[3]==publishEpoch then verifiedLane=p.lane end
-else gate=call('HGET',G,'#gate') end
+else gate=eventState.gate or call('HGET',G,'#gate') end
 if gate=='0' then
     if op=='e:joint' and p.coalesced then return -4 end
     pay(decode(call('HGET',G,'#redo')))
@@ -33,6 +29,13 @@ if gate=='0' then
 end
 if not gate then return redis.error_reply('ERR missing shard configuration') end
 if gate~=p.layout and not tonumber(gate) then return redis.error_reply('ERR shard topology mismatch') end
+`;
+
+export const controlLua = String.raw`
+local function consumerField(a,name)
+    local id=call('HGET',C,'n:'..a.lane..':'..(name or a.name))
+    return id and 'g:'..id
+end
 if op=='m:begin' then
     local rev,request,ticket,empty,previous=unpack(call('HMGET',G,'#seq','#request','#transfer','#empty','#transferSeq'))
     if not request then
@@ -146,9 +149,10 @@ if p.ticket then
         local paid=call('HGET',G,'#paid')
         if paid and paid~='' then return paid end
     end
-    local blocked=syncSingle()
-    if blocked~=nil then return blocked end
-    ${counterLua}
+    if syncSingle then
+        local blocked=syncSingle()
+        if blocked~=nil then return blocked end
+    end
     if op=='m:quote' then
         -- Persist a single plan so recovery follows exactly the same donor order.
         local empty=p.empty and decode(p.empty)
@@ -314,7 +318,7 @@ if op=='m:hold' then
             blocked='Subscription permissions required'
         end
     end
-    if not blocked then
+    if syncSingle and not blocked then
         local early=syncSingle()
         if early~=nil then return early end
     end

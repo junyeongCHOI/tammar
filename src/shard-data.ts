@@ -1,5 +1,6 @@
 import type { AutoBatchOptions } from './auto-batch.js';
 import { PackedWrites } from './packed-writes.js';
+import { QuietPolls } from './quiet.js';
 import type { Assignment } from './assignment.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { normalizedUuid } from './arrays.js';
@@ -118,6 +119,9 @@ export async function scatter<T>(shards: number[], send: (shard: number) => Prom
 type LegacyPublication = { d: string };
 type DeadRow = [Buffer, Buffer, Buffer];
 
+const claimRoute = (p: any): string => p.lane + (p.fair ? '|2|' : p.scheduled ? '|1|' : '|0|') + p.name;
+const subscription = (p: any): string => 'n:' + p.lane + ':' + p.name;
+
 export abstract class ShardData {
   protected assignment?: Assignment;
   private readonly initial: number[];
@@ -136,6 +140,7 @@ export abstract class ShardData {
     decode: boolean;
     limit: number;
   }[] = [];
+  protected readonly quiet = new QuietPolls();
   protected readonly tags: string[];
 
   protected readonly writes?: PackedWrites;
@@ -166,14 +171,15 @@ export abstract class ShardData {
     indexes?: string[]
   ): Promise<any>;
 
-  protected abstract mayClaim(shard: number, route: string): Promise<boolean>;
+  protected abstract mayClaim(shard: number, route: string, subscription?: string): Promise<boolean>;
 
   /**
    * Yield the shards after the first that may hold due work. Each round checks twice as many
-   * together, so an empty poll takes a few round trips instead of one per shard.
+   * together, so an empty poll takes a few round trips instead of one per shard. A quiet poll
+   * names its subscription and checks the first of them too.
    */
   protected async *dueShards(active: readonly number[], first: number, route: string,
-    known?: { empty(shard: number): boolean; checked(shard: number, issued: number): void }) {
+    known?: { empty(shard: number): boolean; checked(shard: number, issued: number): void }, quiet?: string) {
     const count = active.length;
     // Spread concurrent retries instead of walking the same empty slots together.
     const shift = count > 1 ? this.retryShift(count) : 0;
@@ -185,8 +191,8 @@ export abstract class ShardData {
       }
       const issued = ++this.probe;
       let due = round;
-      if (round.length > 1) {
-        const found = await Promise.all(round.map(offset => this.mayClaim(active[offset], route)));
+      if (round.length > 1 || quiet) {
+        const found = await Promise.all(round.map(offset => this.mayClaim(active[offset], route, quiet)));
         due = round.filter((_, j) => found[j]);
         for (const [j, offset] of round.entries()) if (!found[j]) known?.checked(active[offset], issued);
       }
@@ -250,6 +256,7 @@ export abstract class ShardData {
     if (!count && !previous) return events ? [] : [0, []];
     const start = this.probe;
     const seed = events ? p.seed.slice(2) : '';
+    let claimed = false;
     // The claim parameters belong to this call. Probes run sequentially.
     const claim = async (shard: number, again: boolean) => {
       const tag = this.tags[shard];
@@ -260,6 +267,7 @@ export abstract class ShardData {
         else request.prev = undefined;
       }
       if (settleOnly) request.limit = 0;
+      claimed = true;
       const issued = events && count > 1 && !settleOnly ? ++this.probe : 0;
       const rows = await this.local(shard, op, request, [], indexes);
       if (issued && rows && !rows.length && (!request.previous || request.decode)) checked(shard, issued);
@@ -275,17 +283,23 @@ export abstract class ShardData {
       return last && last.issued > start && last.lane === p.lane && last.name === p.name &&
         last.scheduled === p.scheduled && last.decode === p.decode && last.limit === p.limit;
     };
-    const rows = await claim(settleOnly ? first : active[offset], false);
+    const route = events ? claimRoute(p) : '';
+    const quiet = events && !previous && this.quiet.has(route) ? subscription(p) : undefined;
+    const rows = quiet && !await this.mayClaim(active[offset], route, quiet) ? []
+      : await claim(settleOnly ? first : active[offset], false);
     if (rows === -1 && events) return rows;
     if (settleOnly || (previous && (events ? rows === null : rows[0] !== 1))) return rows;
     if (events) {
-      if (rows.length) return rows;
-      const route = p.lane + (p.fair ? '|2|' : p.scheduled ? '|1|' : '|0|') + p.name;
-      for await (const shard of this.dueShards(active, offset, route, { empty, checked })) {
+      const settled = (rows: any) => {
+        if (claimed && !previous) this.quiet.ran(route, rows === -1 || rows.length > 0, !!quiet);
+        return rows;
+      };
+      if (rows.length) return settled(rows);
+      for await (const shard of this.dueShards(active, offset, route, { empty, checked }, quiet)) {
         const rows = await claim(shard, true);
-        if (rows === -1 || rows.length) return rows;
+        if (rows === -1 || rows.length) return settled(rows);
       }
-      return [];
+      return settled([]);
     }
     for (let i = 1; i < count && !rows[1].length; i++) {
       if (this.assignment && active !== this.active) return [previous ? 1 : 0, []];
@@ -293,6 +307,15 @@ export abstract class ShardData {
       if (previous) next[0] = 1;
       if (i + 1 === count || next[1].length) return next;
     }
+    return rows;
+  }
+
+  private async readFixed(p: any, indexes: string[]): Promise<any> {
+    const route = claimRoute(p), key = p.readShard + '|' + route;
+    const quiet = this.quiet.has(key);
+    if (quiet && !await this.mayClaim(p.readShard, route, subscription(p))) return [];
+    const rows = await this.local(p.readShard, 'e:claim', p, [], indexes);
+    this.quiet.ran(key, !Array.isArray(rows) || rows.length > 0, quiet);
     return rows;
   }
 
@@ -422,6 +445,7 @@ export abstract class ShardData {
         if (p.readShard !== undefined) {
           if (!this.active.includes(p.readShard)) return p.ids ? -4 : [];
           p.seed = this.tags[p.readShard] + p.seed.slice(2);
+          if (op === 'e:claim' && !p.ids) return this.readFixed(p, indexes);
           return this.local(p.readShard, op, p, [], indexes);
         }
         return this.read(op, p, indexes);

@@ -1,26 +1,17 @@
-import { retentionControl, retentionValidation } from './retention-lua.js';
 import { DeclaredGroups } from './declared-groups.js';
 import { PackedWrites, sealBody, type Packet } from './packed-writes.js';
 import { MAX_FANOUT } from './fanout.js';
-import { MIN_HINT_LANES, MAX_READY_PAGES, PAGE_FRAMES } from './events.js';
+import { MIN_HINT_LANES, MAX_READY_PAGES, PAGE_FRAMES, publishColumns } from './events.js';
 import type { AutoBatchOptions } from './auto-batch.js';
-import { directAck, offerOne, turnOne, turnFanout } from './single-lua.js';
 import { singleTemplate, singlePublish, singleTurn } from './single-wire.js';
 import { checkNamespace, checkWriter, endpoint, isServerless } from './endpoint.js';
 import { packIds } from './arrays.js';
 import { native } from './native.js';
 import { SHA256_SIZE } from './signatures.js';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { Cluster, Redis, type RedisOptions } from 'ioredis';
 import { CommandDeadlines, EventCommand, Pipeline, template } from './wire.js';
-import { membership } from './assignment.js';
-import { repairScript } from './shard-repair.js';
-import { dueKeys, dueProbe } from './due-probe.js';
-import { controlLua, appliedLua } from './shard-control.js';
-import { groupBudgetLua, groupLua } from './group-script.js';
-import { legacyLua } from './legacy-lua.js';
-import { idleDispatch } from './dispatch-lua.js';
-import { eventLua, sharedAck } from './event-lua.js';
+import { scripts } from './scripts.js';
 
 /** The server may already have applied this command. */
 export class UnknownOutcomeError extends Error {
@@ -207,152 +198,9 @@ export interface ConnectionOptions {
 const eventKeys = ['state', 'bodies', 'history', 'timers', 'groups', 'subscriptions', 'ready', 'dead'];
 const fixed = [...eventKeys, 'groupTimers', 'legacy', 'legacyTimers', 'legacyBodies', 'legacyHistory', 'members'];
 const deadlineNames = ['state', 'history', 'timers', 'groups', 'groupTimers', 'legacyTimers', 'legacyHistory', 'single'];
-
-const clock = String.raw`
-local stamp=call('TIME')
-local now=tonumber(stamp[1])*1000+math.floor(tonumber(stamp[2])/1000)
-`;
-
-// Keep the full scripts' m:due entry point for existing clients. The JS
-// timer can start on a cold server without loading a whole delivery script.
-const checkDeadlines = String.raw`
-local s,h,t,g,gt,lt,lr,f=unpack(KEYS)
-if expected and call('HGET',g,'#gate')~=expected then return 7 end
-local layout=call('HGET',s,'#bin')
-local single=call('HGET',f,'p')
-local events=(layout and layout~='2') or (single and now>=(tonumber(call('HGET',f,'end')) or 0))
-local ok=redis.acl_check_cmd
-local function due(key) return call('ZRANGEBYSCORE',key,'-inf',now,'LIMIT',0,1)[1] end
--- Missing indexes must not mask a range-read permission error.
-local function allowed(k) return ok('ZRANGEBYSCORE',k,0,1) end
-local function idle(...)
-    return ok('EXISTS',...) and call('EXISTS',...)==0 and allowed(gt) and allowed(lt) and allowed(lr)
-end
--- With event state, check its timers directly (often nonempty with future deadlines).
-if not layout and idle(t,h,gt,lt,lr) and allowed(t) and allowed(h) then return events and 1 or 0 end
-events=events or due(t) or due(h)
-if layout and idle(gt,lt,lr) then return events and 1 or 0 end
-return (events and 1 or 0)+(due(gt) and 2 or 0)+((due(lt) or due(lr)) and 4 or 0)
-`;
-// With nothing due, also report the wait until the next timer. Finished IDs can expire late.
-const deadlineText = `local call=redis.call
-local expected=ARGV[2]~='' and ARGV[2]
-${clock}
-local function check()
-${checkDeadlines}
-end
-local due=check()
-if due>0 then return {due} end
-local soon=call('HGET',KEYS[8],'p') and tonumber(call('HGET',KEYS[8],'end'))
-for _,i in ipairs({3,5,6}) do
-    local at=tonumber(call('ZRANGEBYSCORE',KEYS[i],'('..now,'+inf','WITHSCORES','LIMIT',0,1)[2])
-    if at and (not soon or at<soon) then soon=at end
-end
-return {0,soon and soon-now}`;
-const deadlineScript = { text: deadlineText, sha: createHash('sha1').update(deadlineText).digest('hex') };
-
-const common = String.raw`
-local op,p=ARGV[1],cjson.decode(ARGV[2])
-local call,encode,decode=redis.call,cjson.encode,cjson.decode
-${clock}
-if op=='m:due' then
-    local expected=p.layout
-    ${checkDeadlines}
-end
-local S,B,H,T,G,C,R,D,GT,L,LT,LB,LR,GL=unpack(KEYS)
--- Background ticks with empty indexes need no budget or delivery helpers.
--- A pending shard edit still runs the normal coordination and recovery path.
-local dueTimers,dueHistory
-if (op=='g:maintain' or op=='l:tick') and not p.rev and not p.ticket and not p.blocked
-    and (not p.layout or call('HGET',G,'#gate')==p.layout) then
-    if op=='g:maintain' then
-        dueTimers=call('ZRANGEBYSCORE',GT,'-inf',now,'LIMIT',0,p.background and 16 or 1)
-        if #dueTimers==0 then return nil end
-    else
-        dueTimers=call('ZRANGEBYSCORE',LT,'-inf',now,'LIMIT',0,p.limit)
-        dueHistory=call('ZRANGEBYSCORE',LR,'-inf',now,'LIMIT',0,p.limit)
-        if #dueTimers==0 and #dueHistory==0 then return 0 end
-    end
-end
--- Over maxmemory, Valkey refuses a script's first growing write but none after another write.
--- A no-op delete lets everything except publication run, so consumers can drain a full server.
-if op~='e:publish' and op~='e:pack' and op~='l:put' and op~='e:restore' and op~='e:prime' then
-    redis.pcall('HDEL',S,'')
-end
-local function body(i) return ARGV[(p.vector and 3 or 2)+i] end
-local function idx(i) return KEYS[14+i] end
-local F,J=KEYS[#KEYS-1],KEYS[#KEYS]
-local singleRoute
-local A=p.dispatch and KEYS[#KEYS-2]
-local freed=false
-local publishEpoch,verifiedLane
-`;
-
-// Lua 5.1 walks the open upvalue list for every captured local. Nesting the rest of the
-// script makes this context an upvalue, which closures copy directly.
-const commonHelpers = String.raw`
-local function wake(bodies,state,history,dead,knownSize)
-    if (knownSize or call('HLEN',bodies))>0 then return end
-    call('PERSIST',state)
-    call('PERSIST',history)
-    if dead then call('PERSIST',dead) end
-end
--- A volatile key can be evicted before its deadline. Sweep history explicitly.
-local function idle(bodies,state,history,dead)
-    if not freed or call('HLEN',bodies)>0 then return end
-    if bodies==B then
-        -- An empty body hash cannot prove that damaged deliveries have drained.
-        if redis.pcall('ZCARD',R)~=0 or redis.pcall('ZCARD',T)~=0 or redis.pcall('ZCARD',D)~=0 then return end
-        if A then call('DEL',A) end
-    end
-    if call('ZCARD',history)>0 then
-        if not p.persist then
-            local deadline=call('ZREVRANGE',history,0,0,'WITHSCORES')[2]
-            call('PEXPIREAT',state,deadline)
-            call('PEXPIREAT',history,deadline)
-            if dead then call('PEXPIREAT',dead,deadline) end
-        end
-        return
-    end
-    call('DEL',state)
-    if dead then call('DEL',dead) end
-end
-`;
-
-function script(suffix: string, sharded = false) {
-  const cleanup = suffix === legacyLua ? 'idle(LB,L,LR,idx(2))' : 'idle(B,S,H)';
-  const text = [
-    common,
-    'return (function()',
-    commonHelpers,
-    suffix === eventLua ? directAck + sharedAck + idleDispatch : '',
-    groupBudgetLua,
-    retentionValidation,
-    sharded ? controlLua : '',
-    'local function execute()',
-    retentionControl,
-    groupLua,
-    suffix,
-    'end',
-    'local reply=execute()',
-    sharded ? appliedLua : '',
-    cleanup,
-    "if p.leaseClock and type(reply)=='table' and #reply>0 then reply[#reply+1]=now end",
-    'return reply',
-    'end)()',
-  ].join('\n').replace(/^[ \t]+$/gm, '');
-  return { text, sha: createHash('sha1').update(text).digest('hex') };
-}
-const oneScripts = [offerOne, turnOne, turnFanout].map(text => ({ text, sha: createHash('sha1').update(text).digest('hex') }));
-const events = script(eventLua);
-const legacy = script(legacyLua);
-const partitioned = [script(eventLua, true), script(legacyLua, true)] as const;
-
-export const sdkScripts = {
-  events: events.text, legacy: legacy.text, sharded: partitioned[0].text,
-  offer: offerOne, turn: turnOne, fanout: turnFanout,
-  'sharded-legacy': partitioned[1].text, membership: membership.text,
-};
+const dueKeys = ['groups', 'subscriptions', 'ready', 'timers', 'single', 'fifo', 'dueLanes'];
+const sweepKeys = ['groups', 'state', 'timers', 'history', 'single'];
+const oneScripts = [scripts.offer, scripts.turn, scripts.fanout];
 
 export interface Placement {
   owns?: () => boolean;
@@ -626,6 +474,7 @@ export class Engine {
   private readonly eventKeys: string[];
   private readonly deadlineKeys: string[];
   private readonly dueKeys: string[];
+  private readonly sweepKeys: string[];
   private readonly controlKeys: string[];
   private readonly prefix: string;
   private readonly client: BinaryClient;
@@ -699,6 +548,7 @@ export class Engine {
     this.keys = fixed.map((k) => this.prefix + k);
     this.deadlineKeys = deadlineNames.map(k => this.prefix + k);
     this.dueKeys = dueKeys.map(k => this.prefix + k);
+    this.sweepKeys = sweepKeys.map(k => this.prefix + k);
     this.controlKeys = this.keys.concat(this.suffix);
     this.eventKeys = this.keys.slice(0, eventKeys.length).concat(this.suffix);
     const open = () => {
@@ -730,11 +580,11 @@ export class Engine {
       await c.ping().catch((e) => failed(c, e));
     }));
     const servers = this.client instanceof Cluster ? this.client.nodes('master') : [this.client];
-    const scripts = [...(this.placement ? partitioned : [events, legacy]), ...oneScripts, deadlineScript, ...(this.placement ? [dueProbe] : [])];
+    const needed = [this.program(false), this.program(true), ...oneScripts, scripts.deadline, ...(this.placement ? [scripts.due, scripts.sweepable] : [])];
     await Promise.all(servers.map(async (c) => {
-      const exists = await c.script('EXISTS', ...scripts.map((s) => s.sha))
+      const exists = await c.script('EXISTS', ...needed.map((s) => s.sha))
         .catch((e) => failed(c, e)) as number[];
-      const missing = scripts.filter((_, i) => !exists[i]);
+      const missing = needed.filter((_, i) => !exists[i]);
       if (!missing.length) return;
       const pipeline = c.pipeline();
       for (const s of missing) pipeline.script('LOAD', s.text);
@@ -745,6 +595,11 @@ export class Engine {
         if (result?.[1] !== s.sha) throw new Error('Valkey script digest mismatch');
       }
     }));
+  }
+
+  private program(legacy: boolean) {
+    if (legacy) return this.placement ? scripts['sharded-legacy'] : scripts.legacy;
+    return this.placement ? scripts.sharded : scripts.events;
   }
 
   private async evaluate({ text, sha }: { text: string; sha: string }, op: string, keys: string[], args: (string | Buffer)[]) {
@@ -760,17 +615,27 @@ export class Engine {
 
   async membership(key: string, member: string, lease: number, count: number): Promise<string> {
     const live = this.prefix + key;
-    return String(await this.evaluate(membership, 'membership', [live, live + ':plan'], [member, String(lease), String(count)]));
+    return String(await this.evaluate(scripts.membership, 'membership', [live, live + ':plan'], [member, String(lease), String(count)]));
   }
 
   /** Read or rebuild the replicated configuration of this shard. */
   configuration(...args: (string | Buffer)[]): Promise<any> {
-    return this.evaluate(repairScript, 'repair', [this.keys[4], this.keys[5], this.keys[13], this.keys[8]], args);
+    return this.evaluate(scripts.repair, 'repair', [this.keys[4], this.keys[5], this.keys[13], this.keys[8]], args);
   }
 
-  /** Whether a claim on this route may find work. A failed check leaves the answer to the claim. */
-  async mayClaim(route: string): Promise<boolean> {
-    return await this.evaluate(dueProbe, 'due', this.dueKeys, [this.placement!.layout, route]).catch(() => 1) !== 0;
+  /**
+   * Whether a claim on this route may find work. A failed check leaves the answer to the claim, as
+   * does a missing subscription if it is named.
+   */
+  async mayClaim(route: string, subscription?: string): Promise<boolean> {
+    const args = [this.placement!.layout, route];
+    if (subscription !== undefined) args.push(subscription);
+    return await this.evaluate(scripts.due, 'due', this.dueKeys, args).catch(() => 1) !== 0;
+  }
+
+  /** Whether a sweep of the event timers may find work. */
+  async maySweep(): Promise<boolean> {
+    return await this.evaluate(scripts.sweepable, 'sweepable', this.sweepKeys, [this.placement!.layout]).catch(() => 1) !== 0;
   }
 
   /** Read the namespace's layout, storing the given value if there is none. */
@@ -1321,8 +1186,7 @@ export class Engine {
     this.observations?.flush();
     const checking = op === 'm:due';
     if (this.liveRoute && !checking && op !== 'e:ack' && op !== 'e:prime' && op !== 'e:renew') this.liveRoute = undefined;
-    const isLegacy = op.startsWith('l:');
-    const script = checking ? deadlineScript : this.placement ? partitioned[isLegacy ? 1 : 0] : isLegacy ? legacy : events;
+    const script = checking ? scripts.deadline : this.program(op.startsWith('l:'));
     const keys = checking ? this.deadlineKeys : indexes.length
       ? this.keys.concat(indexes.map((k) => this.prefix + k), this.suffix)
       : op.startsWith('e:') && op !== 'e:stats'
@@ -1354,6 +1218,13 @@ export class Engine {
         bodies.push(signatures);
       }
       if (schedule) bodies.push(schedule);
+    }
+    if (op === 'e:publish') {
+      const columns = publishColumns(params as { items: unknown[][] });
+      if (columns) {
+        params = { ...params, items: undefined, rows: columns.rows, vector: columns.ids.length };
+        bodies = [packIds(columns.ids), ...bodies];
+      }
     }
     const claim = op === 'e:claim' ? params as Claim : undefined;
     let flight: FrameFlight | undefined;

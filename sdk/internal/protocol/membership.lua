@@ -1,50 +1,24 @@
-
-local live,plan=KEYS[1],KEYS[2]
-local id,lease,count=ARGV[1],tonumber(ARGV[2]),tonumber(ARGV[3])
-local clock=redis.call('TIME')
-local now=clock[1]*1000+math.floor(clock[2]/1000)
-local changed=redis.call('ZREMRANGEBYSCORE',live,'-inf',now)
-if lease==0 then
-    changed=changed+redis.call('ZREM',live,id)
-else
-    changed=changed+redis.call('ZADD',live,now+lease,id)
-end
-local last=redis.call('ZRANGE',live,-1,-1,'WITHSCORES')[2]
-if not last then redis.call('DEL',plan); return '' end
-if changed>0 or redis.call('EXISTS',plan)==0 then
-    local members=redis.call('ZRANGE',live,0,-1)
-    table.sort(members)
-    local targets,owners,free={},{},{}
-    local previous=redis.call('HMGET',plan,unpack(members,1,math.min(#members,count)))
-    for i=1,math.min(#members,count) do
-        local key=members[i]
-        local keep=math.floor(count/#members)+(i<=count%#members and 1 or 0)
-        targets[key]=keep
-        local own={}
-        for shard in string.gmatch(previous[i] or '', '%d+') do
-            if #own>=keep then break end
-            own[#own+1]=shard
-            owners[tonumber(shard)]=key
-        end
-        targets[i]=own
-    end
-    for shard=0,count-1 do
-        if not owners[shard] then free[#free+1]=shard end
-    end
-    local cursor=1
-    local changes={}
-    for i,own in ipairs(targets) do
-        local key=members[i]
-        while #own<targets[key] do
-            own[#own+1]=free[cursor]
-            cursor=cursor+1
-        end
-        changes[2*i-1]=key
-        changes[2*i]=table.concat(own,',')
-    end
-    redis.call('DEL',plan)
-    redis.call('HSET',plan,unpack(changes))
-end
-redis.call('PEXPIREAT',live,last)
-redis.call('PEXPIREAT',plan,last)
-return redis.call('HGET',plan,id) or ''
+local a,b,e,f,c,d=KEYS[1],KEYS[2],ARGV[1],tonumber(ARGV[2]),tonumber(ARGV[3]),redis.call'TIME'local g=d[1]*1e3+math.floor(d[2]/1e3)local d=redis.call('ZREMRANGEBYSCORE',a,'-inf',g)if f==0 then
+d=d+redis.call('ZREM',a,e)else
+d=d+redis.call('ZADD',a,g+f,e)end
+local f=redis.call('ZRANGE',a,-1,-1,'WITHSCORES')[2]if not f then
+redis.call('DEL',b)return''end
+if d>0 or redis.call('EXISTS',b)==0 then
+local a=redis.call('ZRANGE',a,0,-1)table.sort(a)local d,f,e,g={},{},{},redis.call('HMGET',b,unpack(a,1,math.min(#a,c)))for b=1,math.min(#a,c)do
+local e,c=a[b],math.floor(c/#a)+(b<=c%#a and 1 or 0)d[e]=c
+local a={}for b in string.gmatch(g[b]or'','%d+')do
+if#a>=c then
+break end
+a[#a+1]=b
+f[tonumber(b)]=e end
+d[b]=a end
+for a=0,c-1 do
+if not f[a]then
+e[#e+1]=a end end
+local c,f=1,{}for g,b in ipairs(d)do
+local a=a[g]while#b<d[a]do
+b[#b+1]=e[c]c=c+1 end
+f[2*g-1]=a
+f[2*g]=table.concat(b,',')end
+redis.call('DEL',b)redis.call('HSET',b,unpack(f))end
+redis.call('PEXPIREAT',a,f)redis.call('PEXPIREAT',b,f)return redis.call('HGET',b,e)or''

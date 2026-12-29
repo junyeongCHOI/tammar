@@ -28,6 +28,7 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY native native
 RUN npm run build:native
 COPY tsconfig.json .
+COPY scripts scripts
 COPY src src
 RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 

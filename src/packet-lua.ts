@@ -2,6 +2,8 @@ import { retirePacket } from './retention-lua.js';
 import { persistPacket } from './persist-lua.js';
 import { PAGE_FRAMES } from './events.js';
 import { MAX_FANOUT } from './fanout.js';
+import { only } from './only-lua.js';
+import { forgetSingles } from './page-lua.js';
 import { sparseLua } from './sparse-lua.js';
 
 const packetWriter = String.raw`
@@ -122,6 +124,7 @@ end
 -- A keyed batch holds one frame per customer and type, then the lone events with records of their own.
 local function addFair(batch,serial,keys)
     local first,extra,shared=1,0,{}
+    batch.unseen={}
     local function order() return serial..string.format('%04d',first) end
     for i,x in ipairs(p.fair) do
         local dest,frame=x.dest,p.frames[i]
@@ -130,7 +133,12 @@ local function addFair(batch,serial,keys)
             batch.groups=x.groups
             batch.initial=rawIds and x.initial
             if not x[4] then
-                for _,gid in ipairs(dest) do eventState.fair.note(gid,x[2]) end
+                local cost=x[3]
+                if type(cost)=='table' then
+                    cost=0
+                    for j=1,frame[2] do cost=cost+x[3][j] end
+                else cost=cost*frame[2] end
+                for _,gid in ipairs(dest) do eventState.fair.note(gid,x[2],cost) end
             end
             local _,expiry=newPacket(dest,order(),frame,i,first,keys,batch)
             local delta=(frame[2]-1)*#dest
@@ -143,10 +151,11 @@ local function addFair(batch,serial,keys)
             local ex=p.ttl and due+p.ttl or false
             local kind=x[1]..'#'..x[3]..'#'..x[2]
             if #dest>1 then
+                batch.unseen[#shared+1]=keys[first]
                 shared[#shared+1]={id,x[7],{kind=kind,at=x[4],ex=ex,refs=#dest,body=id,pos=false,grace=p.grace,enc=x[6]},dest,due,order()}
             else
                 local fields,ready,timers=batch.fields,batch.ready,batch.timers
-                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},due,ex,order())
+                local record,entry=eventState.compact(dest[1],{id,x[7],kind,x[4],[7]=x[6]},ex,ts(due)..':'..order())
                 fields[#fields+1]=keys[first]; fields[#fields+1]=record
                 ready[#ready+1]=0; ready[#ready+1]=entry
                 if ex then timers[#timers+1]=ex; timers[#timers+1]=row(dest[1],id) end
@@ -191,6 +200,10 @@ local function addPackets(dest,serial,keys,guard)
         ix=finish+1
     end
     if guard then
+        -- Lone events for several subscriptions are stored later, so the guarded write cannot check them.
+        if batch.unseen and batch.unseen[1] then
+            for _,known in ipairs(call('HMGET',S,unpack(batch.unseen))) do if known then return end end
+        end
         local fields=batch.fields
         if call('HSETEX',S,'FNX','FIELDS',#fields/2,unpack(fields))==0 then return end
     else flushArgs('HSET',S,batch.fields) end
@@ -219,64 +232,7 @@ local function addPackets(dest,serial,keys,guard)
 end
 `;
 
-export const frameLua = String.raw`
--- Raw UUID fields are exactly 16 bytes. Keep metadata outside that length.
-local parentPrefix=rawIds and 'packet-reference:' or 'p:'
-local function flushArgs(command,key,fields)
-    for i=1,#fields,512 do call(command,key,unpack(fields,i,math.min(#fields,i+511))) end
-end
-local function erasePackets(fields)
-    -- Split UUIDs in native code. The last unpack result is an offset, never a field.
-    if fields.vectors then
-        local data=#fields.vectors==1 and fields.vectors[1] or table.concat(fields.vectors)
-        for start=1,#data,8192 do
-            local count=math.min(512,(#data-start+1)/16)
-            local keys={struct.unpack(string.rep('c16',count),data,start)}
-            -- Keep full UUID chunks contiguous. Append metadata to the final one.
-            if start+8192>#data then
-                while #fields>0 and count<1024 do
-                    count=count+1
-                    keys[count]=fields[#fields]
-                    fields[#fields]=nil
-                end
-            end
-            call('HDEL',S,unpack(keys,1,count))
-        end
-    end
-    flushArgs('HDEL',S,fields)
-end
--- Only metadata may be read ahead. Fetch bodies after validating the page budget.
-local function headers(rows,ready,first,seen)
-    local sub,byte=string.sub,string.byte
-    first=first or 1
-    local joint=not ready and not seen
-    local last=math.min(first+(seen and 32 or ${PAGE_FRAMES})-1,#rows)
-    if (last<=first and not seen) or not redis.acl_check_cmd('HMGET',S,'x') then return end
-    local fields={}
-    if joint then seen={} end
-    for i=first,last do
-        local key=ready and sub(rows[i],-37) or rows[i]
-        if key and byte(key)==64 and not (seen and seen[key]) then
-            fields[#fields+1]='P:'..key
-            if seen then seen[key]=#fields end
-        elseif not joint then return end
-    end
-    if #fields==0 then return end
-    return call('HMGET',S,unpack(fields)),seen
-end
-local function leases()
-    return {ready={},timers={},fields={},roots={},subscriptions={},r=0,t=0}
-end
-local function flushLeases(batch)
-    if #batch.ready>0 then flushArgs('ZREM',R,batch.ready) end
-    if batch.next then flushArgs('ZADD',R,batch.next) end
-    if #batch.fields>0 then
-        flushArgs('ZADD',T,batch.timers)
-        flushArgs('HSET',S,batch.fields)
-        countExtra('ready',batch.r)
-        countExtra('timers',batch.t)
-    end
-end
+const settleBlocks = String.raw`
 -- Complete sole-owner leases directly from canonical packed headers. Every token
 -- must match before touching a body, timer or UUID. Other shapes use settleMany.
 local function releasePage(gid,keys,roots,records)
@@ -358,16 +314,6 @@ local function releasePage(gid,keys,roots,records)
     end
     return total
 end
-local function receiptKeys()
-    local roots={}
-    for i,token in ipairs(p.ids) do
-        if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
-        roots[i]='r:'..string.sub(token,1,34)
-    end
-    if not redis.acl_check_cmd('HMGET',S,'x') then return end
-    local keys=call('HMGET',S,unpack(roots))
-    return roots,keys
-end
 local function settlePacket(gid,root,n,offset,turn,offsets,receipt,key,record)
     key=key or call('HGET',S,'r:'..root)
     if not key then return false end
@@ -436,6 +382,77 @@ local function settleBlocks(gid,one)
     end
     return packets().settleMany(gid)
 end
+`;
+
+export const frameLua = String.raw`
+-- Raw UUID fields are exactly 16 bytes. Keep metadata outside that length.
+local parentPrefix=rawIds and 'packet-reference:' or 'p:'
+local function flushArgs(command,key,fields)
+    for i=1,#fields,512 do call(command,key,unpack(fields,i,math.min(#fields,i+511))) end
+end
+local function erasePackets(fields)
+    -- Split UUIDs in native code. The last unpack result is an offset, never a field.
+    if fields.vectors then
+        local data=#fields.vectors==1 and fields.vectors[1] or table.concat(fields.vectors)
+        for start=1,#data,8192 do
+            local count=math.min(512,(#data-start+1)/16)
+            local keys={struct.unpack(string.rep('c16',count),data,start)}
+            -- Keep full UUID chunks contiguous. Append metadata to the final one.
+            if start+8192>#data then
+                while #fields>0 and count<1024 do
+                    count=count+1
+                    keys[count]=fields[#fields]
+                    fields[#fields]=nil
+                end
+            end
+            call('HDEL',S,unpack(keys,1,count))
+        end
+    end
+    flushArgs('HDEL',S,fields)
+end
+-- Only metadata may be read ahead. Fetch bodies after validating the page budget.
+local function headers(rows,ready,first,seen)
+    local sub,byte=string.sub,string.byte
+    first=first or 1
+    local joint=not ready and not seen
+    local last=math.min(first+(seen and 32 or ${PAGE_FRAMES})-1,#rows)
+    if (last<=first and not seen) or not redis.acl_check_cmd('HMGET',S,'x') then return end
+    local fields={}
+    if joint then seen={} end
+    for i=first,last do
+        local key=ready and sub(rows[i],-37) or rows[i]
+        if key and byte(key)==64 and not (seen and seen[key]) then
+            fields[#fields+1]='P:'..key
+            if seen then seen[key]=#fields end
+        elseif not joint then return end
+    end
+    if #fields==0 then return end
+    return call('HMGET',S,unpack(fields)),seen
+end
+local function leases()
+    return {ready={},timers={},fields={},roots={},subscriptions={},r=0,t=0}
+end
+local function flushLeases(batch)
+    if #batch.ready>0 then flushArgs('ZREM',R,batch.ready) end
+    if batch.next then flushArgs('ZADD',R,batch.next) end
+    if #batch.fields>0 then
+        flushArgs('ZADD',T,batch.timers)
+        flushArgs('HSET',S,batch.fields)
+        countExtra('ready',batch.r)
+        countExtra('timers',batch.t)
+    end
+end
+local function receiptKeys()
+    local roots={}
+    for i,token in ipairs(p.ids) do
+        if string.byte(token,15)~=56 or string.byte(token,35)~=35 then return end
+        roots[i]='r:'..string.sub(token,1,34)
+    end
+    if not redis.acl_check_cmd('HMGET',S,'x') then return end
+    local keys=call('HMGET',S,unpack(roots))
+    return roots,keys
+end
+${only("p.ids or p.previous", settleBlocks)}
 `;
 
 export const leaseLua = String.raw`
@@ -721,13 +738,20 @@ local function forgetExpired(old)
     end
     local multi=redis.acl_check_cmd('HMGET',S,'x')
     for first=1,#old,32 do
-        local keys,fields={},{}
+        local keys,fields,lone={},{},{}
         for i=first,math.min(first+31,#old) do
             local id=old[i]
             if string.byte(id)==64 then
                 keys[#keys+1]=id
                 fields[#fields+1]='P:'..id
+            elseif multi then lone[#lone+1]=id
             else forgetHistory(id) end
+        end
+        if #lone>0 then
+            local names={}
+            for i=1,#lone do names[i]=skey(lone[i]) end
+            local ids,keys=lone,names
+            ${forgetSingles('flushArgs')}
         end
         local raw=multi and #keys>1 and call('HMGET',S,unpack(fields))
         local expired,remove,extra={},{},0

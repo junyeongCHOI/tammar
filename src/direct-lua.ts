@@ -1,5 +1,5 @@
 import { EVENT_PAGE_BYTES } from './events.js';
-import { bulk, CLOCK_ZEROS, ringTurn } from './fair-lua.js';
+import { bulk, CLOCK_ZEROS, ringPlan, ringWrite } from './fair-lua.js';
 import { MAX_MS } from './types.js';
 
 // Straight-line code for the ordinary shapes of a request, run before the full script builds its functions.
@@ -168,12 +168,12 @@ if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.late
     if w then
         if claimed>0 and f.bytes>${EVENT_PAGE_BYTES}-bytes then ${fair ? 'full' : 'done'}=true; break end
         bytes=bytes+f.bytes
-        local x,data=#out+1,encode(meta)
+        local x,data,packed=#out+1,encode(meta),sub(v,3,stop)
         if found then out[x]={data}
         elseif stored and p.flight and (p.flight==f.reader or (p.window and p.window==f.window)) then
             out[x]={data,false,false,false,false,key,name}
         else
-            out[x]={data,false,false,sub(v,3,stop),tag==33 and sub(v,stop+1,start-1)}
+            out[x]={data,false,false,packed,tag==33 and sub(v,stop+1,start-1)}
             if name and p.flight and f.bytes<=65536 then
                 f.reader=p.flight; f.window=p.window
                 out[x][6]=key
@@ -199,7 +199,7 @@ if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.late
             took=last-old
         end
         records[nr+1]='r:'..root; records[nr+2]=key
-        records[nr+3]='P:'..key; records[nr+4]=sub(v,1,start-1)..encode(f)
+        records[nr+3]='P:'..key; records[nr+4]=sub(v,1,2)..packed..sub(v,stop+1,start-1)..encode(f)
         nr=nr+4
         timers[#timers+1]=ends; timers[#timers+1]=gid..':'..key
     end
@@ -474,6 +474,79 @@ elseif (not layout or layout=='2') and byte(k)~=43 and sub(k,1,-38)==call('HGET'
                 freed=left<2
                 reply=1
             end
+        end
+    end
+end
+`;
+
+// Receipts of single events. The full script goes on with the others.
+const ackSingles = String.raw`
+singleRoute=call('HGET',F,'p')
+local gid=not singleRoute and call('HGET',C,'n:'..p.lane..':'..p.name)
+eventState.gid=gid or nil
+-- An ACK of several receipts also advances due timers and drops old history.
+local old,stale,shrink=gid and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+    and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(n,128)),{},0
+if old then
+    local own,width,tokens,names,rest,count=gid..':',#gid+37,{},{},{},0
+    for i=1,n do
+        local t=ids[i]
+        if #t==36 and byte(t,15)==52 then count=count+1; tokens[count]=t; names[count]='t:'..t
+        else rest[#rest+1]=t end
+    end
+    names[count+1]='#bin'
+    local found=pcall('HMGET',S,unpack(names))
+    local layout,owners,events,fields,held=found[count+1] or false,{},{},{},0
+    for i=1,(not layout or layout=='2') and count or 0 do
+        local k=found[i]
+        if k and #k==width and find(k,own,1,true)==1 then
+            local id=sub(k,-36)
+            held=held+1
+            tokens[held]=tokens[i]; names[held]=names[i]; owners[held]=k; events[held]=id
+            fields[held]=layout and ${rawId('id')} or 's:'..id
+        elseif k then rest[#rest+1]=tokens[i] end
+    end
+    local records=held>0 and call('HMGET',S,unpack(fields))
+    local ending,after,live,grace=' ',-1
+    local seen,states,history,erase,ns,nh,total={},{},{},{},0,0,0
+    for i=1,held do
+        local token,record=tokens[i],records[i]
+        -- [..., false, receipt, deadline, worker, grace]. Leases of one read differ only in the receipt.
+        if record and not (find(record,ending,after,true) and find(record,token,after-36,true)==#record+after-35) then
+            local _,at=find(record,',false,"'..token..'"',45,true)
+            ending=at and byte(record,44)==33 and sub(record,at) or ' '
+            after=-#ending
+            live=(tonumber(match(ending,'^",(%d+),')) or 0)>now
+            grace=match(ending,',(%d+)%]$')
+            grace=grace and string.format('%d',now+grace)
+        end
+        if record and live and not seen[token] then
+            seen[token]=true
+            total=total+1
+            local k,id=owners[i],events[i]
+            if total<i then owners[total]=k; events[total]=id end
+            if grace then
+                -- A settled record keeps its signature and its receipt.
+                states[ns+1]=fields[i]; states[ns+2]=sub(record,1,43)..token; states[ns+3]=names[i]; states[ns+4]='+'..k
+                ns=ns+4
+                history[nh+1]=grace; history[nh+2]=id
+                nh=nh+2
+            else erase[#erase+1]=fields[i]; erase[#erase+1]=names[i] end
+        else rest[#rest+1]=token end
+    end
+    if total>0 then
+        ${planForget('layout')}
+        local left=call('HLEN',B)
+        if old and (total<left or ${canDrain}) and ok('HDEL',B) and (ns==0 or (ok('HSET',S) and ok('ZADD',H)))
+            and (not (erase[1] or old[1]) or ok('HDEL',S)) and (not old[1] or (ok('ZREM',H) and ok('HINCRBY',S)))
+            and (not rest[1] or ${canContinue}) and type(pcall('ZREM',T,unpack(owners,1,total)))=='number' then
+            ${bulk('ZADD', 'H', 'history')}
+            ${bulk('HSET', 'S', 'states')}
+            ${bulk('HDEL', 'S', 'erase')}
+            call('HDEL',B,unpack(events,1,total))
+            ${forget}
+            freed=total>=left
+            if rest[1] then p.ids=rest; eventState.done=total else reply=total end
         end
     end
 end
@@ -793,16 +866,16 @@ if (tag==126 or tag==33) and n and n>0 and n<=64 then
         local cost=tonumber(bytesOf)
         if claimed>0 and cost>${EVENT_PAGE_BYTES}-bytes then ${fair ? 'full' : 'done'}=true; break end
         bytes=bytes+cost
-        local lease='"root":"'..root..'","due":'..deadline
+        local lease,packed='"root":"'..root..'","due":'..deadline,sub(v,3,stop)
         records[nr+1]=field
-        records[nr+2]=sub(v,1,stopAt-3)..'{'..lease..(worker and ',"worker":'..worker or '')..'}\n'..sub(v,stopAt+1)
+        records[nr+2]=sub(v,1,2)..packed..sub(v,stop+1,stopAt-3)..'{'..lease..(worker and ',"worker":'..worker or '')..'}\n'..sub(v,stopAt+1)
         records[nr+3]='r:'..root; records[nr+4]=key
         nr=nr+4
         ready=ready+1-n
         if expiry=='false' then extra=extra+n-1 end
         took=n
         local x=#out+1
-        out[x]={'{'..meta..','..lease..'}',false,false,sub(v,3,stop),tag==33 and sub(v,stop+1,start-1)}
+        out[x]={'{'..meta..','..lease..'}',false,false,packed,tag==33 and sub(v,stop+1,start-1)}
         frames[#frames+1]=key; bodies[#frames]=x
         timers[#timers+1]=deadline; timers[#timers+1]=gid..':'..key
     elseif find(v,member,start,true) or byte(v,start+1)==34 then
@@ -1242,21 +1315,22 @@ if timeout then
     if eventState.moved[1] then timeout=nil end
 end
 local clock=timeout and call('HGET',tagKeys,gid)
-local size=math.min(limit,256)+1
+-- A frame can fill the claim, so the first page of customers is a short one.
+local size=math.min(limit,8)+1
 local page=timeout and call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMIT',0,size) or {}
 if page[1] then
-    eventState.ahead={clock=clock,page=page}
+    eventState.clock=clock
     clock=tonumber(clock) or 1000000000000
     local queue,rank,skip,lead,maxCost=gid..'|2|',#gid+2,#gid+18,#gid+4,p.maxCost
     -- Each pick with its customer, cost, tag and events. Set for some: the customer if it has more work, whether it had
     -- a turn before, whether its entry follows the last one in the queue, and the events to take from its frame.
-    local picks,keys,costs,tags,ids,counts,owners,turned,joined,takes={},{},{},{},{},{},{},{},{},{}
+    local picks,keys,costs,tags,ids,owners,turned,joined,takes={},{},{},{},{},{},{},{},{}
     local count,room,total,numbers,sizes=0,limit,0,{},{}
     -- Customers wait in the page from at. Their queues up to known were read into list, where row is next.
     local at,known,width,list,row,head,read=1,0,1
     local text,tag
     -- Customers with more work after their turn, by tag.
-    local active,front,crowd,weight={},1,math.ceil(limit/#page),1
+    local active,front,crowd,weight={},1,#page<size and math.ceil(limit/#page) or 1,1
     local limited,more,full,over=false,false,false,false
     local out,claimed,bytes,frames,bodies={},0,0,{},{}
     local records,timers,nr,ready,extra,rest,stays={},{},0,0,0
@@ -1273,11 +1347,13 @@ if page[1] then
     local loaded,behind,ahead,largest=nil,0,0,1
     local done,fresh=0,0
     repeat
-        local from=count+1
+        local from,names=count+1,{}
         while room>0 and count-from<255 do
             local waiting=page[at]
             if not waiting and size and #page==size then
-                page=call('ZRANGEBYLEX',ring,'('..page[size],'('..gid..'}','LIMIT',0,size)
+                local last=page[size]
+                size=math.min(room,256)+1
+                page=call('ZRANGEBYLEX',ring,'('..last,'('..gid..'}','LIMIT',0,size)
                 at,known=1,0
                 waiting=page[1]
                 if not waiting then size=nil end
@@ -1301,7 +1377,7 @@ if page[1] then
                     -- Customers with equal tags are in key order, like their queues, so one read covers several.
                     local last,to=at,at+math.min(width,room)-1
                     while last<to and page[last+1] and find(page[last+1],text,rank,true)==rank do last=last+1 end
-                    read=last>at and 2*(last-at+1) or math.min(256,math.ceil(crowd/weight)+1)
+                    read=last>at and 2*(last-at+1) or math.min(count>0 and 256 or 3,math.ceil(crowd/weight)+1)
                     list=call('ZRANGEBYLEX',R,'['..queue..key..'\001','('..queue..sub(page[last],skip)..'\002','LIMIT',0,read)
                     known,row,width=last,1,math.min(256,4*width)
                     local cut=list[1] and find(list[1],'\001',1,true)
@@ -1325,15 +1401,20 @@ if page[1] then
                     if after then
                         local cut=find(after,'\001',1,true)
                         head=sub(after,lead,cut-1)
-                        if head==key then if known<at then width=1 end
+                        if head==key then
+                            open=#list==read
+                            if known<at then width=1 end
                         else after=nil end
-                        open=#list==read
                     end
                 end
             end
             if entry then
                 local cut=lead+#key
                 local framed=byte(entry,-37)==64
+                if layout==nil then
+                    layout=framed and '2' or pcall('HGET',S,'#bin') or false
+                    if layout and layout~='2' then more=true; break end
+                end
                 local digits=sub(entry,find(entry,':',cut+18,true)+1,framed and -39 or -38)
                 local cost,events,take=numbers[digits],1
                 if framed then
@@ -1357,8 +1438,10 @@ if page[1] then
                 end
                 total=total+cost; room=room-(take or events)
                 count=count+1
-                picks[count]=entry; keys[count]=key; costs[count]=cost; tags[count]=place; ids[count]=sub(entry,-36)
-                if framed then counts[count]=events; takes[count]=take or events end
+                local id=sub(entry,-36)
+                picks[count]=entry; keys[count]=key; costs[count]=cost; tags[count]=place; ids[count]=id
+                if framed then takes[count]=take or events; names[count-from+1]='P:@'..id
+                else names[count-from+1]=layout and ${rawId('id')} or 's:'..id end
                 if row>1 and list[row-1]==picks[count-1] then joined[count]=true end
                 if c then
                     turned[count]=true
@@ -1394,15 +1477,6 @@ if page[1] then
             end
         end
         if count<from then break end
-        local names={}
-        if not layout then
-            layout=counts[1] and '2' or pcall('HGET',S,'#bin') or false
-            if layout and layout~='2' then more=true; break end
-        end
-        for i=from,count do
-            local id=ids[i]
-            names[i-from+1]=counts[i] and 'P:@'..id or layout and ${rawId('id')} or 's:'..id
-        end
         local k=#names
         if layout and not counters then names[k+1],names[k+2],names[k+3]='#bin','ready','timers' end
         local found=pcall('HMGET',S,unpack(names))
@@ -1412,9 +1486,11 @@ if page[1] then
             if found[k+1]~='2' then more=true; break end
         end
         -- The odd stride keeps 24-bit prefixes unique within the call. The first two digits name the shard.
-        local starts={}
-        for i=1,k do starts[i]=(base+(from+i-2)*10368889)%16777216 end
-        local receipts={struct.unpack(string.rep('c38',k),string.format(string.rep(shape,k),unpack(starts)))}
+        local receipts={'t:'..seed}
+        if count>1 then
+            for i=1,k do receipts[i]=(base+(from+i-2)*10368889)%16777216 end
+            receipts={struct.unpack(string.rep('c38',k),string.format(string.rep(shape,k),unpack(receipts)))}
+        end
         for i=from,count do
             local x,took=i-from+1
             local v,field,receipt,take=found[x],names[x],receipts[x],takes[i]
@@ -1467,9 +1543,11 @@ if page[1] then
             if full then break end
             if not took then more=true; break end
             claimed=claimed+took; done=i
-            if not turned[i] then fresh=i end
-            local c=owners[i]
-            if c then c.first=c.first or i; c.last=i; c.taken=(c.taken or 0)+1 end
+            if active[1] then
+                if not turned[i] then fresh=i end
+                local c=owners[i]
+                if c then c.first=c.first or i; c.last=i; c.taken=(c.taken or 0)+1 end
+            else fresh=i end
         end
     until limited or more or full or over or room==0
     if frames[1] and done>0 then
@@ -1483,27 +1561,60 @@ if page[1] then
         if not more then
             ${planForget('layout')}
         end
-        if old and ok('HSET',S) and ok('ZADD',T) and ok('ZREMRANGEBYLEX',R) and ok('ZREM',R) and (not rest or ok('ZADD',R))
-            and ok('ZREMRANGEBYLEX',ring) and ok('ZREM',ring) and ok('ZADD',ring) and ok('HSET',tagKeys) and ok('HDEL',tagKeys)
-            and (not old[1] or more or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S))) and (not more or ${canContinue}) then
-            clock=math.max(clock,tags[done])
-            local busy=done<count or limited or more or active[front] or page[at] or (size and #page==size
-                and call('ZRANGEBYLEX',ring,'('..page[size],'('..gid..'}','LIMIT',0,1)[1])
-            -- Entries next to each other leave at once: those of a customer, or of customers read together.
-            local single,first={}
-            for i=1,done+1 do
-                local c=i<=done and owners[i]
-                local several=c and c.taken>3
-                if first and (i>done or several or not joined[i]) then
-                    if i-first>3 then call('ZREMRANGEBYLEX',R,'['..picks[first],'['..picks[i-1])
-                    else for j=first,i-1 do single[#single+1]=picks[j] end end
-                    first=nil
+        clock=math.max(clock,tags[done])
+        local busy=done<count or limited or more or active[front] or page[at] or (size and #page==size
+            and call('ZRANGEBYLEX',ring,'('..page[size],'('..gid..'}','LIMIT',0,1)[1])
+        local drained,drops,adds,rows,forget={},{},{},{},{}
+        local set,last,value,parked,group,size=0
+        for i=1,done do
+            local c=owners[i]
+            if not c or c.last==i then
+                local key,place=keys[i],tags[i]+costs[i]
+                if place~=last then
+                    last,value=place,string.format('%016.0f',place)
+                    parked,group=busy and place>clock and 'p'..value,drained[value]
+                    size=group and #group
                 end
-                if several then
-                    if c.last==i then call('ZREMRANGEBYLEX',R,'['..picks[c.first],'['..picks[i]) end
-                else first=first or i end
+                local name=gid..'|'..key
+                if turned[-i] or rest and i==done then
+                    rows[set+1]=name; rows[set+2]=value; set=set+2
+                    adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
+                elseif parked then
+                    if not group then group,size={},0; drained[value]=group end
+                    rows[set+1]=name; rows[set+2]=parked; set=set+2
+                    size=size+1; group[size]=key
+                else forget[#forget+1]=name end
             end
-            ${bulk('ZREM', 'R', 'single')}
+        end
+        local low,high
+        for i=1,fresh,fresh>3 and fresh-1 or 1 do
+            if not turned[i] then drops[#drops+1]=gid..'|'..string.format('%016.0f',tags[i])..keys[i] end
+        end
+        -- Those served are next to each other in the ring.
+        if fresh>3 then low,high=drops[1],drops[2]; drops={} end
+        ${ringPlan}
+        -- Entries next to each other leave at once: those of a customer, or of customers read together.
+        local spans,single,first={},{}
+        for i=1,done+1 do
+            local c=i<=done and owners[i]
+            local several=c and c.taken>3
+            if first and (i>done or several or not joined[i]) then
+                if i-first>3 then spans[#spans+1]=first; spans[#spans+1]=i-1
+                else for j=first,i-1 do single[#single+1]=picks[j] end end
+                first=nil
+            end
+            if several then
+                if c.last==i then spans[#spans+1]=c.first; spans[#spans+1]=i end
+            else first=first or i end
+        end
+        if old and ok('HSET',S) and ok('ZADD',T) and (not rest or ok('ZADD',R)) and (not (spans[1] and single[1]) or ok('ZREM',R))
+            and (vanish or (not low or ok('ZREMRANGEBYLEX',ring)) and (not drops[1] or ok('ZREM',ring)) and (not adds[1] or ok('ZADD',ring))
+                and (not forget[1] or ok('HDEL',tagKeys)) and ok('HSET',tagKeys))
+            and (not old[1] or more or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S))) and (not more or ${canContinue})
+            and type(spans[1] and pcall('ZREMRANGEBYLEX',R,'['..picks[spans[1]],'['..picks[spans[2]])
+                or pcall('ZREM',R,unpack(single)))=='number' then
+            for i=3,#spans,2 do call('ZREMRANGEBYLEX',R,'['..picks[spans[i]],'['..picks[spans[i+1]]) end
+            if spans[1] and single[1] then call('ZREM',R,unpack(single)) end
             if counters then
                 if ready~=0 then records[nr+1]='ready'; records[nr+2]=(counters[1] or 0)+ready; nr=nr+2 end
                 if extra~=0 then records[nr+1]='timers'; records[nr+2]=(counters[2] or 0)+extra end
@@ -1511,32 +1622,7 @@ if page[1] then
             ${bulk('HSET', 'S', 'records')}
             ${bulk('ZADD', 'T', 'timers')}
             if rest then call('ZADD',R,0,rest) end
-            local drained,drops,adds,rows,forget={},{},{},{},{}
-            local set,last,value,parked,group,size=0
-            for i=1,done do
-                local c=owners[i]
-                if not c or c.last==i then
-                    local key,place=keys[i],tags[i]+costs[i]
-                    if place~=last then
-                        last,value=place,string.format('%016.0f',place)
-                        parked,group=busy and place>clock and 'p'..value,drained[value]
-                        size=group and #group
-                    end
-                    local name=gid..'|'..key
-                    if turned[-i] or rest and i==done then
-                        rows[set+1]=name; rows[set+2]=value; set=set+2
-                        adds[#adds+1]='0'; adds[#adds+1]=gid..'|'..value..key
-                    elseif parked then
-                        if not group then group,size={},0; drained[value]=group end
-                        rows[set+1]=name; rows[set+2]=parked; set=set+2
-                        size=size+1; group[size]=key
-                    else forget[#forget+1]=name end
-                end
-            end
-            local low='[' ..gid..'|'..string.format('%016.0f',tags[1])..keys[1]
-            local high='['..gid..'|'..string.format('%016.0f',tags[fresh])..keys[fresh]
-            ${ringTurn}
-            eventState.ahead=nil
+            ${ringWrite}
             if more then
                 local served,spent={},0
                 for i=1,done do served[keys[i]]=i; spent=spent+costs[i] end
@@ -1566,6 +1652,8 @@ if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p
             ${ackSingle}
         elseif kind==56 then
             ${ackFrames}
+        elseif kind==52 and n<=1000 then
+            ${ackSingles}
         end
     elseif p.decode and p.limit>0 and not p.fair and not p.previous and not p.ids then
         ${claimPage}

@@ -20,7 +20,6 @@ import { controlLua, appliedLua } from './shard-control.js';
 import { groupBudgetLua, groupLua } from './group-script.js';
 import { legacyLua } from './legacy-lua.js';
 import { idleDispatch } from './dispatch-lua.js';
-import { singlePages } from './page-lua.js';
 import { eventLua, sharedAck } from './event-lua.js';
 import { directLua } from './direct-lua.js';
 
@@ -335,7 +334,7 @@ function script(suffix: string, sharded = false) {
     'return (function()',
     commonHelpers,
     `if reply~=nil then ${cleanup}; return reply end`,
-    suffix === eventLua ? sharedAck + idleDispatch + singlePages : '',
+    suffix === eventLua ? sharedAck + idleDispatch : '',
     groupBudgetLua,
     retentionValidation,
     sharded ? controlLua : '',

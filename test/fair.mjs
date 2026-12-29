@@ -534,6 +534,29 @@ for (const shards of [1, 3]) test(`the new events of a partly repeated publish a
   assert.equal(await q.publishEvents(lane, events), 0)
 })
 
+test('an ACK counts the receipts that were settled before', async t => {
+  for (const settled of [1, 2]) {
+    const q = await open(t, { completionGraceMs: 60000 })
+    await q.publishEvents(lane, Array.from({ length: 40 }, (_, i) => job('k' + i)))
+    const rows = await q.consumeEvents(lane, group, 40, fair)
+    assert.equal(await ack(q, rows.slice(0, settled)), settled)
+    assert.equal(await ack(q, rows), 40)
+    assert.equal(await ack(q, rows), 40)
+  }
+})
+
+test('deleting a subscription forgets the customers that were served together', async t => {
+  const q = await open(t)
+  await q.publishEvents(lane, [...['a', 'b', 'c', 'd', 'e'].map(key => job(key, 3)), ...many(10, 'z')], 40)
+  await q.consumeEvents(lane, group, 6, fair).then(rows => ack(q, rows))
+  await sleep(60)
+  await q.maintainConsumerEvents()
+  // Six customers and the clock. The five that are done share a member of the ring.
+  assert.deepEqual(await q.ring(), { fair: 2, fairKeys: 7 })
+  await q.deleteConsumerGroup(lane, group)
+  assert.deepEqual(await q.ring(), {})
+})
+
 test('a repeated event next to new bundles is not stored again for several subscriptions', async t => {
   const q = await bundled(t)
   await q.createConsumerGroup(lane, 'second')

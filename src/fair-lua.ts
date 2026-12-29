@@ -123,16 +123,13 @@ const parked = (names: string, tags: string) => String.raw`
     end
 `;
 
-// Writes the ring after a claim. The members from low to high leave it, like drops. The drained customers,
-// by tag, keep their tags until the clock passes them.
-export const ringTurn = String.raw`
-local tagKeys=KEYS[16]
--- With no work left in any subscription, the tags and the ring go at once.
-if not busy and redis.acl_check_cmd('UNLINK',ring,tagKeys)
+// Plan the ring after a claim. The members from low to high leave it, like drops. The drained customers, by tag, keep
+// their tags until the clock passes them. With no work left in any subscription, the tags and the ring vanish at once.
+export const ringPlan = String.raw`
+local vanish=not busy and redis.acl_check_cmd('UNLINK',ring,tagKeys)
     and not call('ZRANGEBYLEX',ring,'-','('..gid..'|','LIMIT',0,1)[1]
-    and not call('ZRANGEBYLEX',ring,'['..gid..'~','+','LIMIT',0,1)[1] then
-    call('UNLINK',ring,tagKeys)
-else
+    and not call('ZRANGEBYLEX',ring,'['..gid..'~','+','LIMIT',0,1)[1]
+if not vanish then
     -- Up to 128 customers with one tag share a member.
     for value,group in pairs(drained or {}) do
         for i=1,#group,128 do
@@ -156,7 +153,12 @@ else
     until not more or budget<=0
     if not busy and not more then forget[#forget+1]=gid
     elseif claimed>0 then rows[#rows+1]=gid; rows[#rows+1]='${CLOCK_ZEROS}'..string.format('%016.0f',clock) end
-    if low then call('ZREMRANGEBYLEX',ring,low,high) end
+end
+`;
+export const ringWrite = String.raw`
+if vanish then call('UNLINK',ring,tagKeys)
+else
+    if low then call('ZREMRANGEBYLEX',ring,'['..low,'['..high) end
     ${bulk('ZREM', 'ring', 'drops')}
     ${bulk('ZADD', 'ring', 'adds')}
     ${bulk('HDEL', 'tagKeys', 'forget')}
@@ -332,8 +334,6 @@ if p.fair then
     return (function()
     local ring,tags=idx(1),idx(2)
     local sub,find=string.sub,string.find
-    -- The shortcut for single events may have read the first page already.
-    local ahead=eventState.ahead or {}
     local moved=eventState.moved or call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,math.max(256,2*n))
     if #moved>0 then
         local names,refunds,adds={},{},{}
@@ -378,12 +378,12 @@ if p.fair then
         eventState.bulk('ZREM',R,moved)
         eventState.bulk('ZADD',R,adds)
         eventState.join(names,refunds)
-        ahead={}
+        eventState.clock=nil
     end
-    local clock=tonumber(ahead.clock or call('HGET',tags,gid)) or 1000000000000
+    local clock=tonumber(eventState.clock or call('HGET',tags,gid)) or 1000000000000
     -- Customers in tag order. Loaded lazily, because a page of n+1 usually fills the claim.
     local size=math.min(n,256)+1
-    local page,at,rest=ahead.page or {},1,not ahead.page or #ahead.page==size
+    local page,at,rest={},1,true
     -- Queues read ahead for the page up to known: the first and last row of a customer with any.
     local rows,firsts,ends,known,width,open=nil,nil,nil,0,1,false
     local function waiting()
@@ -424,8 +424,7 @@ if p.fair then
         if i>c.to then
             if not c.want then c.entry=nil; return end
             local queue=gid..'|2|'..c.key
-            local list=ahead.list or call('ZRANGEBYLEX',R,c.last and '('..c.last or '['..queue..'\001','('..queue..'\002','LIMIT',0,c.want)
-            ahead.list=nil
+            local list=call('ZRANGEBYLEX',R,c.last and '('..c.last or '['..queue..'\001','('..queue..'\002','LIMIT',0,c.want)
             i=1
             c.list,c.to=list,#list
             c.last=list[c.to]
@@ -600,9 +599,11 @@ if p.fair then
         end
     end
     local low,high
-    if front>3 and redis.acl_check_cmd('ZREMRANGEBYLEX',ring,'-','+') then low,high='['..touched[1].member,'['..touched[front].member
+    if front>3 and redis.acl_check_cmd('ZREMRANGEBYLEX',ring,'-','+') then low,high=touched[1].member,touched[front].member
     else for i=1,front do drops[#drops+1]=touched[i].member end end
-    ${ringTurn}
+    local tagKeys=tags
+    ${ringPlan}
+    ${ringWrite}
     if claimed>0 then chargeClaim(gid,g,policy,spent)
     elseif short then return shortage(short)
     elseif unreadable then return err('compressed events require a decoder')

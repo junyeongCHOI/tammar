@@ -1167,7 +1167,7 @@ end
 
 -- The common ACK needs no policy decode or retry permissions. Expired leases
 -- and partial packets still go through the full settlement path below.
-if op=='e:ack' and #p.ids==1 and string.byte(p.ids[1],15)==52 then
+if op=='e:ack' and #p.ids==1 and not eventState.done and string.byte(p.ids[1],15)==52 then
     local token=p.ids[1]
     local k=call('HGET',S,'t:'..token)
     local gid=call('HGET',C,'n:'..p.lane..':'..p.name)
@@ -2409,7 +2409,7 @@ if op=='e:ack' or op=='e:fail' then
         end
     end
     local pending
-    for _,receipt in ipairs(eventState.rest or p.ids) do
+    for _,receipt in ipairs(p.ids) do
         if string.sub(receipt,15,15)=='8' then
             local root=string.sub(receipt,1,34)
             local run=string.sub(receipt,35,35)=='#' and tonumber(string.sub(receipt,36))

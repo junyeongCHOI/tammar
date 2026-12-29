@@ -179,15 +179,17 @@ if names then
         local lane,head='"lane":"'..p.lane..'","refs":','{\n"lane":"'..p.lane..'","refs":'
         local lease,member='\n"groups":{"'..gid..'":{"root":"','"'..gid..'":'
         local timers,states,history,bodies,erase,vectors,rest,renew={},{},{},{},{},{},{},{}
-        local total,shift,nb,ns,nh,moved=0,0,0,0,0,0
+        local total,shift,nb,ns,nh,moved,again=0,0,0,0,0,0,0
         local keep,lastGrace,untilMs
-        -- The leases of each frame.
+        -- The lease of each frame, or a list of several.
         local held,order={},{}
         for i=1,leases do
             local key=keys[i]
+            local h=key and held[key]
             if not key or byte(key)~=64 then rest[#rest+1]=i
-            elseif held[key] then held[key][#held[key]+1]=i
-            else held[key]={i}; order[#order+1]=key end
+            elseif not h then held[key]=i; order[#order+1]=key
+            elseif type(h)=='table' then h[#h+1]=i
+            else held[key]={h,i} end
         end
         for first=1,#order,96 do
             local fields={}
@@ -195,10 +197,11 @@ if names then
             local found=call('HMGET',S,unpack(fields))
             for j=1,#fields do
                 local key,v,settled=order[first+j-1],found[j]
-                local i=held[key][1]
+                local h=held[key]
+                local whole=type(h)=='number'
+                local i=whole and h or h[1]
                 local token=tokens[i]
                 local root,count,tag,m=sub(token,1,34),sub(token,36),byte(v or '',1,2)
-                local whole=not held[key][2]
                 if whole and byte(token,35)~=35 then
                     -- Every event of the frame, in order, is its whole range.
                     local picked=picks[root]
@@ -206,17 +209,17 @@ if names then
                     count=tostring(m)
                 end
                 local start=(tag==126 or tag==33) and m and m>0 and m<=64 and 3+(tag==33 and 19 or 16)*m
-                local refsAt=start and whole and m==tonumber(count) and sub(v,start,start+#head-1)==head and start+#head
-                if refsAt and sub(v,refsAt,refsAt+5)=='1,\t"n"' then
+                local refsAt=start and whole and m==tonumber(count) and find(v,head,start,true)==start and start+#head
+                if refsAt and find(v,'1,\t"n":'..count..',"bytes":',refsAt,true)==refsAt then
                     -- The last subscription. Match the header instead of decoding it.
-                    local bytes,off=match(v,'^:'..count..',"bytes":(%d+),"body":"()',refsAt+6)
-                    local pos=off and sub(v,off,off+36)==key and find(v,',\t"ref":',off+37,true)
+                    local bytes,off=match(v,'^(%d+),"body":"()',refsAt+16+#count)
+                    local pos=off and find(v,key,off,true)==off and find(v,',\t"ref":',off+37,true)
                     local ref,grace
                     if pos then ref,grace=match(v,'^,\t"ref":"([@#]%d+)","grace":(%d+),',pos) end
                     local _,last=find(v,lease..root..'","due":',pos or #v,true)
                     local due=last and match(v,'^(%d+)[,}]',last+1)
                     local kept=grace~='0'
-                    if ref and due and tonumber(due)>now and find(v,'\n',last+1,true)==#v-2 and sub(v,-2)=='}}'
+                    if ref and due and tonumber(due)>now and find(v,'\n',last+1,true)==#v-2
                         and (not kept or byte(ref)==35) and (keep==nil or keep==kept) then
                         keep=kept
                         settled=true
@@ -256,7 +259,7 @@ if names then
                 elseif start and not find(v,'"+'..root,start,true) then
 
 local f,n,at,own=decode(sub(v,start)),m,{},{}
-local w=f.bin and f.lane==p.lane and f.groups[gid]
+local w=f.bin and f.lane==p.lane and f.groups and f.groups[gid]
 local lo,hi,taken=0,0,{}
 if type(w)~='table' or w.special or (keep~=nil and keep~=(f.grace>0)) or (f.grace>0 and byte(f.ref)~=35)
     or f.separate or f.expired or f.patch or f.clock or f.ttl or f.map or f.times then w=nil end
@@ -312,7 +315,7 @@ local function rangeOf(first,last)
         last>32 and band(lshift(-1,math.max(first-32,1)-1),rshift(-1,64-last)) or 0
 end
 
-for _,q in ipairs(held[key]) do
+for _,q in ipairs(type(h)=='table' and h or {h}) do
     if not w then break end
     local token=tokens[q]
     local root,picked=sub(token,1,34),byte(token,35)~=35 and picks[sub(token,1,34)]
@@ -457,7 +460,14 @@ if w then
 end
 
                 end
-                if not settled then for _,q in ipairs(held[key]) do rest[#rest+1]=q end
+                if not settled and start and byte(token,35)==35 and find(v,member..'"+'..root..'"',start,true)
+                    and not find(v,'"sparse":true',start,true) then
+                    -- Settled before. It counts as long as the frame is remembered.
+                    local untilMs=match(v,'"untilMs":(%d+)',start)
+                    settled,refsAt=true,nil
+                    if not p.turn and (not untilMs or tonumber(untilMs)>now) then again=again+math.min(tonumber(count),m) end
+                end
+                if not settled then for _,q in ipairs(type(h)=='table' and h or {h}) do rest[#rest+1]=q end
                 elseif refsAt then
                     timers[#timers+1]=gid..':'..key
                     shift=shift+1-m
@@ -498,9 +508,9 @@ if old[1] then
     end
 end
 
-        if total>0 and old then
+        if old and (total>0 or not rest[1]) then
             local left=nb>0 and call('HLEN',B) or 1
-            if nb<left or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+            if nb<left and (total>0 or not old[1]) or (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
     and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) then
                 if shift~=0 then
                     states[ns+1]='timers'; states[ns+2]=(keys[leases+2] or 0)+shift
@@ -519,7 +529,7 @@ end
                     if renew[1] then call('ZADD',T,unpack(renew)) end
                     if nh>0 then for i=1,#history,1000 do call('ZADD',H,unpack(history,i,math.min(#history,i+999))) end end
                     if nb>0 then for i=1,#bodies,1000 do call('HDEL',B,unpack(bodies,i,math.min(#bodies,i+999))) end end
-                    freed=nb>=left
+                    freed=nb>=left or total==0 and old[1]~=nil
                     if erase[1] and freed and not rest[1] and call('ZCARD',H)==0 and call('ZCARD',R)==0
                         and call('ZCARD',T)==0 and call('ZCARD',D)==0 then
                         -- Nothing refers to the state any more.
@@ -548,8 +558,8 @@ end
                             local token=tokens[q]
                             for _,t in ipairs(byte(token,35)~=35 and picks[sub(token,1,34)] or {token}) do p.ids[#p.ids+1]=t end
                         end
-                        eventState.done=total
-                    else reply=total end
+                        eventState.done=total+again
+                    else reply=total+again end
                 end
             end
         end
@@ -573,7 +583,7 @@ if old then
     end
     names[count+1]='#bin'
     local found=pcall('HMGET',S,unpack(names))
-    local layout,owners,events,fields,held=found[count+1] or false,{},{},{},0
+    local layout,owners,events,fields,held,again=found[count+1] or false,{},{},{},0,{}
     for i=1,(not layout or layout=='2') and count or 0 do
         local k=found[i]
         if k and #k==width and find(k,own,1,true)==1 then
@@ -582,6 +592,7 @@ if old then
             tokens[held]=tokens[i]; names[held]=names[i]; owners[held]=k; events[held]=id
             fields[held]=layout and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
     tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+        elseif k and #k==width+1 and not p.turn and find(k,'+'..own,1,true)==1 then again[#again+1]=sub(k,-36)
         elseif k then rest[#rest+1]=tokens[i] end
     end
     local records=held>0 and call('HMGET',S,unpack(fields))
@@ -612,7 +623,12 @@ if old then
             else erase[#erase+1]=fields[i]; erase[#erase+1]=names[i] end
         else rest[#rest+1]=token end
     end
-    if total>0 then
+    -- Receipts settled before count as long as their events are remembered.
+    local kept,known=0,again[1] and pcall('ZMSCORE',H,unpack(again)) or again
+    for i=1,known.err and 0 or #again do
+        if not known[i] or tonumber(known[i])>now then kept=kept+1 end
+    end
+    if not found.err and not known.err and (not layout or layout=='2') and (total>0 or not rest[1]) then
 
 if old[1] then
     local names,m={},0
@@ -653,11 +669,12 @@ end
             and (not rest[1] or (ok('HDEL',S) and ok('HDEL',B) and ok('ZREM',T) and (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
     and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))) and ok('HSET',S) and ok('HINCRBY',S)
     and ok('ZADD',D) and ok('ZADD',T) and ok('ZADD',H) and ok('ZREM',R) and ok('ZADD',R) and ok('ZREM',H)
-    and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A))))) and type(pcall('ZREM',T,unpack(owners,1,total)))=='number' then
+    and (not A or (ok('ZADD',A) and ok('ZREM',A) and ok('ZRANGEBYSCORE',A)))))
+            and type(total>0 and pcall('ZREM',T,unpack(owners,1,total)) or pcall('HDEL',S,''))=='number' then
             for i=1,#history,1000 do call('ZADD',H,unpack(history,i,math.min(#history,i+999))) end
             for i=1,#states,1000 do call('HSET',S,unpack(states,i,math.min(#states,i+999))) end
             for i=1,#erase,1000 do call('HDEL',S,unpack(erase,i,math.min(#erase,i+999))) end
-            call('HDEL',B,unpack(events,1,total))
+            if total>0 then call('HDEL',B,unpack(events,1,total)) end
 
 if stale[1] then
     for i=1,#stale,1000 do call('HDEL',S,unpack(stale,i,math.min(#stale,i+999))) end
@@ -665,8 +682,8 @@ if stale[1] then
     if shrink~=0 then call('HINCRBY',S,'history',shrink) end
 end
 
-            freed=total>=left
-            if rest[1] then p.ids=rest; eventState.done=total else reply=total end
+            freed=(total>0 or old[1]~=nil) and total>=left
+            if rest[1] then p.ids=rest; eventState.done=total+kept else reply=total+kept end
         end
     end
 end
@@ -680,9 +697,15 @@ singleRoute=call('HGET',F,'p')
 local gid=not singleRoute and call('HGET',C,'n:'..lane..':'..p.name)
 local policy=gid and call('HGET',C,'g:'..gid)
 eventState.gid,eventState.raw=gid or nil,policy or nil
-local timeout=policy and not find(policy,'"paused":true',1,true) and find(policy,'"capacity":false',1,true)
+local timeout=policy and find(policy,'"capacity":false',1,true) and not find(policy,'"paused":true',1,true)
     and match(policy,'"ackTimeoutMs":(%d+)')
 local size=math.min(256,math.max(16,limit))
+if policy and not timeout and not p.probe and find(policy,'"paused":true',1,true) then
+    -- A paused subscription reads nothing, but its expired leases and old history still move on.
+    local layout=pcall('HGET',S,'#bin')
+    if (not layout or layout=='2') and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+        and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then reply={} end
+end
 if timeout then
     eventState.links=call('HGET',G,'l'..lane) or '[]'
     eventState.due=eventState.links=='[]' and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,size) or nil
@@ -815,7 +838,14 @@ end
     while not done and not unusual do
         page=page or call('ZRANGEBYLEX',R,lo,hi,'LIMIT',0,size)
         local count,names=#page,{}
-        if count==0 then done=true; break end
+        if count==0 then
+            if not known then
+                layout,known=pcall('HGET',S,'#bin') or false,true
+                unusual=layout and layout~='2'
+            end
+            done=true
+            break
+        end
         for i=1,count do
             local entry=page[i]
             if byte(entry,-37)==64 then names[i]='P:'..sub(entry,-37)
@@ -889,7 +919,7 @@ if (tag==126 or tag==33) and n and n>0 and n<=64 then
         local take=limit-claimed
 
 local f=decode(sub(v,start))
-local w=f.bin and f.seq and f.lane==lane and f.groups[gid]
+local w=f.bin and f.seq and f.lane==lane and f.groups and f.groups[gid]
 if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.latest<=now) and not f.fair
     and not (f.separate or f.expired or f.patch or f.clock or f.ttl or f.map or f.times) then
     local due,whole=tonumber(deadline),not f.sparse and n<=take
@@ -1121,7 +1151,6 @@ end
         if known then eventState.layout=layout end
         eventState.old,eventState.tried=old,not missing
     else
-        if claimed==0 and old[1] then layout=call('HGET',S,'#bin') end
         if not unusual then
 
 if old[1] then
@@ -1202,9 +1231,15 @@ singleRoute=call('HGET',F,'p')
 local gid=not singleRoute and call('HGET',C,'n:'..lane..':'..p.name)
 local policy=gid and call('HGET',C,'g:'..gid)
 eventState.gid,eventState.raw=gid or nil,policy or nil
-local timeout=policy and not find(policy,'"paused":true',1,true) and find(policy,'"capacity":false',1,true)
+local timeout=policy and find(policy,'"capacity":false',1,true) and not find(policy,'"paused":true',1,true)
     and match(policy,'"ackTimeoutMs":(%d+)')
 local size=math.min(256,math.max(16,limit))
+if policy and not timeout and not p.probe and find(policy,'"paused":true',1,true) then
+    -- A paused subscription reads nothing, but its expired leases and old history still move on.
+    local layout=pcall('HGET',S,'#bin')
+    if (not layout or layout=='2') and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
+        and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then reply={} end
+end
 if timeout then
     eventState.links=call('HGET',G,'l'..lane) or '[]'
     eventState.due=eventState.links=='[]' and call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,size) or nil
@@ -1222,7 +1257,59 @@ local clock=timeout and call('HGET',tagKeys,gid)
 -- A frame can fill the claim, so the first page of customers is a short one.
 local size=math.min(limit,8)+1
 local page=timeout and call('ZRANGEBYLEX',ring,'['..gid..'|','('..gid..'}','LIMIT',0,size) or {}
-if page[1] then
+if timeout and not page[1] then
+    -- Nobody waits. A ring with served customers only is left to the full script to clear.
+    local layout=pcall('HGET',S,'#bin') or false
+    local old,stale,shrink=(not layout or layout=='2') and call('EXISTS',ring)==0
+        and call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,math.min(256,math.max(16,limit))),{},0
+    if old then
+
+if old[1] then
+    local names,m={},0
+    for i=1,#old do
+        local id=old[i]
+        names[i]=byte(id)==64 and 'P:'..id or layout and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or 's:'..id
+    end
+    local found=call('HMGET',S,unpack(names))
+    for i=1,#names do
+        local v=found[i]
+        m=m+1; stale[m]=names[i]
+        if byte(old[i])~=64 then
+            if v then
+                for j=byte(v)==126 and 34 or 44,#v,36 do m=m+1; stale[m]='t:'..sub(v,j,j+35) end
+            end
+        else
+            local n=v and byte(v)==126 and byte(v,2)
+            local meta=n and sub(v,3+16*n)
+            local ref=meta and find(meta,'"refs":0',1,true) and not find(meta,'"lease":',1,true)
+                and not find(meta,'"sparse":',1,true) and not find(meta,'"separate":',1,true) and match(meta,'"ref":"([@#]%d+)"')
+            local groups=ref and match(meta,'"groups":(%b{})')
+            if not groups then old=nil; break end
+            m=m+1; stale[m]='packet-reference:'..ref
+            for root in string.gmatch(groups,'"%+([^"]+)"') do m=m+1; stale[m]='r:'..root end
+            local ids={struct.unpack(string.rep('c16',n),v,3)}
+            for j=1,n do stale[m+j]=ids[j] end
+            m=m+n
+            shrink=shrink+1-n
+        end
+    end
+end
+
+    end
+    if old and (not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S) and (ok('ZCARD',H) and ok('DEL',S) and (not A or ok('DEL',A))
+    and (p.persist or (ok('PEXPIREAT',S) and ok('PEXPIREAT',H) and ok('ZREVRANGE',H)))))) then
+
+if stale[1] then
+    for i=1,#stale,1000 do call('HDEL',S,unpack(stale,i,math.min(#stale,i+999))) end
+    call('ZREM',H,unpack(old))
+    if shrink~=0 then call('HINCRBY',S,'history',shrink) end
+end
+
+        freed=old[1]~=nil
+        reply=p.probe and limit>1 and call('ZCARD',R)==0 and -11 or {}
+    end
+elseif timeout then
     eventState.clock=clock
     clock=tonumber(clock) or 1000000000000
     local queue,rank,skip,lead,maxCost=gid..'|2|',#gid+2,#gid+18,#gid+4,p.maxCost
@@ -1447,7 +1534,7 @@ if (tag==126 or tag==33) and n and n>0 and n<=64 then
 
 
 local f=decode(sub(v,start))
-local w=f.bin and f.seq and f.lane==lane and f.groups[gid]
+local w=f.bin and f.seq and f.lane==lane and f.groups and f.groups[gid]
 if w and f.bytes and (not f.ex or f.ex>now) and (tag==126 or f.latest and f.latest<=now) and type(f.fair and f.fair.c)=='number'
     and not (f.separate or f.expired or f.patch or f.clock or f.ttl or f.map or f.times) then
     local due,whole=tonumber(deadline),not f.sparse and n<=take
@@ -1815,7 +1902,7 @@ elseif op=='e:publish' and not A and not p.rows and #p.items==1 and not p.packed
     local pcall,ok=redis.pcall,redis.acl_check_cmd
 
 local bodies=pcall('HLEN',B)
-if bodies==0 then singleRoute=call('HGET',F,'p') end
+if bodies==0 then singleRoute=call('HGET',F,'p') elseif type(bodies)=='number' then singleRoute=false; eventState.bodies=bodies end
 local x=p.items[1]
 if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10]==nil and not find(ARGV[2],'\\',1,true) then
 
@@ -1827,6 +1914,7 @@ else
     gate=pcall('HMGET',G,'#policy','o'..p.lane,'l'..p.lane)
     if gate.err or ((not gate[1] or gate[1]~=gate[2]) and (gate[3] or '[]')~='[]') then gate=false end
 end
+if gate then verifiedLane=p.lane end
 
     local kind,cost,key=x[3]
     if p.fair then
@@ -1856,10 +1944,19 @@ if filters then
 end
 
     local id,at=x[1],x[4]
-    local a=gate and dest and dest[1] and #dest<=64 and pcall('HMGET',S,'#bin','seq','s:'..id)
-    local field=a and (a[1]=='2' and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
+    local a=gate and dest and #dest<=64 and pcall('HMGET',S,'#bin','seq','s:'..id)
+    local field=a and not a.err and (a[1]=='2' and struct.pack('>I4I2I2I2I6',tonumber(sub(id,1,8),16),tonumber(sub(id,10,13),16),
     tonumber(sub(id,15,18),16),tonumber(sub(id,20,23),16),tonumber(sub(id,25),16)) or not a[1] and 's:'..id)
-    if field and not a.err and (not a[1] and not a[3] or a[1] and call('HEXISTS',S,field)==0) and (bodies>0 or (ok('PERSIST',S) and ok('PERSIST',H)))
+    local prior=field and (a[1] and call('HGET',S,field) or a[3])
+    if prior then
+        eventState.layout,eventState.prior=a[1] or false,{prior}
+        -- Known already. Its record starts with the digest, unless it is part of a frame.
+        if sub(prior,1,43)==x[2] then
+            local expiry=pcall('ZSCORE',H,id)
+            if type(expiry)~='table' and (not expiry or tonumber(expiry)>now) then reply={0} end
+        end
+    elseif field and not dest[1] then reply=redis.error_reply('ERR no subscriber for event type')
+    elseif field and (bodies>0 or (ok('PERSIST',S) and ok('PERSIST',H)))
         and ok('HSET',S) and ok('HSET',B) and (not p.ttl or (type(pcall('ZCARD',T))=='number' and ok('ZADD',T))) then
         local gid,serial=dest[1],(a[2] or 0)+1
         local due=at or now
@@ -1913,7 +2010,7 @@ elseif op=='e:pack' and not A and p.frames and not p.validateOnly and not p.rout
 
 local bodies=pcall('HLEN',B)
 local frames,count,rows=p.frames,p.vector,p.fair
-if bodies==0 then singleRoute=call('HGET',F,'p') end
+if bodies==0 then singleRoute=call('HGET',F,'p') elseif type(bodies)=='number' then singleRoute=false end
 local a=type(bodies)=='number' and not singleRoute and pcall('HMGET',S,'seq','ready','timers','history','#bin')
 if a and a.err then a=nil end
 eventState.bodies,eventState.counters=a and bodies,a
@@ -1931,6 +2028,7 @@ else
     gate=pcall('HMGET',G,'#policy','o'..p.lane,'l'..p.lane)
     if gate.err or ((not gate[1] or gate[1]~=gate[2]) and (gate[3] or '[]')~='[]') then gate=false end
 end
+if gate then verifiedLane=p.lane end
 
     local digests=p.digestVector and ARGV[#ARGV-(p.mins and 1 or 0)]
     local raw=p.mins and ARGV[#ARGV]
@@ -1947,7 +2045,8 @@ local filters=route and not only and decode(route)
 if filters and not (filters[1] and filters[2]) then filters=false end
 
     local dest,kind=only,p.kind
-    if valid and not rows then 
+    if valid and not rows then
+
 if filters then
     dest={}
     for i=1,filters[3] and #filters[1] or 1 do
@@ -1959,7 +2058,9 @@ if filters then
         end
     end
 end
- end
+
+        if dest and not dest[1] then reply,valid=0,false end
+    end
     valid=valid and (only or filters) and (rows or (dest[1] and #dest<=16))
     local keys={struct.unpack(string.rep(string.rep('c16',16),math.floor(count/16))..string.rep('c16',count%16),ARGV[3])}
     keys[count+1]=nil
@@ -2042,7 +2143,7 @@ end
             local spread=''
             if latest then
                 local u,v,w=byte(raw,3*last-2,3*last)
-                if latest-due~=1024*u+4*v+rshift(w,6) then valid=false; break end
+                if latest-due~=1024*u+4*v+bit.rshift(w,6) then valid=false; break end
                 if latest~=due then spread=sub(raw,3*first-2,3*last) end
             end
             if row then
@@ -2175,8 +2276,50 @@ if stale[1] then
 end
 
             reply=1
-        elseif wrote==0 then eventState.known=true end
+        elseif wrote==0 then
+            eventState.known=true
+            if rows then reply={}
+            elseif digests then
+
+local found,refs,packs=call('HMGET',S,unpack(keys)),{},{}
+local same,first=true,1
+for i=1,#frames do
+    local ref=found[first]
+    if not ref or byte(ref)~=35 then same=false; break end
+    for j=first+1,first+frames[i][2]-1 do
+        if found[j]~=ref then same=false; break end
     end
+    if not same then break end
+    refs[i]='packet-reference:'..ref
+    first=first+frames[i][2]
+end
+local parents=same and call('HMGET',S,unpack(refs))
+first=1
+for i=1,same and #frames or 0 do
+    local last=first+frames[i][2]-1
+    if not parents[i] or sub(parents[i],38)~=sub(digests,32*first-31,32*last) then same=false; break end
+    packs[i]='P:'..sub(parents[i],1,37)
+    first=last+1
+end
+local records=same and call('HMGET',S,unpack(packs))
+first=1
+for i=1,same and #frames or 0 do
+    local v,n=records[i],frames[i][2]
+    local tag,m=byte(v or '',1,2)
+    local start=(tag==126 or tag==33) and m==n and 3+(tag==33 and 19 or 16)*n
+    if not start or sub(v,3,2+16*n)~=sub(ARGV[3],16*first-15,16*(first+n-1))
+        or not find(v,'"lane":"'..p.lane..'"',start,true)
+        or find(v,'"sparse":true',start,true) or find(v,'"separate":true',start,true) then same=false; break end
+    local untilMs=match(v,'"untilMs":(%d+)',start)
+    if untilMs and (tonumber(untilMs)<=now or tonumber(call('ZSCORE',H,sub(packs[i],3)) or 0)~=tonumber(untilMs)) then same=false; break end
+    first=first+n
+end
+reply=same and 2 or 0
+
+            end
+        end
+    end
+    eventState.route=route
 end
 
     if reply then return reply end
@@ -2273,8 +2416,8 @@ if (emptyClaim or op=='e:stats' or op=='e:sweep') and not p.rev and not p.ticket
     and not p.blocked and not p.coalesced and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     singleRoute=call('HGET',F,'p')
     local ok=redis.acl_check_cmd
-    if not singleRoute and ok('HGET',S,'#bin') and (not A or eventState.canDispatch(ok)) then
-        local bin=call('HGET',S,'#bin')
+    local bin=not singleRoute and redis.pcall('HGET',S,'#bin')
+    if not singleRoute and type(bin)~='table' and (not A or eventState.canDispatch(ok)) then
         if bin and bin~='2' then return redis.error_reply('ERR unsupported ID layout') end
         if op=='e:stats' then return eventState.stats() end
         if eventState.canSettle(ok,true)
@@ -5117,7 +5260,7 @@ end
 if singlePublish and not p.validateOnly and not A and not p.packed then
     local x=p.items[1]
     local id=x[1]
-    publishedRoute,remembered=routing(p.lane)
+    publishedRoute,remembered=routing(p.lane,eventState.route)
     local dest=recipients(publishedRoute,x[3],p.lane)
     local sigKey=skey(id)
     if #dest>0 and #dest<=64 and call('HEXISTS',S,sigKey)==0 then
@@ -5293,35 +5436,36 @@ local firstPacket,firstPolicy,firstLimit
 if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair and not eventState.tried
     and not p.previous and not p.ids then
     local ok=redis.acl_check_cmd
-    if canSettle(ok,true) and ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
-        and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')
+    if ok('HGET',G,'x') and ok('HMGET',G,'x') and ok('HGET',C,'x') and ok('ZRANGEBYLEX',R,'-','+')
+        and ok('ZRANGEBYSCORE',T,'-inf',now) and ok('ZRANGEBYSCORE',H,'-inf',now)
         and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
         and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
-        firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
-        firstPolicy=firstGroup and call('HGET',C,'g:'..firstGroup)
+        firstGroup=firstGroup or call('HGET',C,'n:'..p.lane..':'..p.name)
+        firstPolicy=eventState.raw or firstGroup and call('HGET',C,'g:'..firstGroup)
         if not firstPolicy then return err('unknown consumer group') end
         local pre='['..prefix(firstGroup,p.scheduled)
         firstDue=call('ZRANGEBYLEX',R,pre,pre..stampMs(now)..'~','LIMIT',0,1)
         local entry=firstDue[1]
         if not entry then return {} end
-        if string.byte(entry,-37)==64 then
-            local key=string.sub(entry,-37)
-            firstPacket=call('HGET',S,'P:'..key)
-            if firstPacket and string.byte(firstPacket,2)==p.limit then
-                local g=decode(firstPolicy)
-                local open,policy=activePolicy(g,firstPolicy)
-                if not open then return {} end
-                local n=allowance(p.lane,available(g,p.limit))
-                if n==0 then return needsCredit and shortage() or {} end
-                firstLimit=n
-                if n==p.limit then
-                    local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
-                    local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,n,nil,root)
-                    if reply then
-                        chargeClaim(firstGroup,g,policy,n)
-                        return {reply}
-                    end
-                end
+        local key,g,policy=string.byte(entry,-37)==64 and string.sub(entry,-37)
+        firstPacket=key and call('HGET',S,'P:'..key) or nil
+        if firstPacket and string.byte(firstPacket,2)==p.limit then
+            local open
+            g=decode(firstPolicy)
+            open,policy=activePolicy(g,firstPolicy)
+            if not open then return {} end
+            firstLimit=allowance(p.lane,available(g,p.limit))
+            if firstLimit==0 then return needsCredit and shortage() or {} end
+        end
+        -- Permissions matter once there is something to lease.
+        if not (canSettle(ok,true) and ok('HGET',B,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')) then
+            firstDue,firstPacket,firstPolicy,firstLimit=nil,nil,nil,nil
+        elseif firstLimit==p.limit then
+            local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
+            local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,firstLimit,nil,root)
+            if reply then
+                chargeClaim(firstGroup,g,policy,firstLimit)
+                return {reply}
             end
         end
     end
@@ -8880,7 +9024,7 @@ if op=='e:pack' then
     elseif p.fair then
         if not canPublish(p.lane) or p.separate or (not p.validateOnly and not eventState.fairAllowed()) then return 0 end
         local route,types
-        route,remember=routing(p.lane)
+        route,remember=routing(p.lane,eventState.route)
         types={}
         for _,x in ipairs(p.fair) do
             local first=types[x[1]]
@@ -8899,7 +9043,7 @@ if op=='e:pack' then
     else
         if not canPublish(p.lane) then return err('lane closed to publishing') end
         local route
-        route,remember=routing(p.lane)
+        route,remember=routing(p.lane,eventState.route)
         dest=recipients(route,p.kind,p.lane)
         remember=remember or route.update
         if p.requiredGroups and not includesGroups(dest,p.requiredGroups,p.lane) then
@@ -9425,7 +9569,7 @@ end
 
 if op=='e:publish' then
     if not canPublish(p.lane) then return err('lane closed to publishing') end
-    if not publishedRoute then publishedRoute,remembered=routing(p.lane) end
+    if not publishedRoute then publishedRoute,remembered=routing(p.lane,eventState.route) end
     if p.rows then
 
 local reply=(function()
@@ -9497,7 +9641,7 @@ end
     end
     local route,mask,seen,frames,expired,dests,costs,keys={},{},{},{},{},{},{},{}
     local added=0
-    local priorRows,priorKeys
+    local priorRows,priorKeys=eventState.prior
     local items=p.items
     if #items>1 then
         local ids={}

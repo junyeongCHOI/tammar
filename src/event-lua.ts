@@ -60,8 +60,8 @@ if (emptyClaim or op=='e:stats' or op=='e:sweep') and not p.rev and not p.ticket
     and not p.blocked and not p.coalesced and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     singleRoute=call('HGET',F,'p')
     local ok=redis.acl_check_cmd
-    if not singleRoute and ok('HGET',S,'#bin') and (not A or eventState.canDispatch(ok)) then
-        local bin=call('HGET',S,'#bin')
+    local bin=not singleRoute and redis.pcall('HGET',S,'#bin')
+    if not singleRoute and type(bin)~='table' and (not A or eventState.canDispatch(ok)) then
         if bin and bin~='2' then return redis.error_reply('ERR unsupported ID layout') end
         if op=='e:stats' then return eventState.stats() end
         if eventState.canSettle(ok,true)
@@ -729,7 +729,7 @@ end
 if singlePublish and not p.validateOnly and not A and not p.packed then
     local x=p.items[1]
     local id=x[1]
-    publishedRoute,remembered=routing(p.lane)
+    publishedRoute,remembered=routing(p.lane,eventState.route)
     local dest=recipients(publishedRoute,x[3],p.lane)
     local sigKey=skey(id)
     if #dest>0 and #dest<=64 and call('HEXISTS',S,sigKey)==0 then
@@ -777,35 +777,36 @@ local firstPacket,firstPolicy,firstLimit
 if op=='e:claim' and rawIds and p.decode and p.limit>1 and p.limit<=64 and not p.fair and not eventState.tried
     and not p.previous and not p.ids then
     local ok=redis.acl_check_cmd
-    if canSettle(ok,true) and ok('HGET',G,'x') and ok('HGET',B,'x') and ok('ZRANGEBYLEX',R,'-','+')
-        and ok('HMGET',G,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')
+    if ok('HGET',G,'x') and ok('HMGET',G,'x') and ok('HGET',C,'x') and ok('ZRANGEBYLEX',R,'-','+')
+        and ok('ZRANGEBYSCORE',T,'-inf',now) and ok('ZRANGEBYSCORE',H,'-inf',now)
         and not call('ZRANGEBYSCORE',T,'-inf',now,'LIMIT',0,1)[1]
         and not call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,1)[1] then
-        firstGroup=call('HGET',C,'n:'..p.lane..':'..p.name)
-        firstPolicy=firstGroup and call('HGET',C,'g:'..firstGroup)
+        firstGroup=firstGroup or call('HGET',C,'n:'..p.lane..':'..p.name)
+        firstPolicy=eventState.raw or firstGroup and call('HGET',C,'g:'..firstGroup)
         if not firstPolicy then return err('unknown consumer group') end
         local pre='['..prefix(firstGroup,p.scheduled)
         firstDue=call('ZRANGEBYLEX',R,pre,pre..stampMs(now)..'~','LIMIT',0,1)
         local entry=firstDue[1]
         if not entry then return {} end
-        if string.byte(entry,-37)==64 then
-            local key=string.sub(entry,-37)
-            firstPacket=call('HGET',S,'P:'..key)
-            if firstPacket and string.byte(firstPacket,2)==p.limit then
-                local g=decode(firstPolicy)
-                local open,policy=activePolicy(g,firstPolicy)
-                if not open then return {} end
-                local n=allowance(p.lane,available(g,p.limit))
-                if n==0 then return needsCredit and shortage() or {} end
-                firstLimit=n
-                if n==p.limit then
-                    local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
-                    local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,n,nil,root)
-                    if reply then
-                        chargeClaim(firstGroup,g,policy,n)
-                        return {reply}
-                    end
-                end
+        local key,g,policy=string.byte(entry,-37)==64 and string.sub(entry,-37)
+        firstPacket=key and call('HGET',S,'P:'..key) or nil
+        if firstPacket and string.byte(firstPacket,2)==p.limit then
+            local open
+            g=decode(firstPolicy)
+            open,policy=activePolicy(g,firstPolicy)
+            if not open then return {} end
+            firstLimit=allowance(p.lane,available(g,p.limit))
+            if firstLimit==0 then return needsCredit and shortage() or {} end
+        end
+        -- Permissions matter once there is something to lease.
+        if not (canSettle(ok,true) and ok('HGET',B,'x') and ok('HSET',G,'x','x') and ok('HSET',C,'x','x')) then
+            firstDue,firstPacket,firstPolicy,firstLimit=nil,nil,nil,nil
+        elseif firstLimit==p.limit then
+            local root=string.sub(p.seed,1,14)..'8'..string.sub(p.seed,16,34)
+            local reply=packedLease(firstPacket,entry,key,firstGroup,g,1,pageBytes,firstLimit,nil,root)
+            if reply then
+                chargeClaim(firstGroup,g,policy,firstLimit)
+                return {reply}
             end
         end
     end
@@ -1718,7 +1719,7 @@ if op=='e:pack' then
     elseif p.fair then
         if not canPublish(p.lane) or p.separate or (not p.validateOnly and not eventState.fairAllowed()) then return 0 end
         local route,types
-        route,remember=routing(p.lane)
+        route,remember=routing(p.lane,eventState.route)
         types={}
         for _,x in ipairs(p.fair) do
             local first=types[x[1]]
@@ -1737,7 +1738,7 @@ if op=='e:pack' then
     else
         if not canPublish(p.lane) then return err('lane closed to publishing') end
         local route
-        route,remember=routing(p.lane)
+        route,remember=routing(p.lane,eventState.route)
         dest=recipients(route,p.kind,p.lane)
         remember=remember or route.update
         if p.requiredGroups and not includesGroups(dest,p.requiredGroups,p.lane) then
@@ -1925,13 +1926,13 @@ ${persistLua}
 ${restoreLua}
 if op=='e:publish' then
     if not canPublish(p.lane) then return err('lane closed to publishing') end
-    if not publishedRoute then publishedRoute,remembered=routing(p.lane) end
+    if not publishedRoute then publishedRoute,remembered=routing(p.lane,eventState.route) end
     if p.rows then
         ${publishRows}
     end
     local route,mask,seen,frames,expired,dests,costs,keys={},{},{},{},{},{},{},{}
     local added=0
-    local priorRows,priorKeys
+    local priorRows,priorKeys=eventState.prior
     local items=p.items
     if #items>1 then
         local ids={}

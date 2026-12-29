@@ -778,6 +778,45 @@ test('history cleanup after a whole-frame ACK leaves live frames and their recei
   assert.equal(await q.ackEvents(1, 'g', ids.slice(128)), 64)
 })
 
+test('receipts of every subscription still count after the last one is done', async t => {
+  const names = ['a', 'b', 'c']
+  for (const order of ['abc', 'bca', 'cab']) {
+    const q = open(t)
+    for (const name of names) await q.createConsumerGroup(1, name)
+    const events = Array.from({ length: 80 }, () => job())
+    assert.equal(await q.publishEvents(1, events), 80)
+    const held = {}
+    for (const name of names) held[name] = (await q.consumeEvents(1, name, 80)).map(r => r.receipt)
+    for (const name of order) assert.equal(await q.ackEvents(1, name, held[name]), 80)
+    for (const name of names) {
+      assert.equal(await q.ackEvents(1, name, held[name]), 80)
+      assert.equal(await q.ackEvents(1, name, held[name].slice(0, 3)), 3)
+      assert.equal(await q.ackEvents(1, name === 'a' ? 'b' : 'a', held[name]), 0)
+    }
+    assert.equal(await q.publishEvents(1, events), 0)
+  }
+})
+
+test('unknown receipts and repeated single events next to new ones are counted right', async t => {
+  const q = open(t)
+  await q.createConsumerGroup(1, 'g')
+  const events = Array.from({ length: 6 }, () => job())
+  for (const event of events) assert.equal(await q.publishEvent(1, event), true)
+  for (const event of events) assert.equal(await q.publishEvent(1, event), false)
+  await assert.rejects(q.publishEvent(1, { ...events[0], payload: Buffer.of(1) }), /conflicting/)
+  const ids = (await q.consumeEvents(1, 'g', 6)).map(r => r.receipt)
+  const unknown = Array.from({ length: 64 }, () => randomUUID())
+  assert.equal(await q.ackEvents(1, 'g', unknown), 0)
+  assert.equal(await q.ackEvents(1, 'g', ids.slice(0, 4)), 4)
+  assert.equal(await q.ackEvents(1, 'g', [...ids, ...unknown]), 6)
+  assert.equal(await q.publishEvent(1, events[0]), false)
+  await q.pauseConsumerGroup(1, 'g')
+  assert.equal(await q.publishEvents(1, [job(), events[1]]), 1)
+  assert.deepEqual(await q.consumeEvents(1, 'g', 64), [])
+  await q.resumeConsumerGroup(1, 'g')
+  assert.equal((await q.consumeEvents(1, 'g', 64)).length, 1)
+})
+
 // Each publish of 1,000 leaves a 40-event frame, so pages cross frame boundaries.
 async function fanoutQueue(t, groups, total, options = {}) {
   const q = open(t, { fanoutGroups: groups, completionGraceMs: 0, ...options })

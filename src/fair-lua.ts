@@ -5,7 +5,7 @@
 // The ring keeps one tag per customer with work: the cost served so far. The lowest tag goes next.
 // gid|tag+key has work. gid}tag+key and gid}tag+\1key\1key... are drained customers that keep their tags.
 // Before a clock, to keep the tags in a hash table. Valkey would scan up to 512 values of at most 64 bytes for each customer.
-const CLOCK_ZEROS = '0'.repeat(49);
+export const CLOCK_ZEROS = '0'.repeat(49);
 
 export const fairHelpers = String.raw`
 -- Returns its cost, its customer and the end of its type.

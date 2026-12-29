@@ -1,4 +1,5 @@
 import { EVENT_PAGE_BYTES } from './events.js';
+import { CLOCK_ZEROS } from './fair-lua.js';
 
 // Straight-line code for the ordinary shapes of a request, run before the full script builds its functions.
 // Whatever it does not recognize is left to the full script, before any write or with what is left to do.
@@ -204,7 +205,7 @@ if names then
                         settled=true
                         nb=nb+1; bodies[nb]=key
                         if kept then
-                            if grace~=lastGrace then lastGrace,untilMs=grace,string.format('%.0f',now+grace) end
+                            if grace~=lastGrace then lastGrace,untilMs=grace,string.format('%d',now+grace) end
                             history[nh+1]=untilMs; history[nh+2]=key
                             nh=nh+2
                             states[ns+1]=fields[j]
@@ -363,11 +364,11 @@ end
 const claimOne = String.raw`
 local entry=page[1]
 local id=sub(entry,-36)
-local raw=${rawId('id')}
-local a=sub(entry,-42,-38)~='retry' and pcall('HMGET',S,'#bin',raw,'s:'..id)
+local a=sub(entry,-42,-38)~='retry' and pcall('HMGET',S,'#bin','s:'..id)
 if a and not a.err then layout,known=a[1] or false,true end
 if known and (not layout or layout=='2') then
-    local v,token=layout and a[2] or a[3],seed
+    local key=layout and ${rawId('id')} or 's:'..id
+    local v,token=layout and call('HGET',S,key) or a[2],seed
     if v then
         ${leaseSingle}
         local data=value and call('HGET',B,id)
@@ -376,7 +377,7 @@ if known and (not layout or layout=='2') then
             and (not old[1] or (ok('HDEL',S) and ok('ZREM',H) and ok('HINCRBY',S)))
             and type(pcall('ZREM',R,entry))=='number' then
             if shared then call('HSET',S,'d:'..k,'i'..token..'000'..deadline..(p.worker or ''),'t:'..token,k)
-            else call('HSET',S,layout and raw or 's:'..id,sub(v,1,44)..value,'t:'..token,k) end
+            else call('HSET',S,key,sub(v,1,44)..value,'t:'..token,k) end
             call('ZADD',T,deadline,k)
             ${forget}
             reply={{value,data,id}}
@@ -404,11 +405,11 @@ if timeout then
 end
 if timeout then
     local pre=gid..(scheduled and '|1|' or '|0|')
-    local lo,hi='['..pre,'['..pre..'000'..now..'~'
+    local lo,hi='['..pre,'['..pre..string.format('%016d',now)..'~'
     local old,stale,shrink=call('ZRANGEBYSCORE',H,'-inf',now,'LIMIT',0,size),{},0
     local out,claimed,bytes,frames,bodies={},0,0,{},{}
     local gone,records,timers,nr,ready,extra={},{},{},0,0,0
-    local deadline=string.format('%.0f',now+timeout)
+    local deadline=string.format('%d',now+timeout)
     local worker,seed=p.worker and encode(p.worker),p.seed
     local head,member,own='{\n"lane":"'..lane..'","refs":','"'..gid..'":"r"','["'..gid..'",'
     -- Only the layout with frames is known here. Its single events are named by their binary ID.
@@ -558,6 +559,106 @@ if timeout then
 end
 `;
 
+// Whether the lane takes new events: it has no quota groups, or its permit is current. gate is false if not.
+const publishGate = String.raw`
+local gate
+if p.layout then
+    gate=pcall('HMGET',G,'#gate','#publishEpoch','o'..p.lane,'l'..p.lane)
+    if gate[1]~=p.layout or (gate[3]~=(gate[2] or '0') and (gate[4] or '[]')~='[]') then gate=false end
+else
+    gate=pcall('HMGET',G,'#policy','o'..p.lane,'l'..p.lane)
+    if gate.err or ((not gate[1] or gate[1]~=gate[2]) and (gate[3] or '[]')~='[]') then gate=false end
+end
+`;
+
+// The subscriptions of the lane for kind, from the usual forms of a route. dest is nil for the others.
+const publishRoute = String.raw`
+local dest
+local route=call('HGET',C,'route:'..p.lane)
+if route then
+    local only=match(route,'^%[%["(%d+)"%],%["%*"%]%]$')
+    if only then dest={only}
+    else
+        local r=decode(route)
+        if r and r[1] and (r[2] or r[3]) then
+            dest={}
+            for i=1,r[3] and #r[1] or 1 do
+                for _,f in ipairs(r[3] and r[3][i] or r[2]) do
+                    if f=='*' or f==kind or (sub(f,-2)=='.*' and sub(kind,1,#f-1)==sub(f,1,-2)) then
+                        if r[3] then dest[#dest+1]=r[1][i] else dest=r[1] end
+                        break
+                    end
+                end
+            end
+        end
+    end
+end
+`;
+
+// One new event, for its customer or without one.
+const publishOne = String.raw`
+local bodies=pcall('HLEN',B)
+if bodies==0 then singleRoute=call('HGET',F,'p') end
+local x=p.items[1]
+if type(bodies)=='number' and not singleRoute and not x[6] and not x[9] and x[10]==nil and not find(ARGV[2],'\\',1,true) then
+    ${publishGate}
+    local kind,cost,key=x[3]
+    if p.fair then
+        local first=find(kind,'#',1,true)
+        cost,key=match(kind,'^(%d+)#(.+)$',first and first+1 or 1)
+        kind=first and sub(kind,1,first-1) or kind
+    end
+    ${publishRoute}
+    local id,at=x[1],x[4]
+    local a=gate and dest and dest[1] and #dest<=64 and pcall('HMGET',S,'#bin','seq','s:'..id)
+    local field=a and (a[1]=='2' and ${rawId('id')} or not a[1] and 's:'..id)
+    if field and not a.err and (not a[1] and not a[3] or a[1] and call('HEXISTS',S,field)==0) and (bodies>0 or (ok('PERSIST',S) and ok('PERSIST',H)))
+        and ok('HSET',S) and ok('HSET',B) and (not p.ttl or (type(pcall('ZCARD',T))=='number' and ok('ZADD',T))) then
+        local gid,serial=dest[1],(a[2] or 0)+1
+        local due=at or now
+        local ex=p.ttl and string.format('%d',due+p.ttl)
+        local order=string.format('%016d:%016d0001',due,serial)
+        -- A keyed event also needs a place in the ring, unless its customer has one.
+        local name,place,clock,drop,tags,ring,allowed=nil,nil,nil,nil,nil,nil,true
+        if cost and not at and not dest[2] then
+            ring,tags,name=KEYS[15],KEYS[16],gid..'|'..key
+            local found=pcall('HMGET',tags,name,gid)
+            local old=found[1]
+            allowed=not found.err
+            if allowed and (not old or byte(old)==112) then
+                allowed=ok('HSET',tags) and ok('ZADD',ring) and ok('ZREM',ring)
+                clock=found[2] or false
+                place=tonumber(clock) or 1000000000000
+                if old then
+                    drop=gid..'}'..sub(old,2)..key
+                    place=math.max(tonumber((sub(old,2))),place)
+                end
+                place=string.format('%016d',place)
+            end
+        end
+        if not dest[2] and allowed then
+            local entry=cost and (at and gid..'|3|'..order..':'..id or gid..'|2|'..key..'\001'..order..':'..cost..':'..id)
+                or gid..(at and '|1|' or '|0|')..order..':'..id
+            if type(pcall('ZADD',R,0,entry))=='number' then
+                call('HSET',S,'seq',string.format('%d',serial),field,x[2]..'!["'..gid..'","'..x[3]..'",'..(at or 'false')..','..(ex or 'false')
+                    ..(x[7] and ',true,"' or ',false,"')..order..((p.grace or 0)>0 and '",false,false,false,'..p.grace..']' or '"]'))
+                call('HSET',B,id,ARGV[p.vector and 4 or 3])
+                if ex then call('ZADD',T,ex,gid..':'..id) end
+                if bodies==0 then call('PERSIST',S); call('PERSIST',H) end
+                if place then
+                    if drop then call('ZREM',ring,drop) end
+                    call('ZADD',ring,0,gid..'|'..place..key)
+                    if clock then call('HSET',tags,name,place)
+                    else call('HSET',tags,gid,'${CLOCK_ZEROS}0001000000000000',name,place) end
+                end
+                reply={1}
+            end
+        end
+    end
+    eventState.route=route
+end
+`;
+
 export const directLua = String.raw`
 if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p.layout) then
     eventState.gate=p.layout
@@ -576,5 +677,10 @@ if (op=='e:ack' or op=='e:claim') and (not p.layout or call('HGET',G,'#gate')==p
         ${claimPage}
     end
     if reply~=nil and not freed then return reply end
+elseif op=='e:publish' and not A and #p.items==1 and not p.packed and not p.validateOnly and not p.requiredGroups and not p.rows then
+    local byte,sub,find,match=string.byte,string.sub,string.find,string.match
+    local pcall,ok=redis.pcall,redis.acl_check_cmd
+    ${publishOne}
+    if reply then return reply end
 end
 `;
